@@ -367,6 +367,44 @@ int dect_phy_mac_ctrl_rach_tx_stop(void)
 	return 0;
 }
 
+int dect_phy_mac_ctrl_tx_raw(struct dect_phy_mac_tx_raw_params *params)
+{
+	struct dect_phy_mac_nbr_info_list_item *scan_info =
+		dect_phy_mac_nbr_info_get_by_long_rd_id(params->target_long_rd_id);
+	int ret;
+
+	if (!scan_info) {
+		desh_error("Beacon with long RD ID %u has not been seen in scan results",
+			   params->target_long_rd_id);
+		return -EINVAL;
+	}
+
+	ret = dect_phy_ctrl_ext_command_start(mac_data.ext_cmd);
+	if (ret) {
+		return ret;
+	}
+
+	enum nrf_modem_dect_phy_radio_mode radio_mode;
+
+	ret = dect_phy_ctrl_current_radio_mode_get(&radio_mode);
+	if (!ret && radio_mode == NRF_MODEM_DECT_PHY_RADIO_MODE_NON_LBT_WITH_STANDBY) {
+		char tmp_str[128] = {0};
+
+		dect_common_utils_radio_mode_to_string(radio_mode, tmp_str);
+
+		desh_warn("Raw MAC PDU TX on RA resource requires LBT; current radio mode is %s.",
+			  tmp_str);
+	}
+
+	ret = dect_phy_mac_client_tx_raw(scan_info, params);
+	if (ret) {
+		desh_error("Cannot TX raw MAC PDU: %d", ret);
+		(void)dect_phy_ctrl_ext_command_stop();
+	}
+
+	return ret;
+}
+
 /**************************************************************************************************/
 
 static void dect_phy_mac_ctrl_th_phy_api_direct_pdc_rx_cb(

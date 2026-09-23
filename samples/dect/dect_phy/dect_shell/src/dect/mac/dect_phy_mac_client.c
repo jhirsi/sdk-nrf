@@ -59,6 +59,9 @@ static struct dect_phy_mac_client_data {
 	.last_tx_time_mdm_ticks = 0,
 };
 
+static uint64_t dect_phy_mac_client_next_rach_tx_time_get(
+	struct dect_phy_mac_nbr_info_list_item *target_nbr);
+
 /**************************************************************************************************/
 
 static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_params *params,
@@ -157,6 +160,165 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 	memcpy(out_phy_header, &header, sizeof(phy_header.type_2));
 
 	return header.packet_length;
+}
+
+static int dect_phy_mac_client_raw_pdu_prepare(struct dect_phy_mac_tx_raw_params *params,
+					       uint8_t nw_id_8lsb, uint16_t target_short_rd_id,
+					       uint8_t *encoded_buf, uint8_t **encoded_end_out,
+					       union nrf_modem_dect_phy_hdr *out_phy_header)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct dect_phy_header_type2_format1_t header = {
+		.packet_length = 1,
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.format = DECT_PHY_HEADER_FORMAT_001,
+		.short_network_id = nw_id_8lsb,
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = params->mcs,
+		.transmit_power = dect_common_utils_dbm_to_phy_tx_power(params->tx_power_dbm),
+		.receiver_identity_hi = (uint8_t)(target_short_rd_id >> 8),
+		.receiver_identity_lo = (uint8_t)(target_short_rd_id & 0xFF),
+		.feedback.format1.format = 0,
+	};
+	uint8_t *pdu_ptr = encoded_buf + params->pdu_len;
+	int err;
+
+	if (params->pdu_len == 0) {
+		return -EINVAL;
+	}
+
+	memcpy(encoded_buf, params->pdu_data, params->pdu_len);
+
+	header.packet_length = dect_common_utils_phy_packet_length_calculate(
+		params->pdu_len, header.packet_length_type, header.df_mcs);
+	if (header.packet_length < 0) {
+		desh_error("(%s): Phy pkt len calculation failed", (__func__));
+		return -EINVAL;
+	}
+
+	int16_t total_byte_count =
+		dect_common_utils_slots_in_bytes(header.packet_length, header.df_mcs);
+
+	if (total_byte_count <= 0) {
+		desh_error("Unsupported slot/mcs combination");
+		return -EINVAL;
+	}
+
+	int16_t padding_need = total_byte_count - params->pdu_len;
+
+	if (padding_need > 0) {
+		sys_dlist_t sdu_list;
+
+		sys_dlist_init(&sdu_list);
+		err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list, padding_need);
+		if (err) {
+			desh_warn("(%s): Failed to add padding: err %d (continue)", __func__, err);
+		}
+	}
+
+	*encoded_end_out = pdu_ptr;
+	memcpy(out_phy_header, &header, sizeof(out_phy_header->type_2));
+
+	return header.packet_length;
+}
+
+int dect_phy_mac_client_tx_raw(struct dect_phy_mac_nbr_info_list_item *target_nbr,
+			       struct dect_phy_mac_tx_raw_params *params)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+
+	uint64_t beacon_received = target_nbr->time_rcvd_mdm_ticks;
+	uint64_t ra_start_mdm_ticks;
+
+	uint32_t beacon_interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target_nbr->beacon_msg.cluster_beacon_period);
+
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t encoded_data_to_send[DECT_DATA_MAX_LEN];
+	uint8_t *encoded_end = encoded_data_to_send;
+	int ret;
+	uint8_t slot_count = 0;
+	uint16_t encoded_pdu_length;
+
+	memset(encoded_data_to_send, 0, DECT_DATA_MAX_LEN);
+
+	ret = dect_phy_mac_client_raw_pdu_prepare(params, target_nbr->nw_id_8lsb,
+						  target_nbr->short_rd_id, encoded_data_to_send,
+						  &encoded_end, &phy_header);
+	if (ret < 0) {
+		desh_error("(%s): Failed to prepare raw MAC PDU", __func__);
+		return ret;
+	}
+	slot_count = ret + 1;
+	encoded_pdu_length = encoded_end - encoded_data_to_send;
+
+	ra_start_mdm_ticks = dect_phy_mac_client_next_rach_tx_time_get(target_nbr);
+	if (ra_start_mdm_ticks == 0) {
+		desh_error("(%s): Failed to get next RACH TX time", __func__);
+		return -EINVAL;
+	}
+
+	struct dect_phy_api_scheduler_list_item_config *sched_list_item_conf;
+	struct dect_phy_api_scheduler_list_item *sched_list_item =
+		dect_phy_api_scheduler_list_item_alloc_tx_element(&sched_list_item_conf);
+
+	if (!sched_list_item) {
+		desh_error("(%s): No memory to TX raw MAC PDU", __func__);
+		return -ENOMEM;
+	}
+
+	sched_list_item_conf->address_info.network_id = target_nbr->nw_id_32bit;
+	sched_list_item_conf->address_info.transmitter_long_rd_id =
+		current_settings->common.transmitter_id;
+	sched_list_item_conf->address_info.receiver_long_rd_id = params->target_long_rd_id;
+
+	sched_list_item_conf->cb_op_completed = NULL;
+
+	sched_list_item_conf->channel = target_nbr->channel;
+	sched_list_item_conf->frame_time = ra_start_mdm_ticks;
+	sched_list_item_conf->start_slot = 0;
+
+	client_data.last_tx_time_mdm_ticks = ra_start_mdm_ticks;
+
+	sched_list_item_conf->interval_mdm_ticks = 0;
+	sched_list_item_conf->length_slots = slot_count;
+	sched_list_item_conf->length_subslots = 0;
+
+	sched_list_item_conf->tx.phy_lbt_period = NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	sched_list_item_conf->tx.phy_lbt_rssi_threshold_max =
+		current_settings->rssi_scan.busy_threshold;
+
+	sched_list_item_conf->tx.harq_feedback_requested = false;
+
+	sched_list_item->sched_config.tx.encoded_payload_pdu_size = encoded_pdu_length;
+	memcpy(sched_list_item->sched_config.tx.encoded_payload_pdu, encoded_data_to_send,
+	       sched_list_item->sched_config.tx.encoded_payload_pdu_size);
+
+	sched_list_item->sched_config.tx.header_type = DECT_PHY_HEADER_TYPE2;
+	memcpy(&sched_list_item->sched_config.tx.phy_header.type_2, &phy_header.type_2,
+	       sizeof(phy_header.type_2));
+
+	sched_list_item->priority = DECT_PRIORITY0_FORCE_TX;
+	sched_list_item->phy_op_handle = DECT_PHY_MAC_CLIENT_RA_TX_HANDLE;
+
+	if (!dect_phy_api_scheduler_list_item_add(sched_list_item)) {
+		desh_error("(%s): dect_phy_api_scheduler_list_item_add failed", (__func__));
+		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
+		return -EBUSY;
+	}
+
+	desh_print("Scheduled raw MAC PDU TX:\n"
+		   "  target long rd id %u (0x%08x), short rd id %u (0x%04x),\n"
+		   "  target 32bit nw id %u (0x%08x), tx pwr %d dbm,\n"
+		   "  channel %d, MAC PDU byte count: %d (raw %d),\n"
+		   "  beacon interval %d, frame time %lld, beacon received %lld",
+		   params->target_long_rd_id, params->target_long_rd_id, target_nbr->short_rd_id,
+		   target_nbr->short_rd_id, target_nbr->nw_id_32bit, target_nbr->nw_id_32bit,
+		   params->tx_power_dbm, target_nbr->channel, encoded_pdu_length, params->pdu_len,
+		   beacon_interval_ms, sched_list_item_conf->frame_time, beacon_received);
+
+	return 0;
 }
 
 static uint64_t dect_phy_mac_client_next_rach_tx_time_get(

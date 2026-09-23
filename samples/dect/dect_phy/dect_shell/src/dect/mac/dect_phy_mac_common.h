@@ -39,6 +39,14 @@ struct dect_phy_mac_rach_tx_params {
 	char tx_data_str[DECT_DATA_MAX_LEN]; /* Note: cannot be that much on payload */
 };
 
+struct dect_phy_mac_tx_raw_params {
+	uint32_t target_long_rd_id;
+	uint8_t mcs;
+	int8_t tx_power_dbm;
+	uint16_t pdu_len;
+	uint8_t pdu_data[DECT_DATA_MAX_LEN];
+};
+
 struct dect_phy_mac_associate_params {
 	uint32_t target_long_rd_id;
 	uint8_t mcs;

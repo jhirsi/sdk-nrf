@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/sys_getopt.h>
+#include <zephyr/sys/util.h>
 
 #include "desh_print.h"
 
@@ -569,6 +571,142 @@ show_usage:
 
 /**************************************************************************************************/
 
+static int dect_phy_mac_shell_hex_to_bytes(const char *hex_in, uint8_t *out, uint16_t *out_len)
+{
+	char compact[(DECT_DATA_MAX_LEN * 2) + 1];
+	size_t compact_len = 0;
+	size_t bin_len;
+
+	for (size_t i = 0; hex_in[i] != '\0'; i++) {
+		if (isspace((unsigned char)hex_in[i])) {
+			continue;
+		}
+		if (!isxdigit((unsigned char)hex_in[i])) {
+			return -EINVAL;
+		}
+		if (compact_len >= sizeof(compact) - 1) {
+			return -EINVAL;
+		}
+		compact[compact_len++] = hex_in[i];
+	}
+
+	if (compact_len == 0 || (compact_len % 2) != 0) {
+		return -EINVAL;
+	}
+
+	bin_len = compact_len / 2;
+	if (bin_len > DECT_DATA_MAX_LEN) {
+		return -EINVAL;
+	}
+
+	if (hex2bin(compact, compact_len, out, bin_len) != bin_len) {
+		return -EINVAL;
+	}
+
+	*out_len = bin_len;
+	return 0;
+}
+
+static const char dect_phy_mac_tx_raw_cmd_usage_str[] =
+	"Usage: dect mac tx_raw -d <hex_bytes> [<options>]\n"
+	"Transmits a raw MAC-layer PDU (PDC payload) once on the target FT RACH.\n"
+	"For lab use only. Hex digits may be separated by spaces.\n"
+	"Options:\n"
+	"  -d, --data <hex>,        MAC PDU as hex (e.g. \"00 00 00 41 00 10\").\n"
+	"  -p, --tx_pwr <integer>,  TX power (dBm). Default: 0 dBm.\n"
+	"  -m, --tx_mcs <integer>,  TX MCS. Default: 0.\n"
+	"  -t, --long_rd_id <id>,   Target long RD id. Default: 38.\n"
+	"Requires a prior beacon scan that saw the target FT (same as rach_tx).\n";
+
+static struct sys_getopt_option long_options_tx_raw[] = {
+	{"data", sys_getopt_required_argument, 0, 'd'},
+	{"tx_pwr", sys_getopt_required_argument, 0, 'p'},
+	{"tx_mcs", sys_getopt_required_argument, 0, 'm'},
+	{"long_rd_id", sys_getopt_required_argument, 0, 't'},
+	{0, 0, 0, 0}
+};
+
+static int dect_phy_mac_tx_raw_cmd(const struct shell *shell, size_t argc, char **argv)
+{
+	struct dect_phy_mac_tx_raw_params params = {0};
+	int ret = 0;
+	int long_index = 0;
+	int opt;
+	bool data_given = false;
+
+	if (argc < 2) {
+		goto show_usage;
+	}
+
+	sys_getopt_init();
+
+	params.tx_power_dbm = 0;
+	params.mcs = 0;
+	params.target_long_rd_id = 38;
+
+	while ((opt = sys_getopt_long(argc, argv, "d:p:m:t:h", long_options_tx_raw,
+				      &long_index)) != -1) {
+		switch (opt) {
+		case 't':
+			params.target_long_rd_id = shell_strtoul(sys_getopt_optarg, 10, &ret);
+			if (ret) {
+				desh_error("Invalid target long RD id");
+				return -EINVAL;
+			}
+			break;
+		case 'd':
+			ret = dect_phy_mac_shell_hex_to_bytes(sys_getopt_optarg, params.pdu_data,
+							      &params.pdu_len);
+			if (ret) {
+				desh_error("Invalid hex data for -d");
+				return -EINVAL;
+			}
+			data_given = true;
+			break;
+		case 'p':
+			params.tx_power_dbm = atoi(sys_getopt_optarg);
+			break;
+		case 'm':
+			params.mcs = atoi(sys_getopt_optarg);
+			break;
+		case 'h':
+			goto show_usage;
+		case '?':
+		default:
+			desh_error("Unknown option (%s). See usage:", argv[sys_getopt_optind - 1]);
+			goto show_usage;
+		}
+	}
+
+	if (sys_getopt_optind < argc) {
+		desh_error("Arguments without '-' not supported: %s", argv[argc - 1]);
+		goto show_usage;
+	}
+
+	if (!data_given) {
+		desh_error("Option -d <hex> is required");
+		goto show_usage;
+	}
+
+	desh_print("Sending raw MAC PDU (%u bytes) to FT %u RACH", params.pdu_len,
+		   params.target_long_rd_id);
+
+	ret = dect_phy_mac_ctrl_tx_raw(&params);
+	if (ret) {
+		desh_error("tx_raw failed, err %d", ret);
+	} else {
+		desh_print("Raw MAC PDU TX scheduled.");
+	}
+
+	return ret;
+
+show_usage:
+	desh_print_no_format(dect_phy_mac_tx_raw_cmd_usage_str);
+	return 0;
+}
+
+/**************************************************************************************************/
+
 static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char **argv)
 {
 	desh_print("dect-phy-mac status:");
@@ -596,6 +734,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 		      dect_phy_mac_dissociate_cmd, 1, 6),
 	SHELL_CMD_ARG(rach_tx, NULL, "Usage options: dect mac rach_tx -h",
 		      dect_phy_mac_rach_tx_cmd, 1, 11),
+	SHELL_CMD_ARG(tx_raw, NULL, "Usage options: dect mac tx_raw -h",
+		      dect_phy_mac_tx_raw_cmd, 1, 11),
 	SHELL_SUBCMD_SET_END);
 
 SHELL_SUBCMD_ADD((dect), mac, &mac_shell_cmd_sub,

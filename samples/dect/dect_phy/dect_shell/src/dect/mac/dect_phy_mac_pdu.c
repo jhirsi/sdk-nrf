@@ -458,6 +458,7 @@ bool dect_phy_mac_pdu_mux_header_decode(uint8_t *header_ptr, uint32_t data_len,
 		/* Option 'e' and 'f': variable size MAC SDU with 16bit length */
 		uint32_t min_mux_hdr_len = 3;
 
+		/* Option f: 16-bit length + ie_ext byte before payload. */
 		if (mux_header_out->ie_type == DECT_PHY_MAC_IE_TYPE_EXTENSION) {
 			min_mux_hdr_len = 4;
 		}
@@ -475,7 +476,7 @@ bool dect_phy_mac_pdu_mux_header_decode(uint8_t *header_ptr, uint32_t data_len,
 		/* Unknown mac extension */
 		return false;
 	}
-	/* Final check that payload fits in data_len after the MUX header */
+	/* payload_length must not exceed bytes left after this MUX header variant. */
 	{
 		uint32_t mux_hdr_len = mux_header_out->payload_ptr - header_ptr;
 
@@ -484,6 +485,7 @@ bool dect_phy_mac_pdu_mux_header_decode(uint8_t *header_ptr, uint32_t data_len,
 		}
 	}
 
+	/* Data-flow SDU length is payload_length minus DLC header; zero MUX length is invalid. */
 	if (mux_header_out->payload_length == 0 &&
 	    dect_phy_mac_pdu_ie_type_is_data_flow(mux_header_out->ie_type)) {
 		return false;
@@ -1095,6 +1097,9 @@ bool dect_phy_mac_pdu_sdus_decode(uint8_t *payload_ptr, uint32_t payload_len, sy
 			uint8_t *sdu_ptr = (uint8_t *)mux_header.payload_ptr;
 			uint8_t dlc_ie_type;
 
+			/* Require room for DLC header, cap SDU size,
+			 * and stay within the MAC PDU.
+			 */
 			if (mux_header.payload_length <
 			    DECT_PHY_MAC_DLC_IE_TYPE_SERV_0_WITHOUT_ROUTING_LEN) {
 				printk("Invalid data SDU payload length\n");
