@@ -1169,9 +1169,7 @@ static void dect_phy_deactivate_cmd(const struct shell *shell, size_t argc, char
 	int ret = dect_phy_ctrl_deactivate_cmd();
 
 	if (ret) {
-		desh_error("Cannot start deactivate command, ret: %d", ret);
-	} else {
-		desh_print("Deactivation started.");
+		desh_error("Cannot deactivate, ret: %d", ret);
 	}
 }
 
@@ -1839,6 +1837,8 @@ static int dect_phy_sett_cmd(const struct shell *shell, size_t argc, char **argv
 	sys_getopt_init();
 
 	int ret = 0;
+	bool reactivate_after_band_change;
+	enum nrf_modem_dect_phy_radio_mode reactivate_radio_mode;
 
 	int long_index = 0;
 	int opt, tmp_value;
@@ -1848,6 +1848,8 @@ static int dect_phy_sett_cmd(const struct shell *shell, size_t argc, char **argv
 	}
 	dect_common_settings_read(&current_settings);
 	newsettings = current_settings;
+	reactivate_after_band_change = false;
+	reactivate_radio_mode = newsettings.common.startup_radio_mode;
 
 	while ((opt = sys_getopt_long(
 			argc, argv, "m:d:n:t:b:rh", long_options_settings, &long_index)) != -1) {
@@ -1914,7 +1916,9 @@ static int dect_phy_sett_cmd(const struct shell *shell, size_t argc, char **argv
 			    (current_settings.common.band_nbr == 4 &&
 			     newsettings.common.band_nbr != 4)) {
 				desh_warn("Note: Band change to/from 4 requires "
-					  "a reboot or a reactivate.");
+					  "a reactivate (or reboot). Reactivating after save...");
+				reactivate_after_band_change = true;
+				reactivate_radio_mode = newsettings.common.startup_radio_mode;
 			}
 			break;
 		}
@@ -2081,6 +2085,13 @@ static int dect_phy_sett_cmd(const struct shell *shell, size_t argc, char **argv
 	}
 
 	dect_common_settings_write(&newsettings);
+	if (reactivate_after_band_change) {
+		ret = dect_phy_ctrl_reactivate(reactivate_radio_mode);
+		if (ret) {
+			desh_error("Cannot reactivate, ret: %d", ret);
+			return ret;
+		}
+	}
 settings_updated:
 	dect_phy_ctrl_msgq_non_data_op_add(DECT_PHY_CTRL_OP_SETTINGS_UPDATED);
 	return 0;

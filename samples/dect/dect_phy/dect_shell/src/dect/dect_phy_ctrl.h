@@ -50,6 +50,7 @@ int dect_phy_ctrl_msgq_data_op_add(uint16_t event_id, void *data, size_t data_si
 /******************************************************************************/
 
 int dect_phy_ctrl_activate_cmd(enum nrf_modem_dect_phy_radio_mode radio_mode);
+int dect_phy_ctrl_reactivate(enum nrf_modem_dect_phy_radio_mode radio_mode);
 int dect_phy_ctrl_deactivate_cmd(void);
 int dect_phy_ctrl_radio_mode_cmd(enum nrf_modem_dect_phy_radio_mode radio_mode);
 

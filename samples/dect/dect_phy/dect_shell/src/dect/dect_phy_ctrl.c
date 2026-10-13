@@ -107,6 +107,9 @@ K_SEM_DEFINE(dect_phy_ctrl_mdm_api_op_cancel_sema, 0, 1);
 K_SEM_DEFINE(dect_phy_ctrl_mdm_api_radio_mode_config_sema, 0, 1);
 K_MUTEX_DEFINE(dect_phy_ctrl_mdm_api_op_cancel_all_mutex);
 
+K_SEM_DEFINE(dect_phy_ctrl_deactivate_sema, 0, 1);
+static enum nrf_modem_dect_phy_err dect_phy_ctrl_deactivate_evt_err;
+
 /**************************************************************************************************/
 
 static void dect_phy_rssi_channel_scan_completed_cb(enum nrf_modem_dect_phy_err phy_status);
@@ -786,6 +789,8 @@ void dect_phy_ctrl_mdm_activate_cb(const struct nrf_modem_dect_phy_activate_even
 
 void dect_phy_ctrl_mdm_deactivate_cb(const struct nrf_modem_dect_phy_deactivate_event *evt)
 {
+	dect_phy_ctrl_deactivate_evt_err = evt->err;
+	k_sem_give(&dect_phy_ctrl_deactivate_sema);
 	dect_phy_ctrl_msgq_data_op_add(DECT_PHY_CTRL_OP_RADIO_DEACTIVATED,
 				       (void *)evt,
 				       sizeof(struct nrf_modem_dect_phy_deactivate_event));
@@ -1794,6 +1799,21 @@ int dect_phy_ctrl_activate_cmd(enum nrf_modem_dect_phy_radio_mode radio_mode)
 	return 0;
 }
 
+int dect_phy_ctrl_reactivate(enum nrf_modem_dect_phy_radio_mode radio_mode)
+{
+	int ret;
+
+	ret = dect_phy_ctrl_deactivate_cmd();
+	if (ret) {
+		return ret;
+	}
+
+	dect_phy_ctrl_phy_configure_from_settings();
+	dect_phy_ctrl_radio_activate(radio_mode);
+
+	return 0;
+}
+
 int dect_phy_ctrl_deactivate_cmd(void)
 {
 	int ret;
@@ -1807,11 +1827,29 @@ int dect_phy_ctrl_deactivate_cmd(void)
 		return -EACCES;
 	}
 
+	k_sem_reset(&dect_phy_ctrl_deactivate_sema);
+	dect_phy_ctrl_deactivate_evt_err = NRF_MODEM_DECT_PHY_SUCCESS;
+
 	ret = nrf_modem_dect_phy_deactivate();
 	if (ret) {
 		desh_error("nrf_modem_dect_phy_deactivate() failed, err=%d", ret);
+		return ret;
 	}
-	return ret;
+
+	ret = k_sem_take(&dect_phy_ctrl_deactivate_sema, K_SECONDS(5));
+	if (ret) {
+		desh_error("(%s): nrf_modem_dect_phy_deactivate() timeout.", (__func__));
+		return -ETIMEDOUT;
+	}
+	if (dect_phy_ctrl_deactivate_evt_err != NRF_MODEM_DECT_PHY_SUCCESS) {
+		desh_error("(%s): radio deactivation failed: %d", (__func__),
+			   dect_phy_ctrl_deactivate_evt_err);
+		return -EIO;
+	}
+
+	ctrl_data.last_set_radio_mode_successful = false;
+
+	return 0;
 }
 
 int dect_phy_ctrl_radio_mode_cmd(enum nrf_modem_dect_phy_radio_mode radio_mode)
