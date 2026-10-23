@@ -42,6 +42,9 @@ struct dect_harq_tx_payload_data {
 /* Callback definitions from DECT PHY API scheduler */
 typedef void (*dect_phy_api_scheduler_op_interval_count_callback_t)(uint32_t handle);
 
+/* Returns the carrier for an operation starting at op_start_time (modem time) */
+typedef uint16_t (*dect_phy_api_scheduler_op_channel_get_callback_t)(uint64_t op_start_time);
+
 typedef void (*dect_phy_api_scheduler_op_completed_callback_t)(
 	struct dect_phy_common_op_completed_params *params, uint64_t frame_time);
 typedef void (*dect_phy_api_scheduler_op_pdc_received_callback_t)(uint64_t time, uint8_t *data,
@@ -135,6 +138,9 @@ struct dect_phy_api_scheduler_list_item_config {
 	dect_phy_api_scheduler_op_pdc_received_callback_t cb_pdc_received;
 
 	uint16_t channel;
+
+	/* If set, overrides channel for each scheduled frame */
+	dect_phy_api_scheduler_op_channel_get_callback_t cb_channel_get;
 
 	uint32_t interval_mdm_ticks; /* If non-zero, scheduler re-schedules at next interval */
 	int32_t interval_count_left; /* If -1: continuous, i.e. no limit. */

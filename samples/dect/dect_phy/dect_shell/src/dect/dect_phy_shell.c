@@ -426,6 +426,7 @@ enum {
 	DECT_SHELL_CERT_TX_SUBSLOT_COUNT,
 	DECT_SHELL_CERT_TX_POST_IDLE_SUBSLOT_COUNT,
 	DECT_SHELL_CERT_RX_SHOW_MIN_MAX_VALUES,
+	DECT_SHELL_CERT_CARRIERS,
 };
 
 static const char dect_phy_rf_tool_cmd_usage_str[] =
@@ -458,6 +459,18 @@ static const char dect_phy_rf_tool_cmd_usage_str[] =
 	"                                     ETSI EN 301 406-2, ch 4.3.2.3),\n"
 	"                                     band #2 1680-1700, band #4 525-551,\n"
 	"                                     band #9 1703-1711, band #22 1691-1711.\n"
+	"      --carriers <list>,             Carrier list, one carrier per frame: frame k\n"
+	"                                     uses entry k % list length. Comma-separated\n"
+	"                                     entries: <ch>, <first>-<last> or\n"
+	"                                     <first>-<last>:<step>,\n"
+	"                                     e.g. \"1657-1665:2,1669,1673-1677:4\".\n"
+	"                                     Max 64 carriers. Overrides -c. Carriers are not\n"
+	"                                     checked against the band.\n"
+	"                                     Both peers must use the same list and framing.\n"
+	"                                     RX side syncs on the first carrier, so rx mode\n"
+	"                                     requires --rx_find_sync. Not supported with\n"
+	"                                     \"rx_cont\" mode.\n"
+	"                                     Default: none (only -c used).\n"
 	"  -e  --rx_exp_rssi_level <int>,     Set expected RSSI level on RX (dBm).\n"
 	"                                     Default: from common rx settings.\n"
 	"      --rx_show_min_max_values,      Show min/max RX RSSI/SNR values in results.\n"
@@ -548,7 +561,70 @@ static struct sys_getopt_option long_options_cert[] = {
 	 DECT_SHELL_CERT_TX_POST_IDLE_SUBSLOT_COUNT},
 	{"rx_show_min_max_values", sys_getopt_no_argument, 0,
 	 DECT_SHELL_CERT_RX_SHOW_MIN_MAX_VALUES},
+	{"carriers", sys_getopt_required_argument, 0, DECT_SHELL_CERT_CARRIERS},
 	{0, 0, 0, 0}};
+
+static int dect_phy_rf_tool_carrier_list_parse(const char *str, uint16_t *carriers,
+					       uint8_t *carrier_count)
+{
+	const char *pos = str;
+	char *end;
+	long first, last, step;
+	int count = 0;
+
+	while (*pos != '\0') {
+		first = strtol(pos, &end, 10);
+		if (end == pos || first <= 0 || first > UINT16_MAX) {
+			desh_error("Invalid carrier at \"%s\"", pos);
+			return -EINVAL;
+		}
+		last = first;
+		step = 1;
+		pos = end;
+		if (*pos == '-') {
+			pos++;
+			last = strtol(pos, &end, 10);
+			if (end == pos || last <= 0 || last > UINT16_MAX) {
+				desh_error("Invalid carrier range end at \"%s\"", pos);
+				return -EINVAL;
+			}
+			pos = end;
+			if (*pos == ':') {
+				pos++;
+				step = strtol(pos, &end, 10);
+				if (end == pos || step <= 0) {
+					desh_error("Invalid carrier range step at \"%s\"", pos);
+					return -EINVAL;
+				}
+				pos = end;
+			}
+		}
+		if (*pos == ',') {
+			pos++;
+		} else if (*pos != '\0') {
+			desh_error("Unexpected character in carrier list at \"%s\"", pos);
+			return -EINVAL;
+		}
+
+		/* A descending range steps downwards */
+		for (long ch = first; (first <= last) ? (ch <= last) : (ch >= last);
+		     ch += (first <= last) ? step : -step) {
+			if (count >= DECT_PHY_RF_TOOL_CARRIER_LIST_MAX) {
+				desh_error("Too many carriers (max %d)",
+					   DECT_PHY_RF_TOOL_CARRIER_LIST_MAX);
+				return -E2BIG;
+			}
+			carriers[count++] = (uint16_t)ch;
+		}
+	}
+	if (count == 0) {
+		desh_error("Empty carrier list");
+		return -EINVAL;
+	}
+	*carrier_count = count;
+
+	return 0;
+}
 
 static int dect_phy_rf_tool_cmd(const struct shell *shell, size_t argc, char **argv)
 {
@@ -578,6 +654,7 @@ static int dect_phy_rf_tool_cmd(const struct shell *shell, size_t argc, char **a
 	params.peer_mode = DECT_PHY_RF_TOOL_MODE_NONE;
 	params.destination_transmitter_id = 38;
 	params.channel = 1665;
+	params.carrier_count = 0;
 	params.tx_power_dbm = current_settings->tx.power_dbm;
 	params.tx_mcs = current_settings->tx.mcs;
 	params.tx_lbt_period_symbols = 0;
@@ -765,6 +842,13 @@ static int dect_phy_rf_tool_cmd(const struct shell *shell, size_t argc, char **a
 			params.rx_show_min_max_values = true;
 			break;
 		}
+		case DECT_SHELL_CERT_CARRIERS: {
+			if (dect_phy_rf_tool_carrier_list_parse(sys_getopt_optarg, params.carriers,
+								&params.carrier_count)) {
+				goto show_usage;
+			}
+			break;
+		}
 		case 'h':
 			goto show_usage;
 		case '?':
@@ -779,8 +863,19 @@ static int dect_phy_rf_tool_cmd(const struct shell *shell, size_t argc, char **a
 	}
 
 	current_settings = dect_common_settings_ref_get();
-	if (!dect_common_utils_channel_is_supported(current_settings->common.band_nbr,
-						    params.channel, true)) {
+	if (params.carrier_count > 0) {
+		if (params.mode == DECT_PHY_RF_TOOL_MODE_RX_CONTINUOUS) {
+			desh_error("--carriers is not supported with \"rx_cont\" mode");
+			goto show_usage;
+		}
+		if (params.mode == DECT_PHY_RF_TOOL_MODE_RX && !params.find_rx_sync) {
+			desh_error("--carriers with \"rx\" mode requires --rx_find_sync");
+			goto show_usage;
+		}
+		/* Sync RX and the first frame use the first carrier */
+		params.channel = params.carriers[0];
+	} else if (!dect_common_utils_channel_is_supported(current_settings->common.band_nbr,
+							   params.channel, true)) {
 		desh_error("Channel %d is not supported at band #%d", params.channel,
 			   current_settings->common.band_nbr);
 		goto show_usage;

@@ -1126,6 +1126,11 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 				       uint64_t op_start_time)
 {
 	int err = 0;
+	uint16_t carrier = list_item->sched_config.channel;
+
+	if (list_item->sched_config.cb_channel_get) {
+		carrier = list_item->sched_config.cb_channel_get(op_start_time);
+	}
 
 	if (scheduler_data.state == SCHEDULER_STATE_SUSPENDED) {
 		/* Don't schedule to modem when suspended. Complete immediately. */
@@ -1136,7 +1141,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 			static struct nrf_modem_dect_phy_tx_params tx_op;
 
 			tx_op.bs_cqi = NRF_MODEM_DECT_PHY_BS_CQI_NOT_USED;
-			tx_op.carrier = list_item->sched_config.channel;
+			tx_op.carrier = carrier;
 			tx_op.handle = list_item->phy_op_handle;
 			tx_op.network_id = list_item->sched_config.address_info.network_id;
 			tx_op.start_time = op_start_time;
@@ -1265,7 +1270,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 
 			rx_op.network_id = list_item->sched_config.rx.network_id;
 			rx_op.filter = list_item->sched_config.rx.filter;
-			rx_op.carrier = list_item->sched_config.channel;
+			rx_op.carrier = carrier;
 			rx_op.duration = duration;
 			rx_op.handle = list_item->phy_op_handle;
 			rx_op.mode = list_item->sched_config.rx.mode;

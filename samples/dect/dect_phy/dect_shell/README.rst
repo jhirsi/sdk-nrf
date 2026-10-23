@@ -454,6 +454,41 @@ Example 4: Bi-directional testing with more data
      client:
      dect rf_tool -m rx_tx --rx_subslot_count 9 --rx_idle_subslot_count 4 --tx_subslot_count 8 --tx_idle_subslot_count 4 --tx_mcs 4 --frame_repeat_count 1000 -c 1677
 
+Example 5: Carrier hopping with a carrier list
+---------------------------------------------
+
+Use the ``--carriers`` option instead of ``-c`` to hop carriers: frame *k* uses list entry *k* modulo the list length.
+A list entry is a carrier, a range (``<first>-<last>``), or a range with a step (``<first>-<last>:<step>``).
+The list has up to 64 carriers, and they are not checked against the configured band.
+
+Both peers must use the same carrier list and frame structure, and they synchronize the frame index as follows:
+
+* The side without ``--rx_find_sync`` defines the frame timing and starts on the first carrier.
+* The side with ``--rx_find_sync`` syncs on the first carrier, and the frame of the first received PCC is list index 0.
+  Sync is searched again for each interval, so the wait is at most one pass through the list.
+
+The ``rx`` mode requires ``--rx_find_sync``, and the ``rx_cont`` mode does not support the carrier list.
+
+* Bi-directional testing on all odd band #1 carriers:
+
+  .. code-block:: console
+
+     server:
+     dect rf_tool -m rx_tx --rx_find_sync --rx_subslot_count 9 --rx_idle_subslot_count 3 --tx_subslot_count 8 --tx_idle_subslot_count 3 --frame_repeat_count 110 --carriers 1657-1677:2
+
+     client:
+     dect rf_tool -m rx_tx --rx_subslot_count 9 --rx_idle_subslot_count 3 --tx_subslot_count 8 --tx_idle_subslot_count 3 --frame_repeat_count 110 --carriers 1657-1677:2
+
+* Unidirectional testing on a mixed list:
+
+  .. code-block:: console
+
+     RX device:
+     dect rf_tool -m rx --rx_find_sync --rx_subslot_count 5 --rx_idle_subslot_count 5 --frame_repeat_count 200 --frame_repeat_count_intervals 2 --carriers 1665,1669,1673-1677:4
+
+     TX device:
+     dect rf_tool -m tx --tx_subslot_count 4 --tx_idle_subslot_count 6 --frame_repeat_count 200 --frame_repeat_count_intervals 2 --carriers 1665,1669,1673-1677:4
+
 Dect NR+ PHY MAC
 ================
 

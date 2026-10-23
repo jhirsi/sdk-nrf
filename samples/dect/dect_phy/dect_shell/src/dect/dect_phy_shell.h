@@ -68,9 +68,16 @@ enum dect_phy_rf_tool_mode {
 /* Maximum value for frame_repeat_count */
 #define DECT_PHY_RF_TOOL_FRAME_REPEAT_COUNT_MAX INT32_MAX
 
+/* Maximum number of carriers in the rf_tool carrier list */
+#define DECT_PHY_RF_TOOL_CARRIER_LIST_MAX 64
+
 struct dect_phy_rf_tool_params {
 	uint32_t destination_transmitter_id;
 	uint16_t channel;
+
+	/* Carrier list: frame k uses carriers[k % carrier_count]. 0: only channel is used. */
+	uint16_t carriers[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX];
+	uint8_t carrier_count;
 	enum dect_phy_rf_tool_mode mode;
 	enum dect_phy_rf_tool_mode peer_mode;
 	int8_t tx_power_dbm;
