@@ -14,10 +14,17 @@ target_sources(app PRIVATE
     src/main.c
     src/test_dect_integration.c
     src/test_dect_eth_integration.c
+    src/test_dect_cvg_cdd_integration.c
     src/test_dect_utils.c
     src/test_dect_sink_uplink.c
     src/mocks/mock_nrf_modem_dect_mac.c
 )
+
+if(CONFIG_NET_L2_DECT_CVG)
+  target_include_directories(app PRIVATE
+    ${ZEPHYR_NRF_MODULE_DIR}/subsys/net/dect/l2
+  )
+endif()
 
 target_sources_ifdef(CONFIG_MODEM_CELLULAR app PRIVATE
     src/mocks/mock_modem_device.c

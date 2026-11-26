@@ -24,3 +24,27 @@ tests:
       - native_sim
     extra_args:
       - EXTRA_CONF_FILE=eth_sink.conf
+
+  unity.dect_integration_test.cvg_cdd:
+    sysbuild: true
+    tags:
+      - sysbuild
+      - ci_tests_drivers_dect
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim
+    extra_args:
+      - EXTRA_CONF_FILE=cvg_cdd_integration.conf;cvg_cdd_pt.conf;cvg_cdd_rx_private_pool.conf
+
+  unity.dect_integration_test.eth_sink.cvg_cdd:
+    sysbuild: true
+    tags:
+      - sysbuild
+      - ci_tests_drivers_dect
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim
+    extra_args:
+      - EXTRA_CONF_FILE=eth_sink.conf;cvg_cdd_integration.conf;cvg_cdd_server.conf

@@ -143,6 +143,17 @@ The following samples use the DECT NR+ full stack with IPv6 networking capabilit
 * :ref:`dect_tether_ipv6_sample`
 * :ref:`hello_dect`
 
+PHY driver architecture (design)
+================================
+
+Host CVG / CDD (experimental)
+=============================
+
+See :ref:`dect_l2_cvg_cdd` for host-side CVG (EP 0x8002–0x8005), CDD Annex A profile, and
+mandatory header compression over EP 0x8003 after CDD. Enabling
+:kconfig:option:`CONFIG_NET_L2_DECT_CVG` selects ``EXPERIMENTAL``; read
+:ref:`dect_l2_cvg_cdd_release_gaps` before production use.
+
 Power optimization
 ==================
 

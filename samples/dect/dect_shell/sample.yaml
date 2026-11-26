@@ -71,3 +71,20 @@ tests:
       - SHIELD=seeed_w5500
       - EXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;dect_rx_pool.conf;dlc_resilient.conf"
       - EXTRA_DTC_OVERLAY_FILE="eth-rx.overlay;w5500-seeed-static-mac.overlay"
+  sample.dect.dect_shell.cvg_cdd_pt:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+      - thingy91x/nrf9151/ns
+    extra_args: EXTRA_CONF_FILE=cvg_cdd_common.conf;cvg_cdd_pt.conf
+  sample.dect.dect_shell.cvg_cdd_pt_no_hc:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+      - thingy91x/nrf9151/ns
+    extra_args: EXTRA_CONF_FILE=cvg_cdd_common.conf;cvg_cdd_pt.conf;cvg_cdd_no_hc.conf
+  sample.dect.dect_shell.cvg_cdd_ft_eth_sink:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    extra_args:
+      - SHIELD=seeed_w5500
+      - EXTRA_CONF_FILE=eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;cvg_cdd_common.conf;cvg_cdd_ft_eth_sink.conf
+      - EXTRA_DTC_OVERLAY_FILE=eth-rx.overlay;w5500-seeed-static-mac.overlay

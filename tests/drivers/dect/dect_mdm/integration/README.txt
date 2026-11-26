@@ -59,7 +59,59 @@ Two Twister scenarios share the same Unity sources; only uplink mock + overlay d
   Scenario                             | Config          | Mock
   -------------------------------------|-----------------|---------------
   unity.dect_integration_test          | prj.conf (PPP)  | mock_ppp_net_if
+  unity.dect_integration_test.cvg_cdd  | cvg_cdd_integration.conf + cvg_cdd_pt.conf | mock_ppp_net_if
   unity.dect_integration_test.eth_sink | eth_sink.conf   | mock_eth_net_if
+  unity.dect_integration_test.eth_sink.cvg_cdd | eth_sink.conf + cvg_cdd_integration.conf | mock_eth_net_if
+
+CVG/CDD variants
+================
+
+Host L2 CVG framing and CDD (Annex A profile over EP 0x8004/0x8005) use
+cvg_cdd_integration.conf. PT-focused Twister (PPP uplink, CDD client only):
+
+  unity.dect_integration_test.cvg_cdd
+
+- conn_mgr parent associate → PT CDD request (0x8004)
+- Injected parent CDD Response → HC contexts + CVG-framed IPv6 UDP TX
+- Fallback to raw IPv6 on DLC after client response timeout
+
+FT + eth sink (CDD server, sink GUA/DNS, broadcast interval):
+
+  unity.dect_integration_test.eth_sink.cvg_cdd
+
+- FT answers CDD request with 0x8005 after child associate
+- Periodic CDD broadcast to associated child
+
+Both exercise mock dlc_data_rx_ntf / nrf_modem_dect_dlc_data_tx (real stack paths).
+Annex A CDD profile octets and CVG EP headers are checked byte-for-byte against the
+ETSI layout; HC tests compress IPv6 UDP (EP 0x8003), uncompress, and verify payload.
+
+  west twister -T . -p native_sim -s unity.dect_integration_test.cvg_cdd \
+    -O twister-out-cvg-pt
+
+  PT-only Kconfig: cvg_cdd_integration.conf + cvg_cdd_pt.conf (SERVER=n, no
+  INCLUDE_LL_CONTEXT) + cvg_cdd_rx_private_pool.conf (HC RX ENOBUFS regression).
+
+  west twister -T . -p native_sim -s unity.dect_integration_test.eth_sink.cvg_cdd \
+    -O twister-out-cvg
+
+CVG/CDD line coverage (target >= 75% on new L2 CVG/CDD sources):
+
+  west twister -T . -p native_sim \
+    -s unity.dect_integration_test.eth_sink.cvg_cdd \
+    -C --coverage-tool lcov --coverage-formats lcov \
+    --gcov-tool gcov --coverage-basedir "$(west topdir)" \
+    -O twister-out-cvg-cov
+
+  lcov --summary twister-out-cvg-cov/coverage.info \
+    --rc lcov_branch_coverage=0 2>/dev/null | head -5
+
+  lcov --extract twister-out-cvg-cov/coverage.info \
+    "*/nrf/subsys/net/dect/l2/dect_net_l2_cvg*.c" \
+    "*/nrf/subsys/net/dect/l2/dect_net_l2_cdd.c" \
+    --output-file twister-out-cvg-cov/cvg_cdd_coverage.info
+
+  lcov --summary twister-out-cvg-cov/cvg_cdd_coverage.info --rc lcov_branch_coverage=0
 
 
 Building and running
