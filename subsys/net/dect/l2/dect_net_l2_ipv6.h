@@ -16,6 +16,7 @@
 #ifndef DECT_NET_L2_IPV6_UTIL_H_
 #define DECT_NET_L2_IPV6_UTIL_H_
 
+#include <net/dect/dect_net_l2.h>
 #include "dect_net_l2_internal.h"
 
 #include <zephyr/net/net_if.h>
@@ -28,14 +29,21 @@ extern "C" {
  * @brief When CONFIG_NET_L2_DECT_ULA is enabled, apply ULA on DECT after a peer exists.
  *
  * On-link /96: full common /64 from CONFIG_NET_L2_DECT_ULA_PREFIX, then 32 bits from
- * @p peer_long_rd_id (big-endian). Host address matches the first 96 bits of that
+ * @p sink_long_rd_id (big-endian). Host address matches the first 96 bits of that
  * prefix; the last 32 bits are taken from @p link_local_addr (bytes 12..15).
- * PT passes parent long RD id; FT passes own transmitter long RD id; sink prefix
- * replace uses transmitter id.
+ * ETSI TS 103 874-3 V1.2.1, clause 5.4.2: the IID is the Sink Long RD ID followed by the
+ * device's own Long RD ID, so every RD in a Mesh network shares the sink-based /96.
  */
 void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 					const struct in6_addr *link_local_addr,
-					uint32_t peer_long_rd_id);
+					uint32_t sink_long_rd_id);
+
+/**
+ * @brief Parse CONFIG_NET_L2_DECT_ULA_PREFIX into a /64 base (IID zeroed).
+ *
+ * @return true if ULA is enabled and Kconfig prefix is valid.
+ */
+bool dect_net_l2_ipv6_ula_base_prefix_get(struct net_in6_addr *base_pfx);
 /**
  * @brief Setup IPv6 addressing after parent association created
  *
@@ -50,6 +58,27 @@ void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 void dect_net_l2_ipv6_addressing_parent_added_handle(struct dect_net_l2_association_data *list_item,
 	struct net_if *iface, uint32_t parent_long_rd_id,
 	struct dect_net_ipv6_prefix_config *ipv6_prefix_config);
+
+/**
+ * @brief Setup own IPv6 addressing when this device starts to serve the network
+ *
+ * Rebuilds the own link-local address when the link address changed, then the ULA from
+ * the sink and the global address from the sink prefix. Used when a root FT creates its
+ * cluster and when the first association is created.
+ *
+ * @param iface Network interface
+ */
+void dect_net_l2_ipv6_own_addressing_update(struct net_if *iface);
+
+/**
+ * @brief Refresh own link-local address after a settings change
+ *
+ * Rebuilds the link-local address from the current link address when it changed and
+ * removes the ULA built from the old one. Call only without associations.
+ *
+ * @param iface Network interface
+ */
+void dect_net_l2_ipv6_addressing_settings_changed_handle(struct net_if *iface);
 
 /**
  * @brief Setup IPv6 addressing after child association created
@@ -161,6 +190,29 @@ void dect_net_l2_ipv6_addressing_parent_changed_handle(
  */
 bool dect_net_l2_ipv6_addressing_sink_changed_handle(struct net_if *iface,
 	struct dect_net_ipv6_prefix_config *ipv6_prefix_config);
+
+struct net_pkt;
+
+#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS)
+/**
+ * @brief Sink: learn a multi-hop descendant GUA from an uplink IPv6 packet for ND proxy.
+ *
+ * Learns the source when it is inside this FT's DECT prefix, is not this FT or a direct
+ * child, and the destination is a global address outside the DECT prefix. Publishing on
+ * Ethernet is deferred to a work item.
+ *
+ * @param iface DECT network interface
+ * @param pkt Received IPv6 packet (contiguous IPv6 header)
+ */
+void dect_net_l2_ipv6_nd_proxy_descendant_learn(struct net_if *iface, struct net_pkt *pkt);
+#else
+static inline void dect_net_l2_ipv6_nd_proxy_descendant_learn(struct net_if *iface,
+							      struct net_pkt *pkt)
+{
+	ARG_UNUSED(iface);
+	ARG_UNUSED(pkt);
+}
+#endif
 
 #ifdef __cplusplus
 }
