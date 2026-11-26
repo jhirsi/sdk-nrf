@@ -46,6 +46,34 @@ The following abbreviations from the DECT NR+ MAC specification (`ETSI TS 103 63
 
 For the architecture diagram and system-level big picture, see :ref:`lib_dect_tethering`.
 
+Application-core MAC gateway (optional)
+=======================================
+
+The default :file:`prj.conf` uses modem-side MAC (:kconfig:option:`CONFIG_DECT_MDM`).
+To run the same RA and DHCPv6 tether on ``eth0`` with the application-core MAC
+(:kconfig:option:`CONFIG_DECT_PHY_MAC_SAMPLE`), SSR mesh leaf profile, CVG/CDD, and
+experimental HARQ pipeline, merge fragments from :file:`samples/dect/dect_shell` and
+this directory. Do **not** append :file:`dect_rx_pool.conf` or
+:file:`dlc_resilient.conf` (modem DLC only). Use :file:`phy-mac-app-sram.overlay` so
+application RAM matches :file:`dect_shell` (not the large modem IPC split in the
+sample board file).
+
+Seeed W5500 example (from this sample directory):
+
+.. code-block:: console
+
+   export NCS_ROOT="$(west topdir)"
+   cd "$NCS_ROOT/nrf/samples/dect/dect_tether_ipv6"
+   west build -p -b nrf9151dk/nrf9151/ns -d build_tether_phy_mac_mesh_harq -- \
+     -DSHIELD=seeed_w5500 \
+     -DEXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;../dect_shell/cvg_cdd_common.conf;../dect_shell/cvg_cdd_pt.conf;overlay-phy-mac-tether-base.conf;../dect_shell/overlay-phy-mac-pt.conf;../dect_shell/overlay-phy-mac-ssr.conf;overlay-phy-mac-tether.conf;overlay-phy-mac-tether-mesh-harq.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE="phy-mac-app-sram.overlay;w5500-seeed-static-mac.overlay"
+
+After boot, join the mesh parent with ``dect connect`` (or ``dect sett`` then
+``dect connect``). Verify ``dect mac status`` on the gateway and on the FT sink.
+For modem-MAC tethering only, use the builds in :ref:`dect_tether_ipv6_building`
+without the phy_mac ``EXTRA_CONF_FILE`` chain above.
+
 Tethered hosts (Windows and Ubuntu)
 ===================================
 

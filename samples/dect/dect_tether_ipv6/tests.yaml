@@ -51,3 +51,8 @@ tests:
       - SHIELD=seeed_w5500
       - EXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;dect_rx_pool.conf;dlc_resilient.conf"
       - EXTRA_DTC_OVERLAY_FILE=w5500-seeed-static-mac.overlay
+  sample.dect.dect_tether_ipv6.pt_seeed_w5500_phy_mac_mesh_harq:
+    extra_args:
+      - SHIELD=seeed_w5500
+      - EXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;../dect_shell/cvg_cdd_common.conf;../dect_shell/cvg_cdd_pt.conf;overlay-phy-mac-tether-base.conf;../dect_shell/overlay-phy-mac-pt.conf;../dect_shell/overlay-phy-mac-ssr.conf;overlay-phy-mac-tether.conf;overlay-phy-mac-tether-mesh-harq.conf"
+      - EXTRA_DTC_OVERLAY_FILE="phy-mac-app-sram.overlay;w5500-seeed-static-mac.overlay"

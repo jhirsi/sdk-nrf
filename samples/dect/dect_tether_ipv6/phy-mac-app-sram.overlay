@@ -1,0 +1,38 @@
+/*
+ * Copyright (c) 2026 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+
+/* Shrink modem IPC heaps to the dect_shell layout (more application RAM).
+ * Apply after the sample boards/nrf9151dk_nrf9151_ns.overlay (do not
+ * re-include nrf91_no_bootloader_partitions.dtsi here).
+ */
+
+/delete-node/ &sram0_ns_modem;
+/delete-node/ &sram0_ns_app;
+
+&sram0_ns {
+	sram0_ns_modem: sram0_ns@0 {
+		reg = <0x0 0x4f28>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0x4f28>;
+
+		cpuapp_cpucell_ipc_shm_ctrl: sram0_ns_modem@0 {
+			reg = <0x0 0x728>;
+		};
+
+		cpuapp_cpucell_ipc_shm_heap: sram0_ns_modem@728 {
+			reg = <0x728 0x3000>;
+		};
+
+		cpucell_cpuapp_ipc_shm_heap: sram0_ns_modem@3728 {
+			reg = <0x3728 0x1800>;
+		};
+	};
+
+	sram0_ns_app: sram0_ns@4f28 {
+		reg = <0x4f28 0x330d8>;
+	};
+};
