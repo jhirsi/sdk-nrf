@@ -1,0 +1,469 @@
+/*
+ * Copyright (c) 2026 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+
+#include <zephyr/random/random.h>
+#include <zephyr/settings/settings.h>
+#include <nrf_modem_dect_phy.h>
+#include <stddef.h>
+
+#include "dect_phy_mac_sample.h"
+#include "common/dect_common.h"
+#include "common/dect_common_settings.h"
+#include "common/dect_common_utils.h"
+#include "mac/dect_phy_mac_cluster_beacon.h"
+#include "mac/dect_phy_mac_ft_assoc.h"
+#include "mac/dect_phy_mac_liveness.h"
+#include "mac/dect_phy_mac_mesh.h"
+#include "mac/dect_phy_mac_security.h"
+
+#define STORAGE_TREE "dect_phy_mac_sample_l2"
+#define STORAGE_KEY_V1 STORAGE_TREE "/config_v1"
+#define STORAGE_KEY_V2 STORAGE_TREE "/config_v2"
+#define STORAGE_KEY_V3 STORAGE_TREE "/config_v3"
+
+static struct dect_settings persisted;
+static bool loaded_v1;
+static bool loaded_v2;
+static bool loaded_v3;
+
+static void profile_apply(struct dect_settings *s);
+
+static int settings_set(const char *name, size_t len, settings_read_cb read_cb, void *arg)
+{
+	bool legacy = !strcmp(name, "config_v1") &&
+		len == offsetof(struct dect_settings, mesh);
+	bool legacy_v1_full = !strcmp(name, "config_v1") &&
+		len == offsetof(struct dect_settings, performance_profile);
+	bool legacy_v2 = !strcmp(name, "config_v2") &&
+		len == offsetof(struct dect_settings, performance_profile);
+
+	if (strcmp(name, "config_v1") && strcmp(name, "config_v2") &&
+	    strcmp(name, "config_v3")) {
+		return -ENOENT;
+	}
+	if ((!strcmp(name, "config_v1") && (loaded_v2 || loaded_v3)) ||
+	    (!strcmp(name, "config_v2") && loaded_v3)) {
+		return 0;
+	}
+	if ((!legacy && !legacy_v1_full && !legacy_v2 && len != sizeof(persisted)) ||
+	    (!strcmp(name, "config_v3") && len != sizeof(persisted))) {
+		return -EINVAL;
+	}
+	int ret = read_cb(arg, &persisted, len);
+
+	if (ret != len) {
+		return ret < 0 ? ret : -EINVAL;
+	}
+	if (legacy) {
+		persisted.mesh.enabled = true;
+		loaded_v1 = true;
+	} else if (legacy_v1_full) {
+		loaded_v1 = true;
+	} else if (legacy_v2) {
+		loaded_v2 = true;
+	} else if (!strcmp(name, "config_v3")) {
+		loaded_v3 = true;
+	} else {
+		loaded_v2 = true;
+	}
+	return 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(dect_phy_mac_sample_l2, STORAGE_TREE, NULL, settings_set, NULL,
+			       NULL);
+
+static void defaults(struct dect_settings *s)
+{
+	*s = (struct dect_settings){
+		.auto_start.activate = IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_AUTO_ACTIVATE),
+		.mesh.enabled = true,
+		.region = DECT_SETTINGS_REGION_EU,
+		.device_type = DECT_DEVICE_TYPE_PT,
+		.identities.network_id = CONFIG_DECT_DEFAULT_NW_ID,
+		/* Values match the dect_mdm driver defaults (dect_mdm_settings.c). */
+		.tx = {.max_power_dbm = 19, .max_mcs = 4},
+		.band_nbr = 1,
+		.rssi_scan = {
+			.scan_suitable_percent = 75,
+			.time_per_channel_ms = 200,
+			.free_threshold_dbm = -85,
+			.busy_threshold_dbm = -71,
+		},
+		.cluster = {
+			.max_beacon_tx_power_dbm = 10,
+			.max_cluster_power_dbm = 13,
+			.beacon_period = DECT_CLUSTER_BEACON_PERIOD_2000MS,
+			.max_num_neighbors = DECT_PHY_MAC_FT_ASSOC_MAX_PTS,
+			.rach_conf_resp_win_length = DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN,
+		},
+		.rach = {
+			.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT,
+			.length_slots = DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS,
+			.max_transmission_length_slots = DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS,
+			.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG,
+			.cw_max_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MAX_SIG,
+			.repetition = DECT_SETTINGS_RACH_DEFAULT_REPETITION,
+			.fill_percentage = DECT_SETTINGS_RACH_DEFAULT_FILL_PERCENTAGE,
+		},
+		.performance_profile = DECT_SETTINGS_PROFILE_BALANCED,
+		.nw_beacon.channel = DECT_NW_BEACON_CHANNEL_NOT_USED,
+		.association = {
+			.max_beacon_rx_failures =
+				CONFIG_DECT_PHY_MAC_SAMPLE_PT_MAX_BEACON_RX_FAILURES,
+			.min_sensitivity_dbm = -100,
+		},
+		.sec_conf = {
+			.mode = DECT_SECURITY_MODE_NONE,
+			.integrity_key = {
+				0x4a, 0x75, 0x73, 0x74, 0x41, 0x64, 0x65, 0x66,
+				0x61, 0x75, 0x6c, 0x74, 0x21, 0x21, 0x21, 0x21,
+			},
+			.cipher_key = {
+				0x4a, 0x75, 0x73, 0x74, 0x41, 0x64, 0x65, 0x66,
+				0x61, 0x75, 0x6c, 0x74, 0x21, 0x21, 0x21, 0x21,
+			},
+		},
+		.dlc = {
+			.sdu_lifetime = CONFIG_DECT_PHY_MAC_SAMPLE_DLC_SDU_LIFETIME,
+			.discard_timer_release_assoc_count =
+				CONFIG_DECT_PHY_MAC_SAMPLE_DLC_DISCARD_RELEASE_ASSOC_COUNT,
+		},
+	};
+	if (IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+		s->device_type = DECT_DEVICE_TYPE_FT;
+	}
+	s->identities.transmitter_long_rd_id =
+		IS_ENABLED(CONFIG_DECT_DEFAULT_LONG_RD_ID_TYPE_HARD_CODED)
+			? CONFIG_DECT_DEFAULT_LONG_RD_ID
+			: 1 + sys_rand32_get() % 0xfffffffcU;
+	profile_apply(s);
+}
+
+static uint32_t period_ms(enum dect_cluster_beacon_period period)
+{
+	static const uint16_t periods[] = {500, 1000, 1500, 2000, 4000};
+
+	if (period < DECT_CLUSTER_BEACON_PERIOD_500MS ||
+	    period > DECT_CLUSTER_BEACON_PERIOD_4000MS) {
+		return 0;
+	}
+	return periods[period - DECT_CLUSTER_BEACON_PERIOD_500MS];
+}
+
+static void profile_apply(struct dect_settings *s)
+{
+	switch (s->performance_profile) {
+	case DECT_SETTINGS_PROFILE_POWER:
+		s->cluster.rach_conf_resp_win_length =
+			DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH;
+		s->tx.max_mcs = 2;
+		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_4000MS;
+		s->rach.fill_percentage = 25;
+		s->rach.repetition = 8;
+		break;
+	case DECT_SETTINGS_PROFILE_BALANCED:
+		s->cluster.rach_conf_resp_win_length =
+			DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH;
+		s->tx.max_mcs = 4;
+		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_2000MS;
+		s->rach.fill_percentage = 50;
+		s->rach.repetition = 4;
+		break;
+	case DECT_SETTINGS_PROFILE_THROUGHPUT:
+		s->cluster.rach_conf_resp_win_length =
+			DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH;
+		s->tx.max_mcs = 4;
+		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_500MS;
+		s->rach.fill_percentage = 100;
+		s->rach.repetition = 1;
+		s->rach.length_slots = dect_phy_mac_rach_max_length_slots(s->rach.start_subslot);
+		s->rach.max_transmission_length_slots = MIN(
+			DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
+		break;
+	case DECT_SETTINGS_PROFILE_CUSTOM:
+		break;
+	default:
+		break;
+	}
+}
+
+/* A PHY header Transmit Power step (TS 103 636-4 V2.2.1, Table 6.2.1-3a) up to 19 dBm */
+static bool power_valid(int8_t dbm)
+{
+	return dbm >= -40 && dbm <= 19 &&
+	       dect_common_utils_phy_tx_power_to_dbm(
+		       dect_common_utils_dbm_to_phy_tx_power(dbm)) == dbm;
+}
+
+static uint16_t validate(const struct dect_settings *s)
+{
+	uint16_t bad = 0;
+	uint16_t rach_end_subslot = s->rach.start_subslot +
+				    s->rach.length_slots *
+					    DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+
+	if (s->region != DECT_SETTINGS_REGION_EU && s->region != DECT_SETTINGS_REGION_US &&
+	    s->region != DECT_SETTINGS_REGION_GLOBAL) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_REGION;
+	}
+	if (!s->device_type || s->device_type > (DECT_DEVICE_TYPE_FT | DECT_DEVICE_TYPE_PT)) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_DEVICE_TYPE;
+	}
+	if (!s->identities.transmitter_long_rd_id ||
+	    s->identities.transmitter_long_rd_id > 0xfffffffcU) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_IDENTITIES;
+	}
+	if (!power_valid(s->tx.max_power_dbm) || s->tx.max_mcs > 4) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_TX;
+	}
+	if (s->power_save) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_POWER_SAVE;
+	}
+	if (s->band_nbr != 1 && s->band_nbr != 2 && s->band_nbr != 4 &&
+	    s->band_nbr != 9 && s->band_nbr != 22) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_BAND_NBR;
+	}
+	if (s->rssi_scan.scan_suitable_percent > 100 || s->rssi_scan.time_per_channel_ms < 10 ||
+	    s->rssi_scan.time_per_channel_ms > 60000 || s->rssi_scan.time_per_channel_ms % 10 ||
+	    s->rssi_scan.free_threshold_dbm < -120 ||
+	    s->rssi_scan.free_threshold_dbm >= s->rssi_scan.busy_threshold_dbm ||
+	    s->rssi_scan.busy_threshold_dbm > 0) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_RSSI_SCAN;
+	}
+	if (!period_ms(s->cluster.beacon_period) ||
+	    !power_valid(s->cluster.max_beacon_tx_power_dbm) ||
+	    !power_valid(s->cluster.max_cluster_power_dbm) ||
+	    !s->cluster.max_num_neighbors ||
+	    s->cluster.max_num_neighbors > DECT_PHY_MAC_FT_ASSOC_MAX_PTS ||
+	    s->cluster.neighbor_inactivity_disconnect_timer_ms ||
+	    s->cluster.channel_loaded_percent || s->cluster.rach_conf_resp_win_length > 15) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_CLUSTER;
+	}
+	if (s->rach.start_subslot >= DECT_RADIO_FRAME_SUBSLOT_COUNT ||
+	    s->rach.start_subslot % 2 || !s->rach.length_slots ||
+	    rach_end_subslot > DECT_RADIO_FRAME_SUBSLOT_COUNT ||
+	    !s->rach.max_transmission_length_slots ||
+	    s->rach.max_transmission_length_slots > s->rach.length_slots ||
+	    s->rach.cw_min_sig > s->rach.cw_max_sig || s->rach.cw_max_sig > 7 ||
+	    !s->rach.repetition || s->rach.fill_percentage < 1 ||
+	    s->rach.fill_percentage > 100) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION;
+	}
+	if (s->performance_profile > DECT_SETTINGS_PROFILE_THROUGHPUT) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
+	}
+	if (s->nw_beacon.channel != DECT_NW_BEACON_CHANNEL_NOT_USED) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_NW_BEACON;
+	}
+	if (s->association.min_sensitivity_dbm > 0) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_ASSOCIATION;
+	}
+	if (s->network_join.target_ft_long_rd_id > 0xfffffffcU ||
+	    (s->network_join.target_ft_long_rd_id &&
+	     s->network_join.target_ft_long_rd_id == s->identities.transmitter_long_rd_id)) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_NETWORK_JOIN;
+	}
+	/* TODO R2-07: Secured TX without HARQ is not implemented. */
+	if (s->sec_conf.mode != DECT_SECURITY_MODE_NONE &&
+	    !(IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO) &&
+	      IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
+	      s->sec_conf.mode == DECT_SECURITY_MODE_1)) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_SECURITY_CONFIGURATION;
+	}
+	if (s->dlc.sdu_lifetime != DECT_DLC_SDU_LIFETIME_INFINITY &&
+	    !dect_phy_mac_sdu_lifetime_ms(s->dlc.sdu_lifetime)) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_DLC;
+	}
+	return bad;
+}
+
+static void apply(const struct dect_settings *s)
+{
+	struct dect_phy_settings runtime = *dect_common_settings_ref_get();
+
+	runtime.common.network_id = s->identities.network_id;
+	runtime.common.transmitter_id = s->identities.transmitter_long_rd_id;
+	runtime.common.band_nbr = s->band_nbr;
+	/* In standby, startup latency makes an FT miss a normal-timing random access response. */
+	runtime.common.startup_radio_mode =
+		s->performance_profile == DECT_SETTINGS_PROFILE_POWER
+			? NRF_MODEM_DECT_PHY_RADIO_MODE_LOW_LATENCY_WITH_STANDBY
+			: NRF_MODEM_DECT_PHY_RADIO_MODE_LOW_LATENCY;
+	runtime.rach.start_subslot = s->rach.start_subslot;
+	runtime.rach.length_slots = s->rach.length_slots;
+	runtime.rach.max_transmission_length_slots = s->rach.max_transmission_length_slots;
+	runtime.rach.response_window_length = s->cluster.rach_conf_resp_win_length;
+	runtime.rach.cw_min_sig = s->rach.cw_min_sig;
+	runtime.rach.cw_max_sig = s->rach.cw_max_sig;
+	runtime.rach.repetition = s->rach.repetition;
+	runtime.rach.fill_percentage = s->rach.fill_percentage;
+	dect_common_utils_band1_odd_channels_only_set(s->region == DECT_SETTINGS_REGION_EU);
+	/* Networking owns activation, including boot-time activation. */
+	runtime.common.activate_at_startup = false;
+	runtime.tx.power_dbm = s->tx.max_power_dbm;
+	runtime.tx.mcs = s->tx.max_mcs;
+	runtime.rssi_scan.result_verdict_type =
+		DECT_PHY_RSSI_SCAN_RESULT_VERDICT_TYPE_SUBSLOT_COUNT;
+	runtime.rssi_scan.type_subslots_params.scan_suitable_percent =
+		s->rssi_scan.scan_suitable_percent;
+	runtime.rssi_scan.time_per_channel_ms = s->rssi_scan.time_per_channel_ms;
+	runtime.rssi_scan.free_threshold = s->rssi_scan.free_threshold_dbm;
+	runtime.rssi_scan.busy_threshold = s->rssi_scan.busy_threshold_dbm;
+	dect_common_settings_l2_apply(
+		&runtime, s->device_type, s->association.max_beacon_rx_failures,
+		period_ms(s->cluster.beacon_period), s->network_join.target_ft_long_rd_id,
+		s->cluster.max_beacon_tx_power_dbm, s->cluster.max_cluster_power_dbm,
+		s->cluster.max_num_neighbors, s->association.min_sensitivity_dbm);
+	dect_common_settings_dlc_apply(s->dlc.sdu_lifetime,
+				       s->dlc.discard_timer_release_assoc_count);
+	dect_phy_mac_security_configure(
+		s->identities.transmitter_long_rd_id, s->sec_conf.mode == DECT_SECURITY_MODE_1,
+		s->sec_conf.integrity_key, s->sec_conf.cipher_key);
+}
+
+int dect_phy_mac_sample_settings_init(struct dect_settings *s)
+{
+	int ret = settings_subsys_init();
+
+	if (ret) {
+		return ret;
+	}
+	defaults(s);
+	defaults(&persisted);
+	loaded_v1 = false;
+	loaded_v2 = false;
+	loaded_v3 = false;
+	ret = settings_load_subtree(STORAGE_TREE);
+	if (ret) {
+		return ret;
+	}
+	if (loaded_v1 || loaded_v2 || loaded_v3) {
+		if (validate(&persisted)) {
+			return -EINVAL;
+		}
+		*s = persisted;
+		if (!loaded_v3) {
+			s->performance_profile = DECT_SETTINGS_PROFILE_CUSTOM;
+			ret = settings_save_one(STORAGE_KEY_V3, s, sizeof(*s));
+			if (ret) {
+				return ret;
+			}
+		}
+	} else {
+		ret = settings_save_one(STORAGE_KEY_V3, s, sizeof(*s));
+		if (ret) {
+			return ret;
+		}
+	}
+	apply(s);
+	ret = dect_phy_mac_mesh_settings_set(s->mesh.enabled);
+	if (ret) {
+		return ret;
+	}
+	return 0;
+}
+
+int dect_phy_mac_sample_settings_prepare(const struct dect_settings *current,
+					 struct dect_settings *requested,
+					 struct dect_settings *next)
+{
+	uint16_t scope = requested->cmd_params.write_scope_bitmap;
+
+	*next = *current;
+	requested->cmd_params.failure_scope_bitmap_out = 0;
+	if (requested->cmd_params.reset_to_driver_defaults) {
+		defaults(next);
+	} else {
+#define MERGE(bit, member)                                                                         \
+	if (scope & DECT_SETTINGS_WRITE_SCOPE_##bit) {                                             \
+		next->member = requested->member;                                                  \
+	}
+		MERGE(AUTO_START, auto_start);
+		MERGE(REGION, region);
+		MERGE(DEVICE_TYPE, device_type);
+		MERGE(IDENTITIES, identities);
+		MERGE(TX, tx);
+		MERGE(POWER_SAVE, power_save);
+		MERGE(BAND_NBR, band_nbr);
+		MERGE(RSSI_SCAN, rssi_scan);
+		MERGE(CLUSTER, cluster);
+		MERGE(NW_BEACON, nw_beacon);
+		MERGE(ASSOCIATION, association);
+		MERGE(NETWORK_JOIN, network_join);
+		MERGE(SECURITY_CONFIGURATION, sec_conf);
+		MERGE(DLC, dlc);
+		MERGE(MESH, mesh);
+#undef MERGE
+		if (scope & DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE) {
+			next->performance_profile = requested->performance_profile;
+			if (next->performance_profile > DECT_SETTINGS_PROFILE_THROUGHPUT) {
+				requested->cmd_params.failure_scope_bitmap_out =
+					DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
+				return -EINVAL;
+			}
+			if (next->performance_profile != current->performance_profile) {
+				profile_apply(next);
+			}
+		}
+		if (scope & DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION) {
+			next->rach = requested->rach;
+			if (requested->rach.fill_percentage != current->rach.fill_percentage &&
+			    requested->rach.repetition == current->rach.repetition &&
+			    requested->rach.fill_percentage >= 1 &&
+			    requested->rach.fill_percentage <= 100) {
+				next->rach.repetition =
+					DIV_ROUND_UP(200U, requested->rach.fill_percentage);
+			}
+			if (next->performance_profile != current->performance_profile) {
+				next->performance_profile = DECT_SETTINGS_PROFILE_CUSTOM;
+			}
+		}
+	}
+	if (scope != DECT_SETTINGS_WRITE_SCOPE_ALL) {
+		if ((scope & (DECT_SETTINGS_WRITE_SCOPE_TX | DECT_SETTINGS_WRITE_SCOPE_CLUSTER |
+			      DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION)) &&
+		    next->performance_profile == current->performance_profile &&
+		    (next->tx.max_mcs != current->tx.max_mcs ||
+		     next->cluster.beacon_period != current->cluster.beacon_period ||
+		     next->cluster.rach_conf_resp_win_length !=
+			     current->cluster.rach_conf_resp_win_length ||
+		     memcmp(&next->rach, &current->rach, sizeof(next->rach)))) {
+			next->performance_profile = DECT_SETTINGS_PROFILE_CUSTOM;
+		}
+	}
+	requested->cmd_params.failure_scope_bitmap_out = validate(next);
+	if (requested->cmd_params.failure_scope_bitmap_out) {
+		return -ENOTSUP;
+	}
+	next->cmd_params = (struct dect_settings_cmd_params){0};
+	return 0;
+}
+
+int dect_phy_mac_sample_settings_commit(struct dect_settings *current,
+					const struct dect_settings *next)
+{
+	bool disable_mesh = current->mesh.enabled && !next->mesh.enabled;
+	int ret;
+
+	if (disable_mesh) {
+		ret = dect_phy_mac_mesh_settings_set(false);
+		if (ret) {
+			return ret;
+		}
+	}
+	ret = settings_save_one(STORAGE_KEY_V3, next, sizeof(*next));
+
+	if (!ret) {
+		apply(next);
+		*current = *next;
+		if (!disable_mesh && next->mesh.enabled) {
+			ret = dect_phy_mac_mesh_settings_set(true);
+		}
+	} else if (disable_mesh) {
+		(void)dect_phy_mac_mesh_settings_set(current->mesh.enabled);
+	}
+	return ret;
+}

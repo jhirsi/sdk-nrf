@@ -1,0 +1,4591 @@
+/*
+ * Copyright (c) 2024 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+
+#include <zephyr/sys/byteorder.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/logging/log.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "dect_phy_mac_sample_log.h"
+#include "dect_phy_mac_mem.h"
+#include "dect_phy_mac_capture.h"
+
+#include "dect_common.h"
+#include "dect_phy_common.h"
+#include "dect_common_utils.h"
+#include "dect_common_settings.h"
+
+#include "dect_phy_api_scheduler.h"
+#include "dect_phy_ctrl.h"
+#include "dect_phy_scan.h"
+#include "dect_phy_rx.h"
+
+#include "dect_phy_mac_cluster_beacon.h"
+
+#include "dect_phy_mac_common.h"
+#include "dect_phy_mac_pdu.h"
+#include "dect_phy_mac_ctrl.h"
+#include "dect_phy_mac_ft_assoc.h"
+#include "dect_phy_mac_harq.h"
+#include "dect_phy_mac_link.h"
+#include "dect_phy_common_rx.h"
+#include "dect_phy_mac_radio.h"
+#include "dect_phy_mac_channel.h"
+#include "dect_phy_mac_client.h"
+#include "dect_phy_mac_nbr.h"
+#include "dect_phy_mac_nbr_bg_scan.h"
+#include "dect_phy_mac_mesh.h"
+#include "dect_phy_mac_ssr.h"
+#include "dect_phy_mac_security.h"
+#include "dect_phy_mac_capability.h"
+#include "dect_phy_mac_rd_id.h"
+
+LOG_MODULE_REGISTER(dect_phy_mac_cluster_beacon, LOG_LEVEL_INF);
+
+/* Encoded Broadcast Indication IE for paging with a short RD ID, including MUX header */
+#define DECT_PHY_MAC_CLUSTER_BEACON_PAGING_IE_LEN (2 + DECT_PHY_MAC_BROADCAST_IND_IE_MIN_LEN)
+
+static struct dect_phy_mac_cluster_beacon_data {
+	bool running;
+	dect_phy_mac_radio_token_t reservation;
+
+	uint8_t next_sfn;
+	uint16_t tx_seq_nbr;
+
+	uint8_t encoded_cluster_beacon_pdu[DECT_DATA_MAX_LEN];
+	uint16_t encoded_cluster_beacon_pdu_len;
+
+	dect_phy_mac_cluster_beacon_t last_cluster_beacon_msg;
+	dect_phy_mac_random_access_resource_ie_t last_rach_ie;
+	uint64_t last_tx_frame_time;
+	uint64_t first_tx_frame_time;
+	uint8_t scheduled_slots;
+	/* The announced 'DECT delay' of the RACH, fixed for the cluster */
+	bool ra_dect_delay;
+	/* RACH fill limit that fits a PT-FT relay cluster between parent windows, 0 for none */
+	uint8_t relay_fill_percent;
+	struct dect_phy_mac_radio_window reservation_window;
+
+	struct dect_phy_mac_beacon_start_params start_params;
+} beacon_data;
+
+static uint32_t cluster_generation;
+static bool cluster_paused;
+static struct dect_phy_mac_beacon_start_params cluster_paused_params;
+static uint64_t cluster_paused_first;
+static struct {
+	bool valid;
+	uint32_t network;
+	uint32_t local;
+	uint16_t channel;
+	uint32_t interval_ms;
+	uint64_t start_time;
+	uint64_t phase;
+} ft_beacon_phase;
+static void dect_phy_mac_cluster_beacon_direct_state_reset(void);
+
+static int cluster_beacon_period_code(uint32_t interval_ms)
+{
+	switch (interval_ms) {
+	case 0:
+	case 2000:
+		return DECT_PHY_MAC_CLUSTER_BEACON_PERIOD_2000MS;
+	case 500:
+		return DECT_PHY_MAC_CLUSTER_BEACON_PERIOD_500MS;
+	case 1000:
+		return DECT_PHY_MAC_CLUSTER_BEACON_PERIOD_1000MS;
+	case 1500:
+		return DECT_PHY_MAC_CLUSTER_BEACON_PERIOD_1500MS;
+	case 4000:
+		return DECT_PHY_MAC_CLUSTER_BEACON_PERIOD_4000MS;
+	default:
+		return -EINVAL;
+	}
+}
+
+static uint32_t cluster_beacon_interval_ms(uint32_t interval_ms)
+{
+	return interval_ms ? interval_ms : DECT_PHY_MAC_CLUSTER_BEACON_INTERVAL_MS;
+}
+
+static uint8_t cluster_beacon_fill_percentage(void)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+
+	if (beacon_data.relay_fill_percent) {
+		return MIN(settings->rach.fill_percentage, beacon_data.relay_fill_percent);
+	}
+	return settings->rach.fill_percentage;
+}
+
+static uint8_t cluster_beacon_ra_validity(uint32_t interval_ms)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+
+	return dect_phy_mac_cluster_beacon_ra_validity(
+		interval_ms, cluster_beacon_fill_percentage(), settings->rach.start_subslot,
+		settings->rach.length_slots, settings->rach.response_window_length,
+		beacon_data.ra_dect_delay);
+}
+
+static uint64_t dect_phy_mac_cluster_beacon_ra_end_get(uint64_t frame_start);
+static uint32_t cluster_beacon_ra_rx_duration_get(uint32_t handle, uint64_t frame_time);
+
+#define CLUSTER_DIRECT_OP_COUNT 24
+/* Beacon TX, LMS, HARQ, RA responses, and restarts share the direct-op pool. */
+#define CLUSTER_RACH_PIPELINE_RESERVED 10
+#define CLUSTER_RACH_SCHEDULER_INFLIGHT_MAX (CLUSTER_DIRECT_OP_COUNT - \
+					     CLUSTER_RACH_PIPELINE_RESERVED)
+/* Measured admission ~214 us + TX API 31 us + one app-clock tick ~31 us. */
+#define DECT_PHY_MAC_RA_TX_SUBMISSION_GUARD_US 300
+/* Time from the RA request end to the response end that the modem latency info doesn't
+ * cover: PDC delivery, decoding and MIC check, response encoding and the response airtime.
+ * Derived from nRF9151 FT deadline misses of up to 958 us in standby, with a secured
+ * association response at MCS 4, when the RA RX was still cancelled before the response.
+ * TODO: re-measure without the cancellation.
+ */
+#define DECT_PHY_MAC_RA_RESP_PROCESSING_US 2600
+/* The scheduled RA RX opens this much before the RA resource, so that its gain has settled
+ * for a request at the first RA symbol. On hardware, strong requests at the RA start had
+ * PDC CRC errors in about a third of the cases when the RX opened at the RA start.
+ */
+#define DECT_PHY_MAC_RA_RX_LEAD_IN (2 * NRF_MODEM_DECT_SYMBOL_DURATION)
+
+static struct {
+	dect_phy_mac_radio_token_t cookie;
+	uint32_t handle;
+	uint32_t logical_handle;
+	bool submitting;
+	bool cancel_requested;
+} cluster_direct_ops[CLUSTER_DIRECT_OP_COUNT];
+static struct k_spinlock cluster_direct_lock;
+static uint32_t cluster_direct_next_handle = DECT_PHY_MAC_CLUSTER_DIRECT_HANDLE_START;
+static atomic_t cluster_rach_scheduler_inflight;
+
+static int cluster_beacon_rach_inflight_count(void)
+{
+	int count = atomic_get(&cluster_rach_scheduler_inflight);
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (cluster_direct_ops[i].cookie &&
+		    DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(
+			    cluster_direct_ops[i].logical_handle)) {
+			count++;
+		}
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	return count;
+}
+
+bool dect_phy_mac_cluster_beacon_direct_active(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	bool active = false;
+
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		active |= cluster_direct_ops[i].cookie != 0;
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	return active || dect_phy_mac_channel_active() ||
+	       dect_phy_mac_radio_role_active(DECT_PHY_MAC_RADIO_CLUSTER);
+}
+
+static uint32_t dect_phy_mac_cluster_beacon_direct_logical_handle(uint32_t handle)
+{
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	uint32_t logical = handle;
+
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (cluster_direct_ops[i].cookie && cluster_direct_ops[i].handle == handle) {
+			logical = cluster_direct_ops[i].logical_handle;
+			break;
+		}
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	return logical;
+}
+
+/* Only a request received on an owned RA RX has a response window. Another RX, such as the
+ * client RX of a PT-FT, can also receive a PDC addressed to this FT.
+ */
+static bool dect_phy_mac_cluster_beacon_ra_rx_owned(uint32_t rx_handle)
+{
+	return DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(
+		dect_phy_mac_cluster_beacon_direct_logical_handle(rx_handle));
+}
+
+static int dect_phy_mac_cluster_beacon_direct_prepare(
+	uint32_t *handle, uint64_t start, uint64_t duration, uint16_t channel,
+	dect_phy_mac_radio_token_t *cookie)
+{
+	*cookie = 0;
+	if (!(dect_common_settings_mac_device_type_get() & DECT_PHY_MAC_DEVICE_TYPE_FT)) {
+		return -EACCES;
+	}
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	int ret = -ENOMEM;
+
+	if (!beacon_data.running || !beacon_data.reservation) {
+		ret = -ESHUTDOWN;
+		goto exit;
+	}
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		/* A restart RX stopped at a request PDC can complete after its successor is
+		 * queued: ra_rx_restart keeps a single restart active.
+		 */
+		if (cluster_direct_ops[i].cookie &&
+		    cluster_direct_ops[i].logical_handle == *handle &&
+		    *handle != DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE) {
+			ret = -EBUSY;
+			goto exit;
+		}
+	}
+	if (DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(*handle) &&
+	    *handle != DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE &&
+	    cluster_beacon_rach_inflight_count() >= CLUSTER_RACH_SCHEDULER_INFLIGHT_MAX) {
+		ret = -EBUSY;
+		goto exit;
+	}
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (cluster_direct_ops[i].cookie) {
+			continue;
+		}
+		uint32_t logical = *handle;
+		uint32_t actual = dect_phy_ops_handle_next(&cluster_direct_next_handle,
+							   DECT_PHY_MAC_CLUSTER_DIRECT_HANDLE_START,
+							   DECT_PHY_MAC_CLUSTER_DIRECT_HANDLE_END);
+
+		ret = dect_phy_mac_radio_prepare(beacon_data.reservation, actual, start,
+						 duration, channel, cookie);
+		if (!ret) {
+			cluster_direct_ops[i].cookie = *cookie;
+			cluster_direct_ops[i].handle = actual;
+			cluster_direct_ops[i].logical_handle = logical;
+			cluster_direct_ops[i].submitting = true;
+			cluster_direct_ops[i].cancel_requested = false;
+			*handle = actual;
+		}
+		break;
+	}
+exit:
+	k_spin_unlock(&cluster_direct_lock, key);
+	if (ret) {
+		LOG_ERR("Direct cluster operation admission failed: %d", ret);
+	}
+	return ret;
+}
+
+static uint32_t dect_phy_mac_cluster_beacon_direct_complete(uint32_t handle)
+{
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	uint32_t logical = handle;
+
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (cluster_direct_ops[i].cookie && cluster_direct_ops[i].handle == handle) {
+			logical = cluster_direct_ops[i].logical_handle;
+			dect_phy_mac_radio_retire(cluster_direct_ops[i].cookie);
+			cluster_direct_ops[i].cookie = 0;
+			break;
+		}
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	return logical;
+}
+
+static void dect_phy_mac_cluster_beacon_direct_cancel(uint32_t handle)
+{
+	int ret = nrf_modem_dect_phy_cancel(handle);
+
+	if (ret) {
+		LOG_ERR("Cannot cancel direct cluster operation %u: %d", handle, ret);
+	}
+}
+
+static void dect_phy_mac_cluster_beacon_direct_submitted(
+	dect_phy_mac_radio_token_t cookie, int status)
+{
+	if (!cookie) {
+		return;
+	}
+	uint32_t cancel_handle = 0;
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (cluster_direct_ops[i].cookie != cookie) {
+			continue;
+		}
+		if (status) {
+			dect_phy_mac_radio_retire(cookie);
+			cluster_direct_ops[i].cookie = 0;
+		} else {
+			cluster_direct_ops[i].submitting = false;
+			if (cluster_direct_ops[i].cancel_requested) {
+				(void)dect_phy_mac_radio_cancel(cookie);
+				cancel_handle = cluster_direct_ops[i].handle;
+			}
+		}
+		break;
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	if (cancel_handle) {
+		dect_phy_mac_cluster_beacon_direct_cancel(cancel_handle);
+	}
+}
+
+static void dect_phy_mac_cluster_beacon_direct_stop(void)
+{
+	uint32_t handles[CLUSTER_DIRECT_OP_COUNT];
+	int count = 0;
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+
+	beacon_data.running = false;
+	for (int i = 0; i < ARRAY_SIZE(cluster_direct_ops); i++) {
+		if (!cluster_direct_ops[i].cookie) {
+			continue;
+		}
+		cluster_direct_ops[i].cancel_requested = true;
+		if (!cluster_direct_ops[i].submitting) {
+			(void)dect_phy_mac_radio_cancel(cluster_direct_ops[i].cookie);
+			handles[count++] = cluster_direct_ops[i].handle;
+		}
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	for (int i = 0; i < count; i++) {
+		dect_phy_mac_cluster_beacon_direct_cancel(handles[i]);
+	}
+}
+
+struct dect_phy_mac_cluster_beacon_lms_rssi_scan_data {
+	int8_t busy_rssi_limit;
+	int8_t free_rssi_limit;
+
+	/* Cluster reservations in symbol resolution within a frame */
+	bool cluster_beacon_reserved_symbols_in_frame[DECT_RADIO_FRAME_SYMBOL_COUNT];
+	bool cluster_ra_reserved_symbols_in_frame[DECT_RADIO_FRAME_SYMBOL_COUNT];
+
+	enum dect_phy_rssi_scan_data_result_verdict
+		scan_result_symbols_in_frame[DECT_RADIO_FRAME_SYMBOL_COUNT];
+} lms_rssi_scan_data;
+
+extern struct k_work_q dect_phy_ctrl_work_q;
+
+/* Serializes beacon re-encoding between the ctrl thread and the ctrl work queue */
+static K_MUTEX_DEFINE(beacon_encode_mutex);
+
+/* Busy-channel cluster migration (TS 103 636-4 V2.2.1, 5.1.3 LMS and 6.4.2.3 Next Channel).
+ * A busy LMS skips that beacon occurrence. An LBT busy result of a cluster TX counts as a busy
+ * result without skipping a beacon; this is a project-specific addition. After
+ * CLUSTER_MIGRATION_BUSY_LIMIT consecutive busy results, the FT picks the best channel of a
+ * background reselection survey and announces it with Next Channel. The cluster moves at the
+ * end of the radio window of the announcing period, or unannounced after
+ * CLUSTER_MIGRATION_ANNOUNCE_PERIODS periods without one.
+ */
+#define CLUSTER_MIGRATION_BUSY_LIMIT CONFIG_DECT_PHY_MAC_SAMPLE_CLUSTER_MIGRATION_BUSY_LIMIT
+#define CLUSTER_MIGRATION_ANNOUNCE_PERIODS 3
+#define CLUSTER_MIGRATION_FAILED_COUNT 4
+/* Later than this before the TX, a beacon cancel could hit the next occurrence instead. */
+#define CLUSTER_MIGRATION_CANCEL_GUARD MS_TO_MODEM_TICKS(2)
+/* An LBT-triggered move is anchored to a beacon at least this far ahead. */
+#define CLUSTER_MIGRATION_LBT_ANCHOR_GUARD (4 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS)
+
+static struct k_spinlock migration_lock;
+static struct {
+	bool running;
+	uint16_t channel;
+	/* Latest LMS verdict, from modem event context to the control queue */
+	bool lms_pending;
+	bool lms_busy;
+	uint64_t lms_tx_time;
+	uint64_t skip_tx_time;
+	uint8_t busy_streak;
+	/* A busy LMS is part of the streak: only a free LMS resets it */
+	bool streak_has_lms;
+	/* LBT busy results of cluster TXs not yet counted by the control queue */
+	uint8_t lbt_busy_pending;
+	bool survey_started;
+	uint64_t survey_tx_time;
+	uint16_t next_channel;
+	uint64_t decision_tx_time;
+	uint64_t announce_frame;
+	bool announced;
+	uint64_t switch_tx_time;
+	uint16_t failed[CLUSTER_MIGRATION_FAILED_COUNT];
+	uint8_t failed_next;
+	uint32_t skipped;
+	uint32_t switches;
+	uint32_t unannounced;
+} migration;
+
+static void cluster_migration_lms_worker(struct k_work *work);
+static K_WORK_DEFINE(cluster_migration_lms_work, cluster_migration_lms_worker);
+static void cluster_migration_lbt_worker(struct k_work *work);
+static K_WORK_DEFINE(cluster_migration_lbt_work, cluster_migration_lbt_worker);
+static void cluster_migration_switch_worker(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(cluster_migration_switch_work, cluster_migration_switch_worker);
+
+static uint64_t cluster_migration_period(void)
+{
+	return MS_TO_MODEM_TICKS(
+		cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms));
+}
+
+/* One frame after the radio window around the beacon at tx_time, including its RA tail. */
+static uint64_t cluster_migration_window_end(uint64_t tx_time)
+{
+	return tx_time - 2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS +
+	       beacon_data.reservation_window.duration + beacon_data.reservation_window.after +
+	       DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+}
+
+static k_timeout_t cluster_migration_delay(uint64_t target)
+{
+	uint64_t now = dect_app_modem_time_now();
+
+	return target > now ? K_MSEC(DIV_ROUND_UP(target - now, MS_TO_MODEM_TICKS(1))) :
+		K_NO_WAIT;
+}
+
+/* Called with migration_lock held. */
+static void cluster_migration_failed_push(uint16_t channel)
+{
+	migration.failed[migration.failed_next] = channel;
+	migration.failed_next = (migration.failed_next + 1) % CLUSTER_MIGRATION_FAILED_COUNT;
+}
+
+static void cluster_migration_tx_cancel(uint64_t tx_time)
+{
+	/* The TX item already holds the next occurrence after this one has been sent. */
+	if (dect_app_modem_time_now() + CLUSTER_MIGRATION_CANCEL_GUARD >= tx_time) {
+		dect_mac_warn("Cluster beacon at %llu too close to cancel", tx_time);
+		return;
+	}
+	int ret = nrf_modem_dect_phy_cancel(DECT_PHY_MAC_BEACON_TX_HANDLE);
+
+	if (ret) {
+		dect_mac_warn("Cannot cancel cluster beacon at %llu: %d", tx_time, ret);
+	}
+}
+
+static void cluster_migration_start(uint16_t channel)
+{
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	memset(&migration, 0, sizeof(migration));
+	migration.channel = channel;
+	migration.running = true;
+	k_spin_unlock(&migration_lock, key);
+}
+
+static void cluster_migration_stop(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+	bool survey = migration.survey_started;
+
+	migration.running = false;
+	migration.lms_pending = false;
+	migration.lbt_busy_pending = 0;
+	migration.survey_started = false;
+	migration.next_channel = 0;
+	migration.announced = false;
+	migration.busy_streak = 0;
+	migration.streak_has_lms = false;
+	k_spin_unlock(&migration_lock, key);
+	(void)k_work_cancel(&cluster_migration_lms_work);
+	(void)k_work_cancel(&cluster_migration_lbt_work);
+	(void)k_work_cancel_delayable(&cluster_migration_switch_work);
+	if (survey) {
+		dect_phy_mac_channel_stop();
+	}
+}
+
+static void dect_phy_mac_cluster_beacon_paging_refresh_worker(struct k_work *work_item);
+static K_WORK_DEFINE(beacon_paging_refresh_work, dect_phy_mac_cluster_beacon_paging_refresh_worker);
+
+static void dect_phy_mac_cluster_beacon_scheduler_list_items_remove(void);
+
+static void dect_phy_mac_cluster_beacon_sdu_list_free(sys_dlist_t *sdu_list)
+{
+	sys_dnode_t *node;
+
+	while ((node = sys_dlist_get(sdu_list)) != NULL) {
+		dect_phy_mac_mem_free(CONTAINER_OF(node, dect_phy_mac_sdu_t, dnode));
+	}
+}
+
+static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_params *params,
+					      bool new_paging_round,
+					      uint8_t **target_ptr, /* In/Out */
+					      union nrf_modem_dect_phy_hdr *out_phy_header)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint8_t phy_tx_power = dect_common_utils_dbm_to_phy_tx_power(params->tx_power_dbm);
+	struct dect_phy_ctrl_field_common header = {
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.header_format = DECT_PHY_HEADER_TYPE1, /* Type 1: beacon always with that */
+		.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = 0,
+		.transmit_power = phy_tx_power,
+	};
+	dect_phy_mac_type_header_t type_header = {
+		.version = 0,
+		.security = 0, /* 0b00: Not used */
+		.type = DECT_PHY_MAC_HEADER_TYPE_BEACON,
+	};
+	dect_phy_mac_common_header_t common_header = {
+		.type = DECT_PHY_MAC_HEADER_TYPE_BEACON,
+		.reset = 1,
+		.seq_nbr = 0,
+		.nw_id = ((current_settings->common.network_id >> 8) &
+			  DECT_COMMON_UTILS_BIT_MASK_24BIT), /* 24 MSB bits */
+		.transmitter_id = current_settings->common.transmitter_id,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+
+	pdu_ptr = dect_phy_mac_pdu_type_header_encode(&type_header, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_common_header_encode(&common_header, pdu_ptr);
+
+	sys_dlist_t sdu_list;
+	dect_phy_mac_sdu_t *beacon_sdu_list_item = dect_phy_mac_sdu_alloc(0);
+
+	if (beacon_sdu_list_item == NULL) {
+		return -ENOMEM;
+	}
+	k_spinlock_key_t migration_key = k_spin_lock(&migration_lock);
+	uint16_t next_channel = migration.next_channel;
+
+	k_spin_unlock(&migration_lock, migration_key);
+	dect_phy_mac_mux_header_t mux_header1 = {
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_CLUSTER_BEACON,
+	};
+	/* TS 103 636-4 V2.2.1, 6.4.2.3 and Table 6.4.2.3-1: Next Channel 1 announces a
+	 * different cluster channel for the next cluster beacon period. Clusters Max TX
+	 * Power is the unicast limit in the cluster (clause 5.1.6). Without the field, the
+	 * PTs use the beacon Transmit Power, so a limit below the lowest code of
+	 * Table 6.2.1-3b leaves the field out.
+	 */
+	bool cluster_max_included =
+		params->cluster_max_tx_power_dbm >= DECT_PHY_MAC_CLUSTER_MAX_TX_POWER_MIN_DBM;
+	dect_phy_mac_cluster_beacon_t cluster_beacon_msg = {
+		.system_frame_number = beacon_data.next_sfn,
+		.tx_pwr_bit = cluster_max_included,
+		.pwr_const_bit = 0,
+		.frame_offset_bit = 0,
+		.next_channel_bit = next_channel != 0,
+		.next_cluster_channel = next_channel,
+		.time_to_next = 0,
+		.nw_beacon_period = DECT_PHY_MAC_NW_BEACON_PERIOD_50MS,
+		.cluster_beacon_period = cluster_beacon_period_code(params->beacon_interval_ms),
+		.count_to_trigger = 0,
+		.relative_quality = 0,
+		.min_quality = 0,
+		.max_phy_tx_power = cluster_max_included ?
+			dect_common_utils_dbm_to_phy_tx_power(params->cluster_max_tx_power_dbm) : 0,
+	};
+
+	/* Minimum 4 octets, the optional TX power octet and 2 octets for the next channel */
+	mux_header1.payload_length = DECT_PHY_MAC_CLUSTER_BEACON_MIN_LEN +
+				     (cluster_max_included ? 1 : 0) + (next_channel ? 2 : 0);
+	beacon_sdu_list_item->mux_header = mux_header1;
+	beacon_sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_TYPE_CLUSTER_BEACON;
+	beacon_sdu_list_item->message.cluster_beacon = cluster_beacon_msg;
+	sys_dlist_init(&sdu_list);
+	sys_dlist_append(&sdu_list, &beacon_sdu_list_item->dnode);
+
+	/* RACH IE encoding */
+	dect_phy_mac_sdu_t *rach_sdu_list_item = dect_phy_mac_sdu_alloc(0);
+
+	if (rach_sdu_list_item == NULL) {
+		dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+		return -ENOMEM;
+	}
+	dect_phy_mac_mux_header_t mux_header2 = {
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_RANDOM_ACCESS_RESOURCE_IE,
+		.payload_length = 8,
+	};
+	/* ETSI TS 103 636-4 V1.5.1, 5.3.2 and 6.4.3.4: announce RA resources and CW.
+	 * The resource layout and nonzero CW minimum below are local configuration choices.
+	 */
+	dect_phy_mac_random_access_resource_ie_t rach_ie = {
+		.channel_included = false,
+		.channel2_included = false,
+		.sfn_included = true,
+		.system_frame_number = DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN,
+		.length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.length = current_settings->rach.length_slots,
+		.start_subslot = current_settings->rach.start_subslot,
+		.max_rach_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.max_rach_length = current_settings->rach.max_transmission_length_slots,
+		.dect_delay = beacon_data.ra_dect_delay,
+		.response_win = current_settings->rach.response_window_length,
+		.validity = cluster_beacon_ra_validity(params->beacon_interval_ms),
+		.repeat = DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES,
+		.repetition = current_settings->rach.repetition,
+		.cw_min_sig = current_settings->rach.cw_min_sig,
+		.cw_max_sig = current_settings->rach.cw_max_sig,
+	};
+
+	rach_sdu_list_item->mux_header = mux_header2;
+	rach_sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_RANDOM_ACCESS_RESOURCE_IE;
+	rach_sdu_list_item->message.rach_ie = rach_ie;
+	sys_dlist_append(&sdu_list, &rach_sdu_list_item->dnode);
+
+	dect_phy_mac_route_info_t route;
+
+	if (dect_phy_mac_mesh_route_get(&route)) {
+		dect_phy_mac_sdu_t *route_sdu = dect_phy_mac_sdu_alloc(0);
+
+		if (!route_sdu) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return -ENOMEM;
+		}
+		route_sdu->mux_header = (dect_phy_mac_mux_header_t) {
+			.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+			.ie_type = DECT_PHY_MAC_IE_TYPE_ROUTE_INFO_IE,
+			.payload_length = DECT_PHY_MAC_ROUTE_INFO_LEN,
+		};
+		route_sdu->message_type = DECT_PHY_MAC_MESSAGE_ROUTE_INFO;
+		route_sdu->message.route_info = route;
+		sys_dlist_append(&sdu_list, &route_sdu->dnode);
+	}
+
+	/* Paging of associated PTs that have data pending */
+	uint16_t paged_short_rd_ids[CONFIG_DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_PER_BEACON];
+	int paging_count = dect_phy_mac_ft_assoc_paging_rd_ids_get(
+		paged_short_rd_ids, CONFIG_DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_PER_BEACON,
+		new_paging_round);
+
+	for (int i = 0; i < paging_count; i++) {
+		dect_phy_mac_sdu_t *paging_sdu_list_item = dect_phy_mac_sdu_alloc(0);
+
+		if (paging_sdu_list_item == NULL) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return -ENOMEM;
+		}
+		paging_sdu_list_item->mux_header = (dect_phy_mac_mux_header_t){
+			.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+			.ie_type = DECT_PHY_MAC_IE_TYPE_BROADCAST_IND_IE,
+			.payload_length = DECT_PHY_MAC_BROADCAST_IND_IE_MIN_LEN,
+		};
+		paging_sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_BROADCAST_IND_IE;
+		paging_sdu_list_item->message.broadcast_ind = (dect_phy_mac_broadcast_ind_ie_t){
+			.indication_type = DECT_PHY_MAC_BROADCAST_IND_TYPE_PAGING,
+			.long_id = false,
+			.feedback = DECT_PHY_MAC_BROADCAST_IND_FEEDBACK_NONE,
+			.rd_id = paged_short_rd_ids[i],
+		};
+		sys_dlist_append(&sdu_list, &paging_sdu_list_item->dnode);
+	}
+
+	/* ETSI TS 103 636-4 V2.2.1, clause 5.6, sets no order among IEs. The Source Routing IE
+	 * goes last so that a receiver that stops decoding at an IE type it does not know still
+	 * gets the paging IEs.
+	 */
+	dect_phy_mac_source_routing_t source_routing;
+	bool source_routing_present = dect_phy_mac_ssr_info_get(&source_routing);
+
+	if (source_routing_present) {
+		dect_phy_mac_sdu_t *sdu = dect_phy_mac_sdu_alloc(0);
+
+		if (!sdu) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return -ENOMEM;
+		}
+		sdu->mux_header = (dect_phy_mac_mux_header_t) {
+			.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+			.ie_type = DECT_PHY_MAC_IE_TYPE_SOURCE_ROUTING,
+			.payload_length = DECT_PHY_MAC_SOURCE_ROUTING_LEN,
+		};
+		sdu->message_type = DECT_PHY_MAC_MESSAGE_SOURCE_ROUTING;
+		sdu->message.source_routing = source_routing;
+		sys_dlist_append(&sdu_list, &sdu->dnode);
+	}
+
+	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
+
+	/* Length so far  */
+	uint16_t encoded_pdu_length = pdu_ptr - *target_ptr + dect_phy_mac_security_overhead();
+
+	/* Reserve room for max paging and Next Cluster Channel so that the beacon length stays
+	 * the same over updates.
+	 */
+	header.packet_length = dect_common_utils_phy_packet_length_calculate(
+		encoded_pdu_length + (next_channel ? 0 : 2) +
+			(IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_ROUTE_SSR) &&
+			 !source_routing_present ? 2 + DECT_PHY_MAC_SOURCE_ROUTING_LEN : 0) +
+			((CONFIG_DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_PER_BEACON - paging_count) *
+			 DECT_PHY_MAC_CLUSTER_BEACON_PAGING_IE_LEN),
+		header.packet_length_type, header.df_mcs);
+	if (header.packet_length < 0) {
+		dect_mac_error("(%s): Phy pkt len calculation failed", (__func__));
+		return -EINVAL;
+	}
+	int16_t total_byte_count =
+		dect_common_utils_slots_in_bytes(header.packet_length, header.df_mcs);
+
+	if (total_byte_count <= 0) {
+		dect_mac_error("Unsupported slot/mcs combination");
+		return -EINVAL;
+	}
+
+	/* Fill padding if needed */
+	int16_t padding_need = total_byte_count - encoded_pdu_length;
+
+	int err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list, padding_need);
+
+	if (err) {
+		dect_mac_warn("(%s): Failed to add padding: err %d (continue)", __func__, err);
+	}
+
+	err = dect_phy_mac_security_tx(UINT32_MAX, *target_ptr, &pdu_ptr, false, false);
+	if (err) {
+		dect_mac_error("Cannot secure beacon: %d", err);
+		return err;
+	}
+	*target_ptr = pdu_ptr;
+
+	union nrf_modem_dect_phy_hdr phy_header;
+
+	memcpy(out_phy_header, &header, sizeof(phy_header.type_1));
+	beacon_data.last_cluster_beacon_msg = cluster_beacon_msg;
+	beacon_data.last_rach_ie = rach_ie;
+
+	return header.packet_length;
+}
+
+void dect_phy_mac_ctrl_lms_rssi_scan_data_init(int beacon_tx_slot_count)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+
+	memset(&lms_rssi_scan_data, 0, sizeof(lms_rssi_scan_data));
+
+	lms_rssi_scan_data.busy_rssi_limit = current_settings->rssi_scan.busy_threshold;
+	lms_rssi_scan_data.free_rssi_limit = current_settings->rssi_scan.free_threshold;
+
+	int beacon_tx_symbols =
+		beacon_tx_slot_count * DECT_RADIO_SLOT_SYMBOL_COUNT;
+
+	for (int i = 0; i < beacon_tx_symbols && i < DECT_RADIO_FRAME_SYMBOL_COUNT; i++) {
+		lms_rssi_scan_data.cluster_beacon_reserved_symbols_in_frame[i] = true;
+	}
+
+	/* ETSI TS 103 636-4 V2.2.1, 6.4.3.4: Start subslot indexes the first RA subslot. */
+	int beacon_ra_start_symbols = current_settings->rach.start_subslot *
+				      DECT_RADIO_SUBSLOT_SYMBOL_COUNT;
+	int beacon_ra_end_symbols =
+		beacon_ra_start_symbols +
+		(current_settings->rach.length_slots * DECT_RADIO_SLOT_SYMBOL_COUNT);
+
+	for (int i = beacon_ra_start_symbols;
+	     i < beacon_ra_end_symbols && i < DECT_RADIO_FRAME_SYMBOL_COUNT; i++) {
+		lms_rssi_scan_data.cluster_ra_reserved_symbols_in_frame[i] = true;
+	}
+}
+
+void dect_phy_mac_ctrl_cluster_beacon_phy_api_direct_rssi_cb(
+	const struct nrf_modem_dect_phy_rssi_event *p_meas_results)
+{
+	/* Handle Last Minute Scan results. This assumes that start time was frame start. */
+	bool busy_in_beacon_tx = false;
+	bool busy_in_rach = false;
+
+	if (p_meas_results->handle != DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE) {
+		return;
+	}
+	for (int i = 0; i < p_meas_results->meas_len && i < DECT_RADIO_FRAME_SYMBOL_COUNT; i++) {
+		int8_t curr_meas = p_meas_results->meas[i];
+		enum dect_phy_rssi_scan_data_result_verdict current_verdict;
+
+		/* TODO: Saturated and unmeasured symbols are ignored; invalid coverage does not
+		 * gate beacon TX or RA announcements. See DESIGN_mac.rst, Open questions:
+		 * bounded LMS failure handling (TS 103 636-4 V2.2.1, 5.1.3 and 5.3.2).
+		 */
+		if (curr_meas < 0) {
+			if (curr_meas > lms_rssi_scan_data.busy_rssi_limit) {
+				current_verdict = DECT_PHY_RSSI_SCAN_VERDICT_BUSY;
+			} else if (curr_meas <= lms_rssi_scan_data.free_rssi_limit) {
+				current_verdict = DECT_PHY_RSSI_SCAN_VERDICT_FREE;
+			} else {
+				current_verdict = DECT_PHY_RSSI_SCAN_VERDICT_POSSIBLE;
+			}
+			lms_rssi_scan_data.scan_result_symbols_in_frame[i] = current_verdict;
+
+			if (current_verdict == DECT_PHY_RSSI_SCAN_VERDICT_BUSY) {
+				if (lms_rssi_scan_data
+					.cluster_beacon_reserved_symbols_in_frame[i]) {
+					busy_in_beacon_tx = true;
+				} else if (lms_rssi_scan_data
+						.cluster_ra_reserved_symbols_in_frame[i]) {
+					busy_in_rach = true;
+				}
+			}
+		}
+	}
+
+	/* TS 103 636-4 V2.2.1, 5.1.3: the LMS gates both own transmission and announcing
+	 * resources. The beacon announces the RA resource, so busy symbols in either skip this
+	 * beacon occurrence. This runs in modem event context; the control queue does the rest.
+	 */
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	if (!migration.running || p_meas_results->carrier != migration.channel) {
+		/* Stale LMS of an old cluster or of the channel the cluster just left */
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	migration.lms_tx_time =
+		p_meas_results->meas_start_time + 2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	migration.lms_busy = busy_in_beacon_tx || busy_in_rach;
+	migration.lms_pending = true;
+	if (migration.lms_busy) {
+		migration.skip_tx_time = migration.lms_tx_time;
+	}
+	k_spin_unlock(&migration_lock, key);
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &cluster_migration_lms_work);
+}
+
+static void dect_phy_mac_cluster_beacon_to_mdm_cb(
+	struct dect_phy_common_op_completed_params *params, uint64_t frame_time)
+{
+	if (params->status == NRF_MODEM_DECT_PHY_SUCCESS) {
+		beacon_data.last_tx_frame_time = frame_time;
+	}
+}
+
+static void dect_phy_mac_cluster_beacon_tx_completed(
+	struct dect_phy_common_op_completed_params *params, uint64_t frame_time)
+{
+	/* A rejected late payload completes as success without a TX, so require the modem
+	 * acceptance of this very occurrence as well.
+	 */
+	if (params->status != NRF_MODEM_DECT_PHY_SUCCESS ||
+	    beacon_data.last_tx_frame_time != frame_time) {
+		return;
+	}
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	if (migration.running && migration.next_channel && !migration.announced &&
+	    frame_time > migration.decision_tx_time && migration.announce_frame == frame_time) {
+		migration.announced = true;
+		migration.switch_tx_time = frame_time;
+		k_spin_unlock(&migration_lock, key);
+		/* Move right after the radio window of the announcing period. */
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &cluster_migration_switch_work,
+					    cluster_migration_delay(
+						    cluster_migration_window_end(frame_time)));
+		return;
+	}
+	k_spin_unlock(&migration_lock, key);
+}
+
+uint64_t dect_phy_mac_cluster_beacon_last_tx_frame_time_get(void)
+{
+	return beacon_data.last_tx_frame_time;
+}
+
+void dect_phy_mac_cluster_beacon_association_fields_get(
+	uint64_t tx_time, dect_phy_mac_association_req_t *request)
+{
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	uint64_t first = 0;
+	uint64_t period = 0;
+
+	request->ft_mode_bit = beacon_data.running;
+	request->current_cluster_channel_bit = 0;
+	if (request->ft_mode_bit) {
+		first = beacon_data.first_tx_frame_time;
+		period = MS_TO_MODEM_TICKS(
+			cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms));
+		request->nw_beacon_period = DECT_PHY_MAC_NW_BEACON_PERIOD_50MS;
+		request->cluster_beacon_period =
+			cluster_beacon_period_code(beacon_data.start_params.beacon_interval_ms);
+		request->next_cluster_channel = beacon_data.start_params.beacon_channel;
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	if (request->ft_mode_bit) {
+		uint64_t delta = tx_time < first ? first - tx_time :
+			period - (tx_time - first) % period;
+
+		request->time_to_next = delta * 1000 / NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ;
+	}
+}
+
+static int cluster_beacon_rach_radio_prepare(uint64_t reservation, uint32_t handle,
+					     uint64_t start, uint64_t duration, uint16_t channel,
+					     uint64_t *cookie)
+{
+	if (atomic_get(&cluster_rach_scheduler_inflight) >= CLUSTER_RACH_SCHEDULER_INFLIGHT_MAX) {
+		return -EBUSY;
+	}
+	int ret = dect_phy_mac_radio_prepare(reservation, handle, start, duration, channel, cookie);
+
+	if (!ret) {
+		atomic_inc(&cluster_rach_scheduler_inflight);
+	}
+	return ret;
+}
+
+static void cluster_beacon_rach_radio_retire(uint64_t cookie)
+{
+	atomic_dec(&cluster_rach_scheduler_inflight);
+	dect_phy_mac_radio_retire(cookie);
+}
+
+static void dect_phy_mac_cluster_beacon_radio_bind(
+	struct dect_phy_api_scheduler_list_item_config *conf)
+{
+	if (beacon_data.reservation) {
+		conf->radio_reservation = beacon_data.reservation;
+		conf->cb_radio_prepare = dect_phy_mac_radio_prepare;
+		conf->cb_radio_retire = dect_phy_mac_radio_retire;
+	}
+}
+
+static void dect_phy_mac_cluster_beacon_rach_radio_bind(
+	struct dect_phy_api_scheduler_list_item_config *conf)
+{
+	if (beacon_data.reservation) {
+		conf->radio_reservation = beacon_data.reservation;
+		conf->cb_radio_prepare = cluster_beacon_rach_radio_prepare;
+		conf->cb_radio_retire = cluster_beacon_rach_radio_retire;
+	}
+}
+
+/* The own cluster envelope starts with the LMS that precedes the beacon TX. */
+#define CLUSTER_RADIO_LMS_ADVANCE (2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS)
+
+static uint64_t cluster_radio_margin(void)
+{
+	return MAX(dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
+		   dect_phy_ctrl_modem_latency_tx_to_rx_idle_get());
+}
+
+static int dect_phy_mac_cluster_beacon_radio_plan(uint64_t *start, uint16_t channel)
+{
+	if (!(dect_common_settings_mac_device_type_get() & DECT_PHY_MAC_DEVICE_TYPE_FT)) {
+		return -EACCES;
+	}
+	uint64_t margin = cluster_radio_margin();
+	uint64_t lms_advance = CLUSTER_RADIO_LMS_ADVANCE;
+	uint32_t interval_ms = beacon_data.start_params.beacon_interval_ms;
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t period = MS_TO_MODEM_TICKS(cluster_beacon_interval_ms(interval_ms));
+
+	if (*start < lms_advance || margin > UINT32_MAX || cluster_generation == UINT32_MAX ||
+	    *start > UINT64_MAX - period) {
+		dect_mac_error("Invalid own-cluster radio timing/generation");
+		return -ERANGE;
+	}
+	/* Include the response tail of a request in the last advertised RACH. */
+	struct dect_phy_mac_radio_window window = {
+		.owner = {
+			.role = DECT_PHY_MAC_RADIO_CLUSTER,
+			.generation = ++cluster_generation,
+		},
+		.start = *start - lms_advance,
+		.duration = dect_phy_mac_cluster_beacon_radio_duration(
+			interval_ms, settings->rach.start_subslot, settings->rach.length_slots,
+			settings->rach.response_window_length, beacon_data.ra_dect_delay,
+			cluster_beacon_fill_percentage()),
+		.period = period,
+		.before = margin,
+		.after = margin,
+		.channel = channel,
+	};
+	uint64_t latest = window.start + period;
+	int ret;
+
+	while (true) {
+		ret = dect_phy_mac_radio_reserve_next(&window, latest,
+			DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS, &beacon_data.reservation);
+		if (ret) {
+			break;
+		}
+		ret = dect_phy_mac_client_parent_service_check(window.start + window.duration);
+		if (!ret) {
+			beacon_data.reservation_window = window;
+			*start = window.start + lms_advance;
+			return 0;
+		}
+		(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+		beacon_data.reservation = 0;
+		if (ret != -EBUSY ||
+		    latest - window.start < DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS) {
+			break;
+		}
+		window.start += DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	}
+	dect_mac_error("Own cluster cannot preserve parent tracking and upstream service: %d", ret);
+	return ret;
+}
+
+/* Limit the RACH fill of a PT-FT relay to a share of the time that is free between the parent
+ * tracking windows, so that the own cluster fits and upstream traffic keeps the rest. The limit
+ * also shapes the advertised random access validity. A cluster that cannot fit stays unlimited
+ * and is rejected by the radio planning.
+ */
+static void cluster_relay_fill_limit(uint32_t interval_ms)
+{
+	struct dect_phy_mac_radio_window parent;
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t period = MS_TO_MODEM_TICKS(interval_ms);
+	uint64_t margin = cluster_radio_margin();
+
+	beacon_data.relay_fill_percent = 0;
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT ||
+	    !dect_phy_mac_nbr_bg_scan_tracking_window_get(&parent) || !parent.period ||
+	    period > UINT32_MAX || parent.period > UINT32_MAX) {
+		return;
+	}
+
+	uint64_t cycle = sys_gcd_u((uint32_t)period, (uint32_t)parent.period);
+	uint64_t fixed = parent.duration + parent.before + parent.after + 2 * margin +
+		dect_phy_mac_cluster_beacon_rach_tail_duration(
+			settings->rach.start_subslot, settings->rach.length_slots,
+			settings->rach.response_window_length, beacon_data.ra_dect_delay) +
+		(2 + DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN) * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+
+	if (fixed + 2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS >= cycle) {
+		dect_mac_warn("Relay cluster does not fit between parent tracking windows");
+		return;
+	}
+
+	/* The largest validity with a total length below the cycle, then the configured share */
+	uint32_t fit = (cycle - fixed - 1) / DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint32_t validity = MAX(2U, fit * CONFIG_DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_SHARE_PERCENT /
+				    100U);
+	uint32_t fill = validity * 100U / (interval_ms / DECT_RADIO_FRAME_DURATION_MS);
+
+	beacon_data.relay_fill_percent = CLAMP(fill, 1U, 100U);
+	if (beacon_data.relay_fill_percent < settings->rach.fill_percentage) {
+		dect_mac_print("Relay cluster RACH fill limited to %u%% to fit between parent "
+			       "tracking windows",
+			       beacon_data.relay_fill_percent);
+	}
+}
+
+/* A relay centers its cluster envelope in the free time between parent tracking windows,
+ * like the reference MAC that starts a relay cluster in the middle of the parent period.
+ * Parent RACH occasions before the envelope stay usable for upstream traffic and parent
+ * clock drift has equal room on both sides.
+ */
+static int cluster_relay_phase_apply(uint32_t interval_ms, uint64_t *start)
+{
+	struct dect_phy_mac_radio_window parent;
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t period = MS_TO_MODEM_TICKS(interval_ms);
+	uint64_t margin = cluster_radio_margin();
+	uint64_t length = dect_phy_mac_cluster_beacon_radio_duration(
+				  interval_ms, settings->rach.start_subslot,
+				  settings->rach.length_slots,
+				  settings->rach.response_window_length,
+				  beacon_data.ra_dect_delay,
+				  cluster_beacon_fill_percentage()) +
+			  2 * margin;
+
+	if (!dect_phy_mac_nbr_bg_scan_tracking_window_get(&parent) || !parent.period ||
+	    period > UINT32_MAX || parent.period > UINT32_MAX || parent.start < parent.before) {
+		return 0;
+	}
+	uint64_t cycle = sys_gcd_u((uint32_t)period, (uint32_t)parent.period);
+	uint64_t parent_length = parent.duration + parent.before + parent.after;
+
+	if (length + parent_length >= cycle) {
+		return 0;
+	}
+	uint64_t phase = ((parent.start - parent.before) % cycle + parent_length +
+			  (cycle - length - parent_length) / 2 + margin +
+			  CLUSTER_RADIO_LMS_ADVANCE) % cycle;
+	uint64_t shift = (phase + cycle - *start % cycle) % cycle;
+
+	if (*start > UINT64_MAX - shift) {
+		return -ERANGE;
+	}
+	*start += shift;
+	return 0;
+}
+
+static int dect_phy_mac_cluster_beacon_start_time_get(uint64_t now, uint16_t channel,
+						     uint64_t *start)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint32_t interval_ms =
+		cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms);
+	uint64_t period = MS_TO_MODEM_TICKS(interval_ms);
+	uint64_t delay = SECONDS_TO_MODEM_TICKS(1);
+
+	if (now > UINT64_MAX - delay) {
+		return -ERANGE;
+	}
+	*start = now + delay;
+	if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		return cluster_relay_phase_apply(interval_ms, start);
+	}
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_FT ||
+	    !ft_beacon_phase.valid || ft_beacon_phase.channel != channel ||
+	    ft_beacon_phase.interval_ms != interval_ms || now < ft_beacon_phase.start_time ||
+	    ft_beacon_phase.network != settings->common.network_id ||
+	    ft_beacon_phase.local != settings->common.transmitter_id) {
+		return 0;
+	}
+	uint64_t phase = *start % period;
+	uint64_t shift = ft_beacon_phase.phase >= phase ? ft_beacon_phase.phase - phase :
+		period - (phase - ft_beacon_phase.phase);
+
+	if (*start > UINT64_MAX - shift) {
+		return -ERANGE;
+	}
+	*start += shift;
+	return 0;
+}
+
+static int cluster_beacon_payload_prepare(uint8_t *buffer, size_t capacity,
+					 uint64_t start, size_t *length, void *context)
+{
+	static uint8_t prepared[DECT_DATA_MAX_LEN];
+	union nrf_modem_dect_phy_hdr header;
+	uint8_t *end = prepared;
+	uint8_t saved_sfn;
+	dect_phy_mac_cluster_beacon_t saved_beacon;
+	dect_phy_mac_random_access_resource_ie_t saved_rach;
+	k_spinlock_key_t key;
+	bool skip;
+	int ret;
+
+	ARG_UNUSED(context);
+	/* Re-encoding from the control queue takes this lock before the scheduler lock.
+	 * Never wait in the opposite direction from the scheduler dispatch callback.
+	 */
+	if (k_mutex_lock(&beacon_encode_mutex, K_NO_WAIT)) {
+		return -EAGAIN;
+	}
+	if (!beacon_data.running || start < beacon_data.first_tx_frame_time) {
+		ret = -ESHUTDOWN;
+		goto exit;
+	}
+	key = k_spin_lock(&migration_lock);
+	skip = migration.running && migration.skip_tx_time == start;
+	k_spin_unlock(&migration_lock, key);
+	if (skip) {
+		/* The LMS of this occurrence was busy and its cancel came before the submission. */
+		ret = -ENODATA;
+		goto exit;
+	}
+	saved_sfn = beacon_data.next_sfn;
+	saved_beacon = beacon_data.last_cluster_beacon_msg;
+	saved_rach = beacon_data.last_rach_ie;
+	beacon_data.next_sfn = (start - beacon_data.first_tx_frame_time) /
+		DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	/* Snapshot pending pages without advancing their round or consuming queued SDUs. */
+	ret = dect_phy_mac_cluster_beacon_encode(&beacon_data.start_params, false,
+						&end, &header);
+	if (ret < 0) {
+		goto restore;
+	}
+	if (ret + 1 != beacon_data.scheduled_slots || end - prepared > capacity) {
+		ret = -EMSGSIZE;
+		goto restore;
+	}
+	memcpy(buffer, prepared, end - prepared);
+	*length = end - prepared;
+	if (beacon_data.last_cluster_beacon_msg.next_channel_bit) {
+		key = k_spin_lock(&migration_lock);
+		migration.announce_frame = start;
+		k_spin_unlock(&migration_lock, key);
+	}
+	ret = 0;
+	goto exit;
+restore:
+	beacon_data.next_sfn = saved_sfn;
+	beacon_data.last_cluster_beacon_msg = saved_beacon;
+	beacon_data.last_rach_ie = saved_rach;
+exit:
+	k_mutex_unlock(&beacon_encode_mutex);
+	return ret;
+}
+
+/* Announce the delayed RA response window when a response can't end within the normal
+ * window (request end + 3 subslots + response window). The response path uses the RX stop
+ * and scheduled TX startup latencies of the active radio mode from the modem latency info,
+ * the minimum LBT and the submission guard. Settings and radio mode changes happen only
+ * while the MAC is idle, so the cluster start sees the current radio mode.
+ */
+static bool dect_phy_mac_cluster_beacon_ra_dect_delay_needed(void)
+{
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t response_end = dect_phy_ctrl_modem_latency_rx_stop_get() +
+				dect_phy_ctrl_modem_latency_for_next_op_get(true) +
+				NRF_MODEM_DECT_LBT_PERIOD_MIN +
+				US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_TX_SUBMISSION_GUARD_US +
+						  DECT_PHY_MAC_RA_RESP_PROCESSING_US);
+	uint64_t window_end = (DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS +
+			       settings->rach.response_window_length + 1) *
+			      DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+
+	return response_end > window_end;
+}
+
+static int cluster_beacon_start(struct dect_phy_mac_beacon_start_params *params,
+				bool preserve_children)
+{
+	if (!params || !dect_phy_mac_cluster_beacon_interval_valid(params->beacon_interval_ms)) {
+		return -EINVAL;
+	}
+	if (beacon_data.running || dect_phy_mac_cluster_beacon_direct_active()) {
+		dect_mac_error("(%s): Beacon running or accepted cluster operations still draining",
+			   __func__);
+		return -EINVAL;
+	}
+	dect_phy_mac_cluster_beacon_direct_state_reset();
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint32_t interval_ms = cluster_beacon_interval_ms(params->beacon_interval_ms);
+	uint32_t interval_mdm_ticks = MS_TO_MODEM_TICKS(interval_ms);
+	uint8_t encoded_beacon_pdu[DECT_DATA_MAX_LEN];
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t slot_count = 0;
+	uint8_t *pdu_ptr = encoded_beacon_pdu;
+	int ret;
+
+	memset(encoded_beacon_pdu, 0, DECT_DATA_MAX_LEN);
+	k_spinlock_key_t key = k_spin_lock(&cluster_direct_lock);
+	uint8_t saved_sfn = beacon_data.next_sfn;
+	uint16_t saved_seq_nbr = beacon_data.tx_seq_nbr;
+	uint64_t saved_first = preserve_children ? cluster_paused_first : 0;
+
+	memset(&beacon_data, 0, sizeof(struct dect_phy_mac_cluster_beacon_data));
+	if (preserve_children) {
+		beacon_data.next_sfn = saved_sfn;
+		beacon_data.tx_seq_nbr = saved_seq_nbr;
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	if (!preserve_children) {
+		dect_phy_mac_ft_assoc_clear_all();
+	}
+
+	/* The delayed window is announced to all PTs: the TS 103 636-4 V2.2.1 clause 6.4.3.4
+	 * NOTE (informative) fallback to the normal window for PTs without D_Delay capability
+	 * could not be met either.
+	 */
+	beacon_data.ra_dect_delay = dect_phy_mac_cluster_beacon_ra_dect_delay_needed();
+	cluster_relay_fill_limit(cluster_beacon_interval_ms(params->beacon_interval_ms));
+
+	/* Encode cluster beacon */
+	ret = dect_phy_mac_cluster_beacon_encode(params, false, &pdu_ptr, &phy_header);
+	if (ret < 0) {
+		dect_mac_error("(%s): Failed to encode beacon", __func__);
+		return ret;
+	}
+	slot_count = ret + 1;
+	beacon_data.scheduled_slots = slot_count;
+	beacon_data.start_params = *params;
+
+	dect_phy_mac_ctrl_lms_rssi_scan_data_init(slot_count);
+
+	/* Schedule beaconing */
+	uint64_t time_now = dect_app_modem_time_now();
+	uint64_t start_time = 0;
+
+	ret = dect_phy_mac_cluster_beacon_start_time_get(time_now, params->beacon_channel,
+						       &start_time);
+	if (ret) {
+		dect_mac_error("Cannot schedule beacon start time: %d", ret);
+		return ret;
+	}
+	if (preserve_children && saved_first) {
+		uint64_t phase = saved_first % interval_mdm_ticks;
+		uint64_t current_phase = start_time % interval_mdm_ticks;
+		uint64_t shift = phase >= current_phase ? phase - current_phase :
+			interval_mdm_ticks - (current_phase - phase);
+
+		if (start_time > UINT64_MAX - shift) {
+			return -ERANGE;
+		}
+		start_time += shift;
+	}
+
+	ret = dect_phy_mac_cluster_beacon_radio_plan(&start_time, params->beacon_channel);
+	if (ret) {
+		return ret;
+	}
+	/* Schedule Last Minute Scannings (LMS) before beacon TX and
+	 * announcing random access resources.
+	 * Due to scheduling delays and lack of stopping of a scheduled TX operation in phy api.
+	 * LMS is done 2 frames before beacon TX but all slots at that frame are covered where
+	 * we are TX/RA.
+	 * Note: this is not exactly compliant with the LMS in MAC spec (which requires
+	 * the scan to be 1 and/or 0.5 frames before resources being announced or own transmission).
+	 */
+	struct dect_phy_api_scheduler_list_item_config *rssi_list_item_conf;
+	struct dect_phy_api_scheduler_list_item *rssi_list_item =
+		dect_phy_api_scheduler_list_item_alloc_rssi_element(&rssi_list_item_conf);
+
+	if (!rssi_list_item) {
+		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_alloc_tx_element failed: No "
+			       "memory to TX a beacon",
+			       __func__);
+		ret = -ENOMEM;
+		goto fail;
+	}
+	rssi_list_item->phy_op_handle = DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE;
+
+	rssi_list_item_conf->channel = params->beacon_channel;
+	rssi_list_item_conf->frame_time =
+		start_time - (2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+	rssi_list_item_conf->start_slot = 0;
+
+	/* Let it run in intervals in a scheduler */
+	rssi_list_item_conf->interval_mdm_ticks = interval_mdm_ticks;
+	rssi_list_item_conf->rssi.rssi_op_params.start_time = rssi_list_item_conf->frame_time;
+	rssi_list_item_conf->rssi.rssi_op_params.handle = rssi_list_item->phy_op_handle;
+	rssi_list_item_conf->rssi.rssi_op_params.carrier = rssi_list_item_conf->channel;
+	rssi_list_item_conf->rssi.rssi_op_params.duration = DECT_RADIO_FRAME_SUBSLOT_COUNT;
+	rssi_list_item_conf->rssi.rssi_op_params.reporting_interval =
+		NRF_MODEM_DECT_PHY_RSSI_INTERVAL_24_SLOTS;
+	dect_phy_mac_cluster_beacon_radio_bind(rssi_list_item_conf);
+
+	/* Add RSSI measurement operation to scheduler list */
+	if (!dect_phy_api_scheduler_list_item_add(rssi_list_item)) {
+		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_add failed for RSSI "
+			   "measurement -- continue",
+			(__func__));
+		dect_phy_api_scheduler_list_item_dealloc(rssi_list_item);
+		if (beacon_data.reservation) {
+			ret = -EBUSY;
+			goto fail;
+		}
+	}
+
+	struct dect_phy_api_scheduler_list_item_config *sched_list_item_conf;
+	struct dect_phy_api_scheduler_list_item *sched_list_item =
+		dect_phy_api_scheduler_list_item_alloc_tx_element(&sched_list_item_conf);
+	uint64_t beacon_frame_time = start_time;
+
+	if (!sched_list_item) {
+		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_alloc_tx_element failed: No "
+			       "memory to TX a beacon",
+			       __func__);
+		ret = -ENOMEM;
+		goto fail;
+	}
+	uint16_t encoded_pdu_length = pdu_ptr - encoded_beacon_pdu;
+
+	sched_list_item_conf->address_info.network_id = current_settings->common.network_id;
+	sched_list_item_conf->address_info.transmitter_long_rd_id =
+		current_settings->common.transmitter_id;
+	sched_list_item_conf->address_info.receiver_long_rd_id = DECT_LONG_RD_ID_BROADCAST;
+
+	sched_list_item_conf->cb_op_to_mdm = dect_phy_mac_cluster_beacon_to_mdm_cb;
+	sched_list_item_conf->cb_op_completed = dect_phy_mac_cluster_beacon_tx_completed;
+
+	sched_list_item_conf->channel = params->beacon_channel;
+	sched_list_item_conf->frame_time = start_time;
+	beacon_frame_time = sched_list_item_conf->frame_time;
+
+	sched_list_item_conf->start_slot = 0;
+
+	/* Let it run in intervals in a scheduler */
+	sched_list_item_conf->interval_mdm_ticks = interval_mdm_ticks;
+	sched_list_item_conf->length_slots = slot_count;
+	sched_list_item_conf->length_subslots = 0;
+
+	sched_list_item_conf->tx.phy_lbt_period = 0;
+
+	sched_list_item->priority = DECT_PRIORITY1_TX;
+
+	sched_list_item->sched_config.tx.encoded_payload_pdu_size = encoded_pdu_length;
+	sched_list_item->sched_config.tx.cb_payload_prepare = cluster_beacon_payload_prepare;
+	sched_list_item->sched_config.tx.payload_buffer_capacity = DECT_DATA_MAX_LEN;
+	memcpy(sched_list_item->sched_config.tx.encoded_payload_pdu, encoded_beacon_pdu,
+	       sched_list_item->sched_config.tx.encoded_payload_pdu_size);
+
+	memcpy(beacon_data.encoded_cluster_beacon_pdu, encoded_beacon_pdu, encoded_pdu_length);
+	beacon_data.encoded_cluster_beacon_pdu_len = encoded_pdu_length;
+
+	sched_list_item->sched_config.tx.header_type = DECT_PHY_HEADER_TYPE1;
+
+	memcpy(&sched_list_item->sched_config.tx.phy_header.type_1, &phy_header.type_1,
+	       sizeof(phy_header.type_1));
+
+	sched_list_item->phy_op_handle = DECT_PHY_MAC_BEACON_TX_HANDLE;
+	dect_phy_mac_cluster_beacon_radio_bind(sched_list_item_conf);
+
+	/* Add beacon tx operation to scheduler list */
+	if (!dect_phy_api_scheduler_list_item_add(sched_list_item)) {
+		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_add failed\n", (__func__));
+		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
+		ret = -EBUSY;
+		goto fail;
+	}
+
+	/* Schedule RACH RXes. Note: no specific LMS for all of these, ie. not strictly
+	 * as mac spec intended. However, LBT shall be used and is used in desh when sending
+	 * to random access resource.
+	 * One item repeats every RA repetition within the RA validity of each beacon interval.
+	 * Rotating handles keep a pending completion from delaying the next occurrence; duration
+	 * for each occurrence follows live RACH geometry through cb_rx_duration_get().
+	 * The item frame time is the RA frame minus the RX lead-in, and the RX ends at the RA end.
+	 */
+	uint64_t rach_frame_time =
+		beacon_frame_time +
+		(DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS) -
+		DECT_PHY_MAC_RA_RX_LEAD_IN;
+	struct dect_phy_api_scheduler_list_item_config *rach_list_item_conf;
+	struct dect_phy_api_scheduler_list_item *rach_list_item =
+		dect_phy_api_scheduler_list_item_alloc_rx_element(&rach_list_item_conf);
+
+	if (!rach_list_item) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+
+	rach_list_item_conf->cb_op_completed = NULL;
+
+	rach_list_item_conf->channel = params->beacon_channel;
+	rach_list_item_conf->frame_time = rach_frame_time;
+	rach_list_item_conf->interval_mdm_ticks = current_settings->rach.repetition *
+						  DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	rach_list_item_conf->interval_period_start = rach_frame_time;
+	rach_list_item_conf->interval_period_mdm_ticks = interval_mdm_ticks;
+	rach_list_item_conf->interval_window_mdm_ticks =
+		DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS * cluster_beacon_ra_validity(interval_ms);
+	rach_list_item_conf->phy_op_handle_range_used = true;
+	rach_list_item_conf->phy_op_handle_range_start = DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_START;
+	rach_list_item_conf->phy_op_handle_range_end =
+		DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE - 1;
+	rach_list_item_conf->cb_rx_duration_get = cluster_beacon_ra_rx_duration_get;
+
+	rach_list_item_conf->start_slot = (current_settings->rach.start_subslot /
+					   DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT);
+	rach_list_item_conf->length_slots = current_settings->rach.length_slots;
+	rach_list_item_conf->length_subslots = 0;
+
+	/* The modem stops a semi-continuous RX after a unicast PDC, so that the response TX and
+	 * the RX restart are queued after it without a cancellation. Continuous RX also doesn't
+	 * receive header format 000 (HARQ) packets.
+	 */
+	rach_list_item_conf->rx.mode = NRF_MODEM_DECT_PHY_RX_MODE_SEMICONTINUOUS;
+	rach_list_item_conf->rx.expected_rssi_level = current_settings->rx.expected_rssi_level;
+	rach_list_item_conf->duration = 0;
+	rach_list_item_conf->rx.network_id = current_settings->common.network_id;
+
+	/* Only receive the ones destinated to this beacon: */
+	rach_list_item_conf->rx.filter.is_short_network_id_used = true;
+	rach_list_item_conf->rx.filter.short_network_id =
+		(uint8_t)(current_settings->common.network_id & 0xFF);
+	rach_list_item_conf->rx.filter.receiver_identity = current_settings->common.short_rd_id;
+
+	rach_list_item->priority = DECT_PRIORITY2_RX;
+	rach_list_item->phy_op_handle = DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_START;
+	dect_phy_mac_cluster_beacon_rach_radio_bind(rach_list_item_conf);
+
+	if (!dect_phy_api_scheduler_list_item_add(rach_list_item)) {
+		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_add for RACH failed",
+			   (__func__));
+		ret = -EBUSY;
+		dect_phy_api_scheduler_list_item_dealloc(rach_list_item);
+		goto fail;
+	}
+
+	key = k_spin_lock(&cluster_direct_lock);
+	beacon_data.first_tx_frame_time = beacon_frame_time;
+	beacon_data.running = true;
+	k_spin_unlock(&cluster_direct_lock, key);
+	cluster_migration_start(params->beacon_channel);
+	/* Retain only a successfully installed FT schedule, independently of stop cleanup. */
+	ft_beacon_phase.valid =
+		dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_FT;
+	if (ft_beacon_phase.valid) {
+		ft_beacon_phase.network = current_settings->common.network_id;
+		ft_beacon_phase.local = current_settings->common.transmitter_id;
+		ft_beacon_phase.channel = params->beacon_channel;
+		ft_beacon_phase.interval_ms = interval_ms;
+		ft_beacon_phase.start_time = beacon_frame_time;
+		ft_beacon_phase.phase = beacon_frame_time % interval_mdm_ticks;
+	}
+
+	dect_mac_print("Scheduled beacon TX: "
+		   "interval %dms, tx pwr %d dbm, cluster max tx pwr %d dbm, channel %d, "
+		   "payload PDU byte count: %d",
+		   interval_ms, params->tx_power_dbm, params->cluster_max_tx_power_dbm,
+		   params->beacon_channel, encoded_pdu_length);
+	dect_mac_print("Beacon timing: first modem start %llu, phase %llu ticks, period %u ticks",
+		   beacon_frame_time, beacon_frame_time % interval_mdm_ticks, interval_mdm_ticks);
+
+	return 0;
+fail:
+	dect_phy_mac_cluster_beacon_scheduler_list_items_remove();
+	if (beacon_data.reservation) {
+		(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+		beacon_data.reservation = 0;
+	}
+	return ret;
+}
+
+int dect_phy_mac_cluster_beacon_tx_start(struct dect_phy_mac_beacon_start_params *params)
+{
+	if (cluster_paused) {
+		return -EBUSY;
+	}
+	/* TS 103 636-4 V2.2.1, clause 5.1.2: a Short RD ID found in use by another RD is
+	 * replaced before FT mode operation starts.
+	 */
+	dect_phy_mac_rd_id_short_refresh();
+	return cluster_beacon_start(params, false);
+}
+
+static void dect_phy_mac_cluster_beacon_scheduler_list_items_remove(void)
+{
+	dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle(
+		DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE);
+	dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle(
+		DECT_PHY_MAC_BEACON_TX_HANDLE);
+	dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle_range(
+		DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_START, DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_END);
+}
+
+void dect_phy_mac_cluster_beacon_tx_stop(void)
+{
+	cluster_paused = false;
+	cluster_migration_stop();
+	dect_phy_mac_cluster_beacon_direct_stop();
+	dect_phy_mac_cluster_beacon_scheduler_list_items_remove();
+	if (beacon_data.reservation) {
+		(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+		beacon_data.reservation = 0;
+	}
+	dect_phy_mac_ft_assoc_clear_all();
+}
+
+int dect_phy_mac_cluster_beacon_pause(struct dect_phy_mac_beacon_start_params *saved_params)
+{
+	if (!saved_params) {
+		return -EINVAL;
+	}
+	if (cluster_paused || !beacon_data.running) {
+		return -EALREADY;
+	}
+	/* Standalone FT schedules do not bind every accepted scheduler operation. */
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT ||
+	    !beacon_data.reservation) {
+		return -ENOTSUP;
+	}
+	cluster_paused_params = beacon_data.start_params;
+	cluster_paused_first = beacon_data.first_tx_frame_time;
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	/* Children already follow an announced move, so resume on that channel. */
+	if (migration.next_channel && migration.announced) {
+		cluster_paused_params.beacon_channel = migration.next_channel;
+	}
+	k_spin_unlock(&migration_lock, key);
+	*saved_params = cluster_paused_params;
+	cluster_paused = true;
+	cluster_migration_stop();
+	dect_phy_mac_cluster_beacon_direct_stop();
+	dect_phy_mac_cluster_beacon_scheduler_list_items_remove();
+	(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+	beacon_data.reservation = 0;
+	return 0;
+}
+
+int dect_phy_mac_cluster_beacon_resume(void)
+{
+	if (!cluster_paused) {
+		return -EALREADY;
+	}
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		return -ENOTSUP;
+	}
+	if (dect_phy_mac_cluster_beacon_direct_active()) {
+		return -EAGAIN;
+	}
+	int ret = cluster_beacon_start(&cluster_paused_params, true);
+
+	if (!ret) {
+		cluster_paused = false;
+	}
+	return ret;
+}
+
+bool dect_phy_mac_cluster_beacon_is_running(void)
+{
+	return beacon_data.running;
+}
+
+uint16_t dect_phy_mac_cluster_beacon_channel_get(void)
+{
+	return beacon_data.running ? beacon_data.start_params.beacon_channel : 0;
+}
+
+static void dect_phy_mac_cluster_beacon_reencode(bool new_round)
+{
+	uint8_t *pdu_ptr = beacon_data.encoded_cluster_beacon_pdu;
+	union nrf_modem_dect_phy_hdr phy_header;
+
+	k_mutex_lock(&beacon_encode_mutex, K_FOREVER);
+	if (!beacon_data.running) {
+		goto exit;
+	}
+
+	if (new_round) {
+		beacon_data.next_sfn +=
+			cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms) /
+			DECT_RADIO_FRAME_DURATION_MS;
+	}
+
+	/* Re-encode cluster beacon */
+	int ret = dect_phy_mac_cluster_beacon_encode(&beacon_data.start_params, new_round,
+						     &pdu_ptr, &phy_header);
+	if (ret < 0) {
+		dect_mac_error("(%s): Failed to re-encode beacon", __func__);
+		goto exit;
+	}
+
+	uint16_t encoded_pdu_length = pdu_ptr - beacon_data.encoded_cluster_beacon_pdu;
+
+	beacon_data.encoded_cluster_beacon_pdu_len = encoded_pdu_length;
+	dect_phy_api_scheduler_list_item_pdu_payload_update_by_phy_handle(
+		DECT_PHY_MAC_BEACON_TX_HANDLE, beacon_data.encoded_cluster_beacon_pdu,
+		beacon_data.encoded_cluster_beacon_pdu_len);
+exit:
+	k_mutex_unlock(&beacon_encode_mutex);
+}
+
+void dect_phy_mac_cluster_beacon_update(void)
+{
+	dect_phy_mac_cluster_beacon_reencode(true);
+}
+
+static void dect_phy_mac_cluster_beacon_paging_refresh_worker(struct k_work *work_item)
+{
+	ARG_UNUSED(work_item);
+
+	/* Drop paging of PTs that were served after the next beacon was encoded, and add
+	 * PTs that have new data since then
+	 */
+	dect_phy_mac_cluster_beacon_reencode(false);
+}
+
+void dect_phy_mac_cluster_beacon_paging_refresh(void)
+{
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_paging_refresh_work);
+}
+
+static int cluster_migration_survey_start(uint16_t channel)
+{
+	uint16_t excluded[1 + DECT_PHY_MAC_MAX_PARENTS + CLUSTER_MIGRATION_FAILED_COUNT];
+	uint16_t band = dect_common_settings_ref_get()->common.band_nbr;
+	int parents;
+	int count;
+	int ret;
+
+	/* Keep away from the parent clusters this RD must still serve. */
+	excluded[0] = channel;
+	parents = 1 + dect_phy_mac_client_parent_channels_get(&excluded[1]);
+	count = parents;
+
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	for (int i = 0; i < CLUSTER_MIGRATION_FAILED_COUNT; i++) {
+		if (migration.failed[i]) {
+			excluded[count++] = migration.failed[i];
+		}
+	}
+	k_spin_unlock(&migration_lock, key);
+
+	ret = dect_phy_mac_channel_reselect_start(band, channel, excluded, count);
+	if (ret == -ENODATA && count > parents) {
+		/* Narrow band: the recently left channels are better than none. */
+		key = k_spin_lock(&migration_lock);
+		memset(migration.failed, 0, sizeof(migration.failed));
+		k_spin_unlock(&migration_lock, key);
+		ret = dect_phy_mac_channel_reselect_start(band, channel, excluded, parents);
+	}
+	return ret;
+}
+
+/* Count one busy result of the cluster channel. tx_time is the beacon occurrence that anchors
+ * the survey and the move. lms is true for a busy LMS, which also skips that beacon.
+ */
+static void cluster_migration_busy(uint64_t tx_time, bool lms)
+{
+	uint64_t period = cluster_migration_period();
+	uint64_t switch_tx_time = 0;
+	uint16_t channel;
+	uint16_t next = 0;
+	uint8_t streak;
+	bool survey;
+	bool decide;
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	if (!migration.running) {
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	channel = migration.channel;
+	if (migration.next_channel) {
+		/* Already moving: only skip busy occurrences until the switch. */
+		migration.skipped += lms;
+		k_spin_unlock(&migration_lock, key);
+		if (lms) {
+			cluster_migration_tx_cancel(tx_time);
+		}
+		return;
+	}
+	migration.skipped += lms;
+	migration.streak_has_lms |= lms;
+	if (migration.busy_streak < UINT8_MAX) {
+		migration.busy_streak++;
+	}
+	streak = migration.busy_streak;
+	survey = migration.survey_started;
+	k_spin_unlock(&migration_lock, key);
+
+	if (!survey) {
+		int ret = cluster_migration_survey_start(channel);
+
+		if (!ret) {
+			key = k_spin_lock(&migration_lock);
+			migration.survey_started = migration.running;
+			migration.survey_tx_time = tx_time;
+			survey = migration.survey_started;
+			k_spin_unlock(&migration_lock, key);
+		} else if (ret != -EBUSY) {
+			dect_mac_warn("Cannot survey channels for cluster migration: %d", ret);
+		}
+	}
+	if (lms) {
+		dect_mac_warn("Cluster beacon skipped: channel %u busy at LMS (%u/%u)", channel,
+			      streak, CLUSTER_MIGRATION_BUSY_LIMIT);
+	} else {
+		dect_mac_warn("Cluster TX hit LBT busy: channel %u (%u/%u)", channel, streak,
+			      CLUSTER_MIGRATION_BUSY_LIMIT);
+	}
+
+	/* Decide only after the survey has run for the whole busy streak. */
+	key = k_spin_lock(&migration_lock);
+	decide = survey && streak >= CLUSTER_MIGRATION_BUSY_LIMIT &&
+		 tx_time - migration.survey_tx_time >=
+			 (CLUSTER_MIGRATION_BUSY_LIMIT - 1) * period;
+	k_spin_unlock(&migration_lock, key);
+	if (decide) {
+		next = dect_phy_mac_channel_reselect_best();
+		key = k_spin_lock(&migration_lock);
+		decide = migration.running;
+		if (decide && next) {
+			migration.next_channel = next;
+			migration.decision_tx_time = tx_time;
+			migration.announced = false;
+			switch_tx_time = tx_time + CLUSTER_MIGRATION_ANNOUNCE_PERIODS * period;
+			migration.switch_tx_time = switch_tx_time;
+		} else {
+			next = 0;
+		}
+		/* Without a usable candidate, start a fresh survey at the next busy result. */
+		migration.survey_started = false;
+		migration.busy_streak = 0;
+		migration.streak_has_lms = false;
+		k_spin_unlock(&migration_lock, key);
+		dect_phy_mac_channel_stop();
+	}
+	if (next) {
+		dect_mac_print("Cluster moving from channel %u to %u, announced in next beacons",
+			       channel, next);
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &cluster_migration_switch_work,
+					    cluster_migration_delay(
+						    cluster_migration_window_end(switch_tx_time)));
+		dect_phy_mac_cluster_beacon_reencode(false);
+	} else if (decide) {
+		dect_mac_warn("No usable channel for cluster migration from %u", channel);
+	}
+	/* Cancel after the decision: the next occurrence may be prepared right after. */
+	if (lms) {
+		cluster_migration_tx_cancel(tx_time);
+	}
+}
+
+/* The channel is free again: reset the busy streak and stop the survey. */
+static void cluster_migration_free(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+	uint16_t channel = migration.channel;
+	uint8_t streak = migration.busy_streak;
+	bool survey = migration.survey_started;
+
+	migration.busy_streak = 0;
+	migration.streak_has_lms = false;
+	migration.survey_started = false;
+	k_spin_unlock(&migration_lock, key);
+	if (survey) {
+		dect_phy_mac_channel_stop();
+	}
+	if (streak) {
+		dect_mac_print("Cluster channel %u free again after %u busy results", channel,
+			       streak);
+	}
+}
+
+static void cluster_migration_lms_worker(struct k_work *work)
+{
+	uint64_t tx_time;
+	bool busy;
+
+	ARG_UNUSED(work);
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	if (!migration.running || !migration.lms_pending) {
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	migration.lms_pending = false;
+	tx_time = migration.lms_tx_time;
+	busy = migration.lms_busy;
+	if (!busy && migration.next_channel) {
+		/* Already moving: a free LMS changes nothing. */
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	k_spin_unlock(&migration_lock, key);
+	if (busy) {
+		cluster_migration_busy(tx_time, true);
+	} else {
+		cluster_migration_free();
+	}
+}
+
+/* The next beacon occurrence that is far enough ahead to anchor a move, or zero before the first
+ * LMS has provided the beacon timing.
+ */
+static uint64_t cluster_migration_next_tx_time(void)
+{
+	uint64_t period = cluster_migration_period();
+	uint64_t earliest = dect_app_modem_time_now() + CLUSTER_MIGRATION_LBT_ANCHOR_GUARD;
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+	uint64_t base = migration.lms_tx_time;
+
+	k_spin_unlock(&migration_lock, key);
+	if (!base) {
+		return 0;
+	}
+	return base >= earliest ? base : base + DIV_ROUND_UP(earliest - base, period) * period;
+}
+
+static void cluster_migration_lbt_worker(struct k_work *work)
+{
+	uint64_t tx_time = cluster_migration_next_tx_time();
+	uint8_t count;
+
+	ARG_UNUSED(work);
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	count = migration.running ? migration.lbt_busy_pending : 0;
+	migration.lbt_busy_pending = 0;
+	k_spin_unlock(&migration_lock, key);
+	if (!tx_time) {
+		return;
+	}
+	for (uint8_t i = 0; i < MIN(count, CLUSTER_MIGRATION_BUSY_LIMIT); i++) {
+		cluster_migration_busy(tx_time, false);
+	}
+}
+
+/* LBT result of a cluster TX: data, HARQ response, RA response or release to a child. */
+static void cluster_migration_tx_lbt_result(uint32_t logical_handle, int status)
+{
+	bool tx = logical_handle == DECT_PHY_MAC_BEACON_RA_RESP_TX_HANDLE ||
+		  logical_handle == DECT_PHY_MAC_BEACON_TX_DATA_HANDLE ||
+		  DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_IN_RANGE(logical_handle) ||
+		  DECT_PHY_MAC_CHILD_RELEASE_HANDLE_IN_RANGE(logical_handle);
+	k_spinlock_key_t key;
+
+	if (!tx || (status != NRF_MODEM_DECT_PHY_SUCCESS &&
+		    status != NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY)) {
+		return;
+	}
+	key = k_spin_lock(&migration_lock);
+	if (!migration.running || migration.next_channel) {
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	if (status == NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY) {
+		if (migration.lbt_busy_pending < UINT8_MAX) {
+			migration.lbt_busy_pending++;
+		}
+		k_spin_unlock(&migration_lock, key);
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &cluster_migration_lbt_work);
+		return;
+	}
+	/* A TX that passed LBT ends an LBT-only streak; a busy LMS needs a free LMS. */
+	if (migration.streak_has_lms || (!migration.busy_streak && !migration.lbt_busy_pending)) {
+		k_spin_unlock(&migration_lock, key);
+		return;
+	}
+	migration.lbt_busy_pending = 0;
+	k_spin_unlock(&migration_lock, key);
+	cluster_migration_free();
+}
+
+static void cluster_migration_switch_worker(struct k_work *work)
+{
+	struct dect_phy_mac_radio_window window;
+	uint64_t period = cluster_migration_period();
+	uint64_t queued = UINT64_MAX;
+	uint64_t switch_tx_time;
+	uint16_t old;
+	uint16_t next;
+	bool announced;
+	int ret;
+
+	ARG_UNUSED(work);
+	k_mutex_lock(&beacon_encode_mutex, K_FOREVER);
+	k_spinlock_key_t key = k_spin_lock(&migration_lock);
+
+	next = migration.running ? migration.next_channel : 0;
+	old = migration.channel;
+	switch_tx_time = migration.switch_tx_time;
+	announced = migration.announced;
+	k_spin_unlock(&migration_lock, key);
+	if (!next || !beacon_data.running || !beacon_data.reservation) {
+		k_mutex_unlock(&beacon_encode_mutex);
+		return;
+	}
+
+	/* Operations already in the modem stay on the old channel until they complete. */
+	window = beacon_data.reservation_window;
+	window.channel = next;
+	ret = dect_phy_mac_radio_replan(beacon_data.reservation, &window);
+	if (ret) {
+		key = k_spin_lock(&migration_lock);
+		cluster_migration_failed_push(next);
+		migration.next_channel = 0;
+		migration.announced = false;
+		k_spin_unlock(&migration_lock, key);
+		k_mutex_unlock(&beacon_encode_mutex);
+		dect_mac_warn("Cannot move cluster from channel %u to %u: %d", old, next, ret);
+		dect_phy_mac_cluster_beacon_reencode(false);
+		return;
+	}
+	beacon_data.reservation_window = window;
+	(void)dect_phy_api_scheduler_list_item_channel_update_by_phy_op_handle(
+		DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE, next, &queued);
+	(void)dect_phy_api_scheduler_list_item_channel_update_by_phy_op_handle_range(
+		DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_START, DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_END,
+		next, &queued);
+	ret = dect_phy_api_scheduler_list_item_channel_update_by_phy_op_handle(
+		DECT_PHY_MAC_BEACON_TX_HANDLE, next, &queued);
+	if (ret > 0 && queued != UINT64_MAX && queued > switch_tx_time + period) {
+		/* With short periods, the next beacon already went to the modem. */
+		cluster_migration_tx_cancel(queued - period);
+	}
+
+	key = k_spin_lock(&cluster_direct_lock);
+	beacon_data.start_params.beacon_channel = next;
+	k_spin_unlock(&cluster_direct_lock, key);
+	if (ft_beacon_phase.valid && ft_beacon_phase.channel == old) {
+		ft_beacon_phase.channel = next;
+	}
+
+	key = k_spin_lock(&migration_lock);
+	migration.channel = next;
+	cluster_migration_failed_push(old);
+	migration.switches++;
+	migration.unannounced += !announced;
+	migration.next_channel = 0;
+	migration.announced = false;
+	migration.busy_streak = 0;
+	k_spin_unlock(&migration_lock, key);
+	k_mutex_unlock(&beacon_encode_mutex);
+
+	dect_mac_print("Cluster moved from channel %u to %u (%s)", old, next,
+		       announced ? "announced" : "unannounced");
+	dect_phy_mac_cluster_beacon_reencode(false);
+}
+
+static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	dect_phy_mac_common_header_t *common_header,
+	dect_phy_mac_association_req_t *association_req, uint8_t **target_ptr, /* In/Out */
+	union nrf_modem_dect_phy_hdr *out_phy_header, bool accepted, uint8_t peer_max_mcs,
+	uint8_t reject_cause, uint8_t harq_tx, uint8_t harq_rx)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	/* TS 103 636-4 V2.2.1, clause 6.4.3.5: respect the receiver's PHY capability. */
+	struct dect_phy_header_type2_format1_t header = {
+		.packet_length = 1, /* calculated later based on needs */
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.format = DECT_PHY_HEADER_FORMAT_001, /* No HARQ feedback requested */
+		.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = MIN(rcv_params->rx_mcs, peer_max_mcs),
+		.transmit_power = dect_common_utils_dbm_to_phy_tx_power(
+			dect_phy_mac_link_tx_power_get(
+				common_header->transmitter_id,
+				beacon_data.start_params.cluster_max_tx_power_dbm)),
+		.receiver_identity_hi =
+			(uint8_t)(rcv_params->last_received_pcc_transmitter_short_rd_id >> 8),
+		.receiver_identity_lo =
+			(uint8_t)(rcv_params->last_received_pcc_transmitter_short_rd_id & 0xFF),
+		.feedback.format1.format = 0,
+	};
+	dect_phy_mac_type_header_t type_header_resp = {
+		.version = 0,
+		.security = 0, /* 0b00: Not used */
+		.type = DECT_PHY_MAC_HEADER_TYPE_UNICAST,
+	};
+	dect_phy_mac_common_header_t common_header_resp = {
+		.type = DECT_PHY_MAC_HEADER_TYPE_UNICAST,
+		.reset = association_req->setup_cause !=
+			DECT_PHY_MAC_ASSOCIATION_SETUP_CAUSE_CHANGE_OP_MODE,
+		.seq_nbr = common_header->seq_nbr,
+		.nw_id = current_settings->common.network_id,
+		.transmitter_id = current_settings->common.transmitter_id,
+		.receiver_id = common_header->transmitter_id,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+
+	pdu_ptr = dect_phy_mac_pdu_type_header_encode(&type_header_resp, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_common_header_encode(&common_header_resp, pdu_ptr);
+
+	sys_dlist_t sdu_list;
+	dect_phy_mac_sdu_t *data_sdu_list_item = dect_phy_mac_sdu_alloc(0);
+
+	if (data_sdu_list_item == NULL) {
+		return -ENOMEM;
+	}
+	bool modified = accepted &&
+		(harq_tx > 1 || harq_rx > 1 ||
+		 harq_tx != MAX(1, association_req->harq_rx_process_count) ||
+		 harq_rx != MAX(1, association_req->harq_tx_process_count));
+	uint16_t payload_data_len = DECT_PHY_MAC_ASSOCIATION_RESP_MIN_LEN + !accepted +
+				    2 * modified;
+	dect_phy_mac_mux_header_t mux_header1 = {
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_ASSOCIATION_RESP,
+		.payload_length = payload_data_len,
+	};
+
+	dect_phy_mac_association_resp_t association_resp = {
+		.ack_bit = accepted,
+		.group_bit = 0,
+		.harq_conf_bit = modified,
+		.harq_tx_process_count = harq_tx,
+		.harq_rx_process_count = harq_rx,
+		.max_harq_tx_retransmission_delay =
+			association_req->max_harq_rx_retransmission_delay,
+		.max_harq_rx_retransmission_delay =
+			association_req->max_harq_tx_retransmission_delay,
+		.flow_count = accepted ? 7 : 0, /* 0b111: all requested flows accepted */
+		.reject_cause = reject_cause,
+	};
+
+	data_sdu_list_item->mux_header = mux_header1;
+	data_sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_RESP;
+	data_sdu_list_item->message.association_resp = association_resp;
+
+	sys_dlist_init(&sdu_list);
+	sys_dlist_append(&sdu_list, &data_sdu_list_item->dnode);
+
+	int err = dect_phy_mac_capability_sdu_append(&sdu_list);
+
+	if (err) {
+		dect_phy_mac_mem_free(data_sdu_list_item);
+		return err;
+	}
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_ASSOCIATION_CONTROL_IE) && accepted &&
+	    association_req->control_present) {
+		/* TS 103 636-4 V2.2.1, clause 6.4.3.18: the FT may modify the association
+		 * maintenance period. This FT accepts the polling period of the PT.
+		 */
+		err = dect_phy_mac_association_control_sdu_append(&sdu_list,
+								  &association_req->control);
+		if (err) {
+			dect_mac_warn("Association Control IE omitted from response: %d", err);
+		}
+	}
+	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
+
+	/* Length so far  */
+	uint16_t encoded_pdu_length = pdu_ptr - *target_ptr + dect_phy_mac_security_overhead();
+
+	header.packet_length = dect_common_utils_phy_packet_length_calculate(
+		encoded_pdu_length, header.packet_length_type, header.df_mcs);
+	if (header.packet_length < 0) {
+		printk("(%s): Phy pkt len calculation failed\n", (__func__));
+		return -EINVAL;
+	}
+	int16_t total_byte_count =
+		dect_common_utils_slots_in_bytes(header.packet_length, header.df_mcs);
+
+	if (total_byte_count <= 0) {
+		printk("Unsupported slot/mcs combination\n");
+		return -EINVAL;
+	}
+	/* Fill padding if needed */
+	int16_t padding_need = total_byte_count - encoded_pdu_length;
+
+	err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list, padding_need);
+
+	if (err) {
+		dect_mac_warn("(%s): Failed to add padding: err %d (continue)", __func__, err);
+	}
+
+	err = dect_phy_mac_security_tx(common_header->transmitter_id, *target_ptr, &pdu_ptr,
+				      false, common_header_resp.reset);
+	if (err) {
+		dect_mac_error("Cannot secure association response: %d", err);
+		return err;
+	}
+	*target_ptr = pdu_ptr;
+
+	union nrf_modem_dect_phy_hdr phy_header;
+
+	memcpy(out_phy_header, &header, sizeof(phy_header.type_2));
+
+	return header.packet_length;
+}
+
+/* Start of the frame of time on the frame grid of the beacon, 0 before the last beacon frame */
+static uint64_t dect_phy_mac_cluster_beacon_frame_start_get(uint64_t time)
+{
+	uint64_t frame_time = beacon_data.last_tx_frame_time;
+
+	if (frame_time == 0 || time < frame_time) {
+		return 0;
+	}
+	return frame_time + ((time - frame_time) / DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS) *
+			    DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+}
+
+static uint64_t dect_phy_mac_cluster_beacon_ra_end_get(uint64_t frame_start)
+{
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+
+	return frame_start +
+	       settings->rach.start_subslot *
+		       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS +
+	       settings->rach.length_slots *
+		       DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+}
+
+static uint32_t cluster_beacon_ra_rx_duration_get(uint32_t handle, uint64_t frame_time)
+{
+	ARG_UNUSED(handle);
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t ra_anchor = frame_time + DECT_PHY_MAC_RA_RX_LEAD_IN;
+	uint64_t ra_end = dect_phy_mac_cluster_beacon_ra_end_get(ra_anchor);
+	uint64_t op_start = frame_time + (settings->rach.start_subslot /
+					  DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT) *
+					 DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+
+	if (ra_end <= op_start) {
+		return 0;
+	}
+
+	uint64_t duration = ra_end - op_start;
+
+	return duration <= UINT32_MAX ? (uint32_t)duration : UINT32_MAX;
+}
+
+static uint64_t dect_phy_mac_cluster_beacon_ra_req_end_get(
+	const struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
+{
+	uint64_t req_len = (rcv_params->last_received_pcc_phy_len_type ==
+			    DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS)
+				   ? ((rcv_params->last_received_pcc_phy_len + 1) *
+				      DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS)
+				   : ((rcv_params->last_received_pcc_phy_len + 1) *
+				      DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+
+	return rcv_params->time + req_len;
+}
+
+/* The modem MAC PT truncates its response RX at the end of the RA resource and extends it by
+ * one subslot: a later response is lost, and the PT would never learn of the association.
+ * A delayed window is announced only when the radio mode latencies need it, and such a PT
+ * is not served then.
+ */
+static uint64_t dect_phy_mac_cluster_beacon_ra_resp_window_end(
+	const struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
+{
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+
+	if (beacon_data.ra_dect_delay) {
+		return rcv_params->time + DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_DELAYED_WIN_START +
+		       (settings->rach.response_window_length + 1) *
+		       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	}
+	uint64_t window_end = dect_phy_mac_cluster_beacon_ra_req_end_get(rcv_params) +
+		(DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS +
+		 settings->rach.response_window_length + 1) *
+		DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	uint64_t frame_start = dect_phy_mac_cluster_beacon_frame_start_get(rcv_params->time);
+	uint64_t ra_end = dect_phy_mac_cluster_beacon_ra_end_get(frame_start);
+
+	if (frame_start && rcv_params->time < ra_end &&
+	    rcv_params->time + settings->rach.length_slots *
+		    DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS >= ra_end) {
+		window_end = MIN(window_end, ra_end + DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+	}
+	return window_end;
+}
+
+/* ETSI TS 103 636-4 V1.5.1, 5.3.4: leave time to stop RX before the response.
+ * The deadline is checked again at submission, after the response is encoded.
+ */
+static uint64_t dect_phy_mac_cluster_beacon_ra_resp_start_time_get(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
+{
+	uint64_t first_possible_tx = dect_app_modem_time_now() +
+				     dect_phy_ctrl_modem_latency_rx_stop_get() +
+				     dect_phy_ctrl_modem_latency_for_next_op_get(true);
+	uint64_t minimum_start = beacon_data.ra_dect_delay ?
+		rcv_params->time + DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_DELAYED_WIN_START +
+			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS :
+		dect_phy_mac_cluster_beacon_ra_req_end_get(rcv_params) +
+			DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_DELAY_SUBSLOTS *
+			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	uint64_t start_time = minimum_start;
+
+	if (start_time < first_possible_tx) {
+		start_time = first_possible_tx;
+	}
+	return start_time;
+}
+
+/* Owned by the serialized modem event callbacks. Keep RX recovery behind response TX. */
+static struct {
+	bool pending;
+	bool submitted;
+	bool association;
+	bool association_peer_mesh;
+	uint8_t association_harq_tx;
+	uint8_t association_harq_rx;
+	bool peer_mcs_update;
+	bool peer_mcs_update_reserved;
+	uint8_t peer_max_mcs;
+	uint32_t association_long_rd_id;
+	uint16_t association_short_rd_id;
+	uint32_t peer_mcs_long_rd_id;
+	uint16_t peer_mcs_short_rd_id;
+	dect_phy_mac_association_req_t association_request;
+	uint32_t tx_occasion_peer;
+	uint32_t rx_handle;
+	uint32_t release_handle;
+	uint32_t harq_handle;
+	uint64_t request_time;
+	uint64_t window_end;
+	struct nrf_modem_dect_phy_tx_params tx_op;
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t data[DECT_DATA_MAX_LEN];
+} ra_resp_tx;
+
+enum dect_phy_mac_ra_response_type {
+	DECT_PHY_MAC_RA_RESPONSE_ASSOCIATION,
+	DECT_PHY_MAC_RA_RESPONSE_MODE_UPDATE,
+	DECT_PHY_MAC_RA_RESPONSE_KEEP_ALIVE_RELEASE,
+	DECT_PHY_MAC_RA_RESPONSE_DATA,
+};
+
+struct dect_phy_mac_ra_response_timing {
+	uint32_t handle;
+	uint32_t rx_handle;
+	enum dect_phy_mac_ra_response_type type;
+	uint64_t request_time;
+	uint64_t handled;
+	uint64_t rx_completed;
+	uint64_t original_start;
+	uint64_t start;
+	uint64_t submit_time;
+	uint64_t submit_us;
+	uint64_t startup;
+	uint64_t rx_stop;
+	uint64_t lbt;
+	uint64_t completion_time;
+	uint64_t completion_now;
+	uint64_t request_end;
+	uint64_t window_end;
+	uint64_t pdc_received;
+	uint64_t pdc_decoded;
+	uint64_t end;
+	uint64_t reserve_begin_us;
+	uint64_t reserve_end_us;
+	int64_t submit_margin_us;
+	int status;
+	bool submitted;
+	bool association;
+};
+
+static struct dect_phy_mac_ra_response_timing ra_response_timing;
+static uint32_t ra_response_handled_cycles;
+static uint64_t ra_pdc_received;
+static uint64_t ra_pdc_decoded;
+
+void dect_phy_mac_cluster_beacon_ra_pdc_timing_set(uint64_t received, uint64_t decoded)
+{
+	ra_pdc_received = received;
+	ra_pdc_decoded = decoded;
+}
+
+static void dect_phy_mac_cluster_beacon_ra_resp_failed(void)
+{
+	dect_phy_mac_ft_assoc_release_complete(ra_resp_tx.release_handle, false);
+	if (ra_resp_tx.peer_mcs_update_reserved) {
+		dect_phy_mac_ft_assoc_peer_mcs_update_cancel(ra_resp_tx.peer_mcs_long_rd_id);
+	}
+	ra_resp_tx.peer_mcs_update = false;
+	ra_resp_tx.peer_mcs_update_reserved = false;
+	if (ra_resp_tx.tx_occasion_peer) {
+		dect_phy_mac_ft_assoc_tx_occasion_complete(ra_resp_tx.tx_occasion_peer);
+		ra_resp_tx.tx_occasion_peer = 0;
+	}
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+	dect_phy_mac_harq_resp_complete(ra_resp_tx.harq_handle, false);
+#endif
+}
+
+static uint64_t dect_phy_mac_cluster_beacon_ra_response_now(void)
+{
+	uint64_t now = dect_app_modem_time_now();
+
+	if (ra_resp_tx.pending && ra_response_timing.handled) {
+		/* Event delivery can re-anchor app modem time behind elapsed callback time. */
+		uint64_t elapsed_us =
+			k_cyc_to_us_floor64(k_cycle_get_32() - ra_response_handled_cycles);
+
+		now = MAX(now, ra_response_timing.handled + US_TO_MODEM_TICKS(elapsed_us));
+	}
+	return now;
+}
+
+/* Earliest response TX start for a submission now.
+ * Budget startup from the LBT start, not just from the packet's on-air start.
+ */
+static uint64_t dect_phy_mac_cluster_beacon_ra_resp_earliest_get(uint32_t lbt_period)
+{
+	return dect_phy_mac_cluster_beacon_ra_response_now() +
+	       dect_phy_ctrl_modem_latency_for_next_op_get(true) + lbt_period +
+	       US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_TX_SUBMISSION_GUARD_US);
+}
+
+/* Slots of a response to the request that end within its response window, at most max_slots */
+static uint8_t dect_phy_mac_cluster_beacon_ra_resp_slots_fit(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params, uint32_t lbt_period,
+	uint8_t max_slots)
+{
+	uint64_t start = MAX(dect_phy_mac_cluster_beacon_ra_resp_start_time_get(rcv_params),
+			     dect_phy_mac_cluster_beacon_ra_resp_earliest_get(lbt_period));
+	uint64_t window_end = dect_phy_mac_cluster_beacon_ra_resp_window_end(rcv_params);
+
+	if (window_end <= start) {
+		return 0;
+	}
+	return MIN((window_end - start) / DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS, max_slots);
+}
+
+uint8_t dect_phy_mac_cluster_beacon_ra_resp_policy_max_slots(void)
+{
+	struct dect_phy_settings *settings = dect_common_settings_ref_get();
+
+	return dect_phy_mac_cluster_beacon_ra_resp_window_max_slots(
+		settings->rach.response_window_length);
+}
+
+uint8_t dect_phy_mac_cluster_beacon_rach_advertised_max_tx_slots(
+	const struct dect_phy_settings *settings)
+{
+	uint8_t cap = settings->rach.max_transmission_length_slots;
+
+	if (cap == 0U) {
+		cap = DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS;
+	}
+	cap = MIN(cap, settings->rach.length_slots);
+	cap = MIN(cap, DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS);
+	return MAX(cap, 1U);
+}
+
+uint8_t dect_phy_mac_cluster_beacon_ra_resp_max_data_slots(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params, uint32_t lbt_period)
+{
+	return dect_phy_mac_cluster_beacon_ra_resp_slots_fit(
+		rcv_params, lbt_period, dect_phy_mac_cluster_beacon_ra_resp_policy_max_slots());
+}
+
+static const char *dect_phy_mac_cluster_beacon_ra_response_type_str(
+	enum dect_phy_mac_ra_response_type type)
+{
+	switch (type) {
+	case DECT_PHY_MAC_RA_RESPONSE_ASSOCIATION:
+		return "association";
+	case DECT_PHY_MAC_RA_RESPONSE_MODE_UPDATE:
+		return "mode update";
+	case DECT_PHY_MAC_RA_RESPONSE_KEEP_ALIVE_RELEASE:
+		return "keep-alive release";
+	case DECT_PHY_MAC_RA_RESPONSE_DATA:
+		return "data";
+	default:
+		return "unknown";
+	}
+}
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG)
+K_MSGQ_DEFINE(beacon_ra_response_timing_msgq,
+	     sizeof(struct dect_phy_mac_ra_response_timing), 4, 4);
+static atomic_t ra_response_timing_dropped;
+
+static int64_t dect_phy_mac_cluster_beacon_ra_response_us(
+	const struct dect_phy_mac_ra_response_timing *item, uint64_t time)
+{
+	return ((int64_t)(time - item->request_end) * 1000) /
+	       NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ;
+}
+
+static void dect_phy_mac_cluster_beacon_ra_response_summary(
+	const struct dect_phy_mac_ra_response_timing *item)
+{
+	dect_mac_print("RA response %s TX %u: status %d, request end %llu; relative to it (us): "
+		       "PDC %lld, decoded %lld, handled %lld, submit %lld, start %lld, "
+		       "end %lld, window end %lld; reserve %llu..%llu, submit margin %lld us",
+		       dect_phy_mac_cluster_beacon_ra_response_type_str(item->type), item->handle,
+		       item->status,
+		       item->request_end,
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->pdc_received),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->pdc_decoded),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->handled),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->submit_time),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->start),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->end),
+		       dect_phy_mac_cluster_beacon_ra_response_us(item, item->window_end),
+		       item->reserve_begin_us, item->reserve_end_us, item->submit_margin_us);
+}
+
+static void dect_phy_mac_cluster_beacon_ra_response_timing_worker(struct k_work *work)
+{
+	struct dect_phy_mac_ra_response_timing item;
+	atomic_val_t dropped = atomic_set(&ra_response_timing_dropped, 0);
+
+	if (dropped) {
+		dect_mac_warn("RA response timing: dropped %ld reports", (long)dropped);
+	}
+	while (k_msgq_get(&beacon_ra_response_timing_msgq, &item, K_NO_WAIT) == 0) {
+		if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS) || item.status) {
+			dect_phy_mac_cluster_beacon_ra_response_summary(&item);
+		}
+		if (!item.status) {
+			continue;
+		}
+		dect_mac_warn("RA response timing: TX %u, RX %u, status %d, submitted %u, "
+			  "request %llu, handled %llu, RX completion event %llu",
+			  item.handle, item.rx_handle, item.status, item.submitted,
+			  item.request_time, item.handled, item.rx_completed);
+		dect_mac_warn("RA response timing: original start %llu, start %llu, submit now %llu, "
+			  "API %llu us, startup %llu, RX stop %llu, LBT %llu ticks",
+			  item.original_start, item.start, item.submit_time, item.submit_us,
+			  item.startup, item.rx_stop, item.lbt);
+		dect_mac_warn("RA response timing: completion event %llu, completion now %llu",
+			  item.completion_time, item.completion_now);
+	}
+}
+
+static K_WORK_DEFINE(beacon_ra_response_timing_work,
+		     dect_phy_mac_cluster_beacon_ra_response_timing_worker);
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG */
+
+static void dect_phy_mac_cluster_beacon_ra_response_timing_report(int status)
+{
+	ra_response_timing.status = status;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG)
+	if (k_msgq_put(&beacon_ra_response_timing_msgq, &ra_response_timing, K_NO_WAIT)) {
+		atomic_inc(&ra_response_timing_dropped);
+	}
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_ra_response_timing_work);
+#else
+	if (status) {
+		dect_mac_warn("RA response %s TX %u failed: status %d",
+			      dect_phy_mac_cluster_beacon_ra_response_type_str(
+				      ra_response_timing.type),
+			      ra_response_timing.handle, status);
+	}
+#endif
+}
+
+static uint64_t
+dect_phy_mac_cluster_beacon_tx_duration_get(const union nrf_modem_dect_phy_hdr *phy_header)
+{
+	const struct dect_phy_header_type2_format1_t *header = (const void *)phy_header;
+
+	return (header->packet_length + 1) *
+	       ((header->packet_length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS)
+			? DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS
+			: DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+}
+
+static uint64_t
+dect_phy_mac_cluster_beacon_tx_end_get(const struct nrf_modem_dect_phy_tx_params *tx_op)
+{
+	return tx_op->start_time + dect_phy_mac_cluster_beacon_tx_duration_get(tx_op->phy_header);
+}
+
+static int dect_phy_mac_cluster_beacon_direct_tx(
+	struct nrf_modem_dect_phy_tx_params *tx_op, bool harq)
+{
+	dect_phy_mac_radio_token_t cookie;
+	bool response = !harq && ra_resp_tx.pending && tx_op == &ra_resp_tx.tx_op;
+
+	if (DECT_PHY_MAC_CHILD_RELEASE_HANDLE_IN_RANGE(tx_op->handle) &&
+	    !dect_phy_mac_ft_assoc_release_submitting(tx_op->handle)) {
+		return -ESTALE;
+	}
+	if (tx_op->start_time < tx_op->lbt_period) {
+		LOG_ERR("Direct response LBT starts before modem time zero");
+		return -EINVAL;
+	}
+	uint32_t reserve_cycles = response ? k_cycle_get_32() : 0;
+
+	if (response) {
+		ra_response_timing.reserve_begin_us =
+			k_cyc_to_us_floor64(reserve_cycles - ra_response_handled_cycles);
+	}
+	int ret = dect_phy_mac_cluster_beacon_direct_prepare(
+		&tx_op->handle, tx_op->start_time - tx_op->lbt_period,
+		dect_phy_mac_cluster_beacon_tx_end_get(tx_op) - tx_op->start_time +
+			tx_op->lbt_period,
+		tx_op->carrier, &cookie);
+
+	if (response) {
+		uint32_t reserve_done_cycles = k_cycle_get_32();
+
+		ra_response_timing.reserve_end_us =
+			k_cyc_to_us_floor64(reserve_done_cycles - ra_response_handled_cycles);
+	}
+	if (ret) {
+		return ret;
+	}
+
+	if (response) {
+		ra_response_timing.handle = tx_op->handle;
+		ra_response_timing.start = tx_op->start_time;
+		ra_response_timing.submit_time =
+			dect_phy_mac_cluster_beacon_ra_response_now();
+	}
+	if (!harq) {
+		uint64_t now = response ? dect_phy_mac_cluster_beacon_ra_response_now() :
+					 dect_app_modem_time_now();
+
+		if (tx_op->start_time < now + tx_op->lbt_period +
+				       dect_phy_ctrl_modem_latency_for_next_op_get(true)) {
+			dect_phy_mac_cluster_beacon_direct_submitted(cookie, -ETIME);
+			LOG_ERR("Direct response submission budget exhausted (handle %u)",
+				tx_op->handle);
+			return -ETIME;
+		}
+	}
+	const struct nrf_modem_dect_phy_tx_params *modem_tx = tx_op;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+	struct nrf_modem_dect_phy_tx_params limited = *tx_op;
+	union nrf_modem_dect_phy_hdr header = *tx_op->phy_header;
+
+	dect_phy_ctrl_tx_power_limit(tx_op->carrier, &header);
+	limited.phy_header = &header;
+	modem_tx = &limited;
+#endif
+	if (harq) {
+		ret = nrf_modem_dect_phy_tx_harq(modem_tx);
+	} else {
+		if (response) {
+			ra_response_timing.submit_time =
+				dect_phy_mac_cluster_beacon_ra_response_now();
+			uint64_t required = tx_op->lbt_period +
+				dect_phy_ctrl_modem_latency_for_next_op_get(true);
+			int64_t margin_ticks;
+
+			if (tx_op->start_time >= ra_response_timing.submit_time) {
+				uint64_t available =
+					tx_op->start_time - ra_response_timing.submit_time;
+
+				margin_ticks = (int64_t)available - (int64_t)required;
+			} else {
+				margin_ticks = -((int64_t)required +
+					(int64_t)(ra_response_timing.submit_time -
+						  tx_op->start_time));
+			}
+			ra_response_timing.submit_margin_us =
+				margin_ticks * 1000 /
+				NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ;
+		}
+		uint32_t cycles = k_cycle_get_32();
+
+		ret = nrf_modem_dect_phy_tx(modem_tx);
+		if (response) {
+			ra_response_timing.submit_us =
+				k_cyc_to_us_ceil64(k_cycle_get_32() - cycles);
+			ra_response_timing.submitted = !ret;
+		}
+	}
+	if (!ret) {
+		if (harq) {
+			dect_phy_mac_capture_tx_harq(modem_tx);
+		} else {
+			dect_phy_mac_capture_tx(modem_tx);
+		}
+	}
+	dect_phy_mac_cluster_beacon_direct_submitted(cookie, ret);
+	return ret;
+}
+
+/* The RA RX is semi-continuous: the modem stops it after a received unicast PDC. It is restarted
+ * from the modem event context for the rest of the RA window, after the TXs of the FT in the
+ * window.
+ */
+/* Measured idle restarts missed by up to 97 us; retain headroom for event delivery and IPC. */
+#define DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US 150
+
+struct dect_phy_mac_ra_rx_tx_timing {
+	uint32_t handle;
+	uint64_t start;
+	uint64_t end;
+	uint64_t completion_time;
+	int status;
+	bool completed;
+};
+
+enum dect_phy_mac_ra_rx_report {
+	DECT_PHY_MAC_RA_RX_FAILURE,
+	DECT_PHY_MAC_RA_RX_RECOVERY_SUBMITTED,
+	DECT_PHY_MAC_RA_RX_RECOVERY_COMPLETED,
+	DECT_PHY_MAC_RA_RX_RECOVERY_NO_ROOM,
+	DECT_PHY_MAC_RA_RX_RECOVERY_ONGOING,
+};
+
+struct dect_phy_mac_ra_rx_timing {
+	uint64_t event_time;
+	uint64_t now;
+	uint64_t busy_until;
+	uint64_t start;
+	uint64_t end;
+	uint64_t margin;
+	uint64_t tx_to_rx;
+	uint64_t rx_to_rx;
+	uint64_t submit_us;
+	uint64_t completion_time;
+	uint32_t sequence;
+	uint32_t recovery_sequence;
+	uint64_t pcc_time;
+	uint16_t pcc_peer;
+	enum dect_phy_mac_ra_rx_report report;
+	int status;
+	bool submit_complete;
+	bool response_pending;
+	bool response_submitted;
+	bool retry_used;
+	bool retry_allowed;
+	struct dect_phy_mac_ra_rx_tx_timing harq_tx;
+	struct dect_phy_mac_ra_rx_tx_timing response_tx;
+};
+
+static struct {
+	struct k_spinlock lock;
+	bool ongoing;
+	uint32_t handle;
+	uint64_t busy_until;
+	uint64_t recovery_window_end;
+	bool recovery_retried;
+	uint32_t recovery_sequence;
+	struct dect_phy_mac_ra_rx_tx_timing harq_tx;
+	struct dect_phy_mac_ra_rx_tx_timing response_tx;
+	struct dect_phy_mac_ra_rx_timing timing;
+	/* Modem handle of the last failed restart; its failure is reported here */
+	uint32_t failed_handle;
+} ra_rx_restart;
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG)
+K_MSGQ_DEFINE(beacon_ra_rx_timing_msgq, sizeof(struct dect_phy_mac_ra_rx_timing), 8, 4);
+static atomic_t ra_rx_timing_dropped;
+
+static void dect_phy_mac_cluster_beacon_ra_rx_timing_worker(struct k_work *work)
+{
+	struct dect_phy_mac_ra_rx_timing item;
+	atomic_val_t dropped = atomic_set(&ra_rx_timing_dropped, 0);
+
+	if (dropped) {
+		dect_mac_warn("RA RX timing: dropped %ld reports", (long)dropped);
+	}
+	while (k_msgq_get(&beacon_ra_rx_timing_msgq, &item, K_NO_WAIT) == 0) {
+		if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS)) {
+			dect_mac_warn("RA RX restart #%u failed with status %d, no retry: "
+				      "RA RX stopped until the next RA window",
+				      item.sequence, item.status);
+			continue;
+		}
+		if (item.report != DECT_PHY_MAC_RA_RX_FAILURE) {
+			const char *stage;
+
+			switch (item.report) {
+			case DECT_PHY_MAC_RA_RX_RECOVERY_SUBMITTED:
+				stage = "API returned";
+				break;
+			case DECT_PHY_MAC_RA_RX_RECOVERY_COMPLETED:
+				stage = "completed";
+				break;
+			case DECT_PHY_MAC_RA_RX_RECOVERY_NO_ROOM:
+				stage = "skipped: less than one slot";
+				break;
+			case DECT_PHY_MAC_RA_RX_RECOVERY_ONGOING:
+				stage = "skipped: RX ongoing";
+				break;
+			default:
+				stage = "unknown";
+				break;
+			}
+			dect_mac_warn("RA RX recovery of #%u, attempt #%u: %s, status %d, "
+				  "now %llu, start %llu, end %llu, completion %llu, "
+				  "submit %llu us (%s), valid PCC %llu from %u",
+				  item.recovery_sequence, item.sequence, stage, item.status,
+				  item.now, item.start, item.end, item.completion_time,
+				  item.submit_us,
+				  item.submit_complete ? "returned" : "not returned",
+				  item.pcc_time, item.pcc_peer);
+			continue;
+		}
+		dect_mac_warn("RA RX timing #%u: status %d, event %llu, now %llu, busy %llu, "
+			  "start %llu, end %llu, margin %llu ticks, submit %llu us (%s), "
+			  "completion %llu",
+			  item.sequence, item.status, item.event_time, item.now, item.busy_until,
+			  item.start, item.end, item.margin, item.submit_us,
+			  item.submit_complete ? "returned" : "completion before API return",
+			  item.completion_time);
+		dect_mac_warn("RA RX timing #%u HARQ TX: start %llu, end %llu, completion %llu, "
+			  "status %d (%s), recovery %llu ticks, submission guard %u us",
+			  item.sequence, item.harq_tx.start, item.harq_tx.end,
+			  item.harq_tx.completion_time, item.harq_tx.status,
+			  item.harq_tx.completed ? "completed" : "not observed",
+			  item.tx_to_rx, DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US);
+		dect_mac_warn("RA RX timing #%u HARQ TX handle %u",
+			  item.sequence, item.harq_tx.handle);
+		if (item.response_tx.handle) {
+			dect_mac_warn("RA RX timing #%u response TX: handle %u, start %llu, "
+				  "end %llu, completion %llu, status %d (%s), pending %u, "
+				  "submitted %u",
+				  item.sequence, item.response_tx.handle, item.response_tx.start,
+				  item.response_tx.end, item.response_tx.completion_time,
+				  item.response_tx.status,
+				  item.response_tx.completed ? "completed" : "not observed",
+				  item.response_pending, item.response_submitted);
+		} else {
+			dect_mac_warn("RA RX timing #%u response TX: none in this RA window, "
+				  "pending %u, submitted %u",
+				  item.sequence, item.response_pending, item.response_submitted);
+		}
+		dect_mac_warn("RA RX timing #%u retry: allowed %u, used %u, recovery of #%u",
+			  item.sequence, item.retry_allowed, item.retry_used,
+			  item.recovery_sequence);
+		dect_mac_warn("RA RX timing #%u RX stop/restart budget %llu ticks",
+			  item.sequence, item.rx_to_rx);
+	}
+}
+
+static K_WORK_DEFINE(beacon_ra_rx_timing_work, dect_phy_mac_cluster_beacon_ra_rx_timing_worker);
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG */
+
+static void dect_phy_mac_cluster_beacon_ra_rx_timing_report(
+	struct dect_phy_mac_ra_rx_timing *timing, int status)
+{
+	timing->status = status;
+	/* Without verbose logs, only a failure that is not recovered is reported */
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS) &&
+	    (timing->report != DECT_PHY_MAC_RA_RX_FAILURE || timing->retry_allowed)) {
+		return;
+	}
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG)
+	if (k_msgq_put(&beacon_ra_rx_timing_msgq, timing, K_NO_WAIT)) {
+		atomic_inc(&ra_rx_timing_dropped);
+	}
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_ra_rx_timing_work);
+#else
+	if (timing->report == DECT_PHY_MAC_RA_RX_FAILURE && !timing->retry_allowed) {
+		dect_mac_warn("RA RX restart #%u failed with status %d, no retry: "
+			      "RA RX stopped until the next RA window",
+			      timing->sequence, status);
+	}
+#endif
+}
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+static void dect_phy_mac_cluster_beacon_ra_rx_pcc_record(uint32_t handle, uint64_t time,
+						      uint16_t peer)
+{
+	k_spinlock_key_t key = k_spin_lock(&ra_rx_restart.lock);
+	struct dect_phy_mac_ra_rx_timing *timing = &ra_rx_restart.timing;
+
+	if (handle == DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE &&
+	    timing->recovery_sequence && !timing->pcc_time &&
+	    time >= timing->start && time < timing->end) {
+		timing->pcc_time = time;
+		timing->pcc_peer = peer;
+	}
+	k_spin_unlock(&ra_rx_restart.lock, key);
+}
+#endif
+
+/* Records the TX for the RA RX restart, which starts after it */
+static void dect_phy_mac_cluster_beacon_ra_rx_busy_set(
+	const struct nrf_modem_dect_phy_tx_params *tx_op)
+{
+	uint64_t tx_end = dect_phy_mac_cluster_beacon_tx_end_get(tx_op);
+	k_spinlock_key_t key = k_spin_lock(&ra_rx_restart.lock);
+
+	ra_rx_restart.busy_until = MAX(ra_rx_restart.busy_until, tx_end);
+	if (DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_IN_RANGE(tx_op->handle)) {
+		ra_rx_restart.harq_tx = (struct dect_phy_mac_ra_rx_tx_timing){
+			.handle = tx_op->handle,
+			.start = tx_op->start_time,
+			.end = tx_end,
+		};
+	} else {
+		ra_rx_restart.response_tx = (struct dect_phy_mac_ra_rx_tx_timing){
+			.handle = tx_op->handle,
+			.start = tx_op->start_time,
+			.end = tx_end,
+		};
+	}
+	k_spin_unlock(&ra_rx_restart.lock, key);
+}
+
+/* Starts the RA RX for the rest of the RA window of ra_time, at start_time or after the TXs of
+ * the FT in the window
+ */
+static void dect_phy_mac_cluster_beacon_ra_rx_restart(uint64_t ra_time, uint64_t start_time)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint64_t frame_time = dect_phy_mac_cluster_beacon_frame_start_get(ra_time);
+	uint64_t margin = dect_phy_ctrl_modem_latency_for_next_op_get(false);
+	uint64_t tx_to_rx = dect_phy_ctrl_modem_latency_tx_to_rx_idle_get();
+	struct nrf_modem_dect_phy_rx_params rx_op;
+	k_spinlock_key_t key;
+	uint64_t ra_end;
+	uint32_t submit_cycles;
+	uint32_t sequence;
+	struct dect_phy_mac_ra_rx_timing timing;
+	int ret;
+
+	if (!beacon_data.running || frame_time == 0) {
+		return;
+	}
+
+	/* RA RXes are on the frame grid of the beacon */
+	ra_end = dect_phy_mac_cluster_beacon_ra_end_get(frame_time);
+
+	key = k_spin_lock(&ra_rx_restart.lock);
+	uint64_t now = dect_app_modem_time_now();
+
+	if (ra_rx_restart.recovery_window_end != ra_end) {
+		ra_rx_restart.recovery_window_end = ra_end;
+		ra_rx_restart.recovery_retried = false;
+		ra_rx_restart.recovery_sequence = 0;
+	}
+	/* Event timestamps and the last TX may already be in the past at submission. */
+	/* Restarts cannot rely on a direct transition from a short HARQ response TX. */
+	start_time = MAX(start_time, ra_rx_restart.busy_until + tx_to_rx);
+	start_time = MAX(start_time, now + margin +
+			US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US));
+	if (ra_rx_restart.ongoing ||
+	    start_time + DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS > ra_end) {
+		timing = (struct dect_phy_mac_ra_rx_timing){
+			.recovery_sequence = ra_rx_restart.recovery_sequence,
+			.sequence = ra_rx_restart.timing.sequence,
+			.now = now,
+			.start = start_time,
+			.end = ra_end,
+			.report = ra_rx_restart.ongoing ? DECT_PHY_MAC_RA_RX_RECOVERY_ONGOING :
+							 DECT_PHY_MAC_RA_RX_RECOVERY_NO_ROOM,
+		};
+		k_spin_unlock(&ra_rx_restart.lock, key);
+		if (timing.recovery_sequence) {
+			dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, 0);
+		}
+		return;
+	}
+	ra_rx_restart.ongoing = true;
+	sequence = ra_rx_restart.timing.sequence + 1;
+	ra_rx_restart.timing = (struct dect_phy_mac_ra_rx_timing){
+		.event_time = ra_time,
+		.now = now,
+		.busy_until = ra_rx_restart.busy_until,
+		.start = start_time,
+		.end = ra_end,
+		.margin = margin,
+		.tx_to_rx = tx_to_rx,
+		.rx_to_rx = dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
+		.sequence = sequence,
+		.recovery_sequence = ra_rx_restart.recovery_sequence,
+		.retry_used = ra_rx_restart.recovery_retried,
+		.harq_tx = ra_rx_restart.harq_tx,
+		.response_tx = ra_rx_restart.response_tx,
+	};
+	/* Older TXs are from earlier windows and do not explain this restart */
+	if (ra_rx_restart.timing.harq_tx.end < frame_time) {
+		ra_rx_restart.timing.harq_tx = (struct dect_phy_mac_ra_rx_tx_timing){0};
+	}
+	if (ra_rx_restart.timing.response_tx.end < frame_time) {
+		ra_rx_restart.timing.response_tx = (struct dect_phy_mac_ra_rx_tx_timing){0};
+	}
+	timing = ra_rx_restart.timing;
+	k_spin_unlock(&ra_rx_restart.lock, key);
+
+	rx_op = (struct nrf_modem_dect_phy_rx_params){
+		.handle = DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE,
+		.start_time = start_time,
+		.mode = NRF_MODEM_DECT_PHY_RX_MODE_SEMICONTINUOUS,
+		.link_id = NRF_MODEM_DECT_PHY_LINK_UNSPECIFIED,
+		.carrier = beacon_data.start_params.beacon_channel,
+		.network_id = current_settings->common.network_id,
+		.rssi_level = current_settings->rx.expected_rssi_level,
+		.rssi_interval = NRF_MODEM_DECT_PHY_RSSI_INTERVAL_OFF,
+		.duration = ra_end - start_time,
+		.filter = {
+			.is_short_network_id_used = true,
+			.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+			.receiver_identity = current_settings->common.short_rd_id,
+		},
+	};
+	dect_phy_mac_radio_token_t cookie;
+
+	ret = dect_phy_mac_cluster_beacon_direct_prepare(&rx_op.handle, rx_op.start_time,
+							rx_op.duration, rx_op.carrier, &cookie);
+	if (ret) {
+		key = k_spin_lock(&ra_rx_restart.lock);
+		ra_rx_restart.ongoing = false;
+		k_spin_unlock(&ra_rx_restart.lock, key);
+		dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, ret);
+		return;
+	}
+	key = k_spin_lock(&ra_rx_restart.lock);
+	ra_rx_restart.handle = rx_op.handle;
+	k_spin_unlock(&ra_rx_restart.lock, key);
+	submit_cycles = k_cycle_get_32();
+	ret = dect_phy_common_rx_op(&rx_op);
+	dect_phy_mac_cluster_beacon_direct_submitted(cookie, ret);
+	/* Unsigned subtraction handles a counter wrap during this short API call. */
+	uint32_t elapsed_cycles = k_cycle_get_32() - submit_cycles;
+	uint64_t submit_us = k_cyc_to_us_ceil64(elapsed_cycles);
+
+	timing.submit_us = submit_us;
+	timing.submit_complete = true;
+	key = k_spin_lock(&ra_rx_restart.lock);
+	if (ra_rx_restart.timing.sequence == sequence) {
+		ra_rx_restart.timing.submit_us = submit_us;
+		ra_rx_restart.timing.submit_complete = true;
+		if (ret) {
+			ra_rx_restart.ongoing = false;
+		}
+	}
+	k_spin_unlock(&ra_rx_restart.lock, key);
+	if (ret) {
+		timing.response_pending = ra_resp_tx.pending;
+		timing.response_submitted = ra_resp_tx.submitted;
+		dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, ret);
+	} else if (timing.recovery_sequence) {
+		timing.report = DECT_PHY_MAC_RA_RX_RECOVERY_SUBMITTED;
+		dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, ret);
+	}
+}
+
+/* Resumes the RA RX after an RX or a response TX that completed at time */
+static void dect_phy_mac_cluster_beacon_ra_rx_resume(uint64_t time)
+{
+	/* A completed RX cannot rely on a queued direct transition: allow RF OFF to IDLE
+	 * before starting the next RX, just as short response TX recovery does.
+	 * On hardware, the modem handled the next RX about 50k ticks after a completion
+	 * and rejected it as late with about 12.7k ticks left, so the stop budget alone
+	 * is too short. With one RX startup added, about 23 % of the RXes that resumed
+	 * after a PDC without an immediate response were still rejected as late: the
+	 * late-start completion timestamps were about 1.12 to 1.25 ms after the submission
+	 * snapshot, with only 87 to 134 us left. Add a second extra RX startup margin.
+	 * The RX-to-RX idle budget already includes the first RX startup.
+	 */
+	uint64_t recovery = dect_phy_ctrl_modem_latency_rx_to_rx_idle_get() +
+			    2 * dect_phy_ctrl_modem_latency_for_next_op_get(false);
+	uint64_t now = dect_app_modem_time_now();
+
+	dect_phy_mac_cluster_beacon_ra_rx_restart(time,
+		MAX(time, now) + recovery +
+			US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US));
+}
+
+/* Completions of the RA RXes and of the TXs in the RA window. An RA RX that stopped at a PDC
+ * without an immediate response, or a response TX, resumes the RA RX if no restart is ongoing.
+ * phy_handle is the modem handle of the operation, params->handle may be its logical handle.
+ */
+static void dect_phy_mac_cluster_beacon_ra_op_complete(
+	struct dect_phy_common_op_completed_params *params, uint32_t phy_handle)
+{
+	k_spinlock_key_t key;
+	struct dect_phy_mac_ra_rx_timing timing;
+	bool response_completed = ra_resp_tx.pending && ra_resp_tx.submitted &&
+				  params->handle == ra_resp_tx.tx_op.handle;
+
+	if (response_completed) {
+		key = k_spin_lock(&ra_rx_restart.lock);
+		ra_rx_restart.response_tx.completion_time = params->time;
+		ra_rx_restart.response_tx.status = params->status;
+		ra_rx_restart.response_tx.completed = true;
+		k_spin_unlock(&ra_rx_restart.lock, key);
+		ra_resp_tx.pending = false;
+		ra_resp_tx.submitted = false;
+	} else if (DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_IN_RANGE(params->handle)) {
+		key = k_spin_lock(&ra_rx_restart.lock);
+		if (ra_rx_restart.harq_tx.handle == params->handle) {
+			ra_rx_restart.harq_tx.completion_time = params->time;
+			ra_rx_restart.harq_tx.status = params->status;
+			ra_rx_restart.harq_tx.completed = true;
+		}
+		if (ra_rx_restart.timing.harq_tx.handle == params->handle) {
+			ra_rx_restart.timing.harq_tx.completion_time = params->time;
+			ra_rx_restart.timing.harq_tx.status = params->status;
+			ra_rx_restart.timing.harq_tx.completed = true;
+		}
+		k_spin_unlock(&ra_rx_restart.lock, key);
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+		dect_phy_mac_harq_resp_complete(params->handle,
+			params->status == NRF_MODEM_DECT_PHY_SUCCESS);
+#endif
+		return;
+	}
+	if (params->handle == DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE) {
+		key = k_spin_lock(&ra_rx_restart.lock);
+		if (phy_handle != ra_rx_restart.handle) {
+			/* Stopped at a request PDC and already restarted after the response */
+			k_spin_unlock(&ra_rx_restart.lock, key);
+			return;
+		}
+		ra_rx_restart.ongoing = false;
+		timing = ra_rx_restart.timing;
+		timing.completion_time = params->time;
+		timing.response_pending = ra_resp_tx.pending;
+		timing.response_submitted = ra_resp_tx.submitted;
+		timing.retry_used = ra_rx_restart.recovery_retried;
+		k_spin_unlock(&ra_rx_restart.lock, key);
+
+		/* Canceled only when the cluster beacon stops */
+		if (params->status != NRF_MODEM_DECT_PHY_SUCCESS &&
+		    params->status != NRF_MODEM_DECT_PHY_ERR_OP_CANCELED) {
+			/* A late restart must not leave the rest of the RA window deaf.
+			 * Retry once, after the failed start as well as current estimated time.
+			 */
+			key = k_spin_lock(&ra_rx_restart.lock);
+			bool retry = !ra_resp_tx.pending && !ra_rx_restart.recovery_retried &&
+				(params->status == NRF_MODEM_DECT_PHY_ERR_OP_START_TIME_LATE ||
+				 params->status == NRF_MODEM_DECT_PHY_ERR_OP_TIMEOUT);
+
+			if (retry) {
+				ra_rx_restart.recovery_retried = true;
+				ra_rx_restart.recovery_sequence = timing.sequence;
+			}
+			ra_rx_restart.failed_handle = ra_rx_restart.handle;
+			k_spin_unlock(&ra_rx_restart.lock, key);
+			timing.retry_allowed = retry;
+			dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, params->status);
+			if (retry) {
+				uint64_t anchor = MAX(params->time, dect_app_modem_time_now());
+
+				dect_phy_mac_cluster_beacon_ra_rx_restart(timing.event_time,
+					MAX(anchor, timing.start) +
+					dect_phy_ctrl_modem_latency_rx_to_rx_idle_get() +
+					US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US));
+			}
+			return;
+		}
+		if (timing.recovery_sequence) {
+			timing.report = DECT_PHY_MAC_RA_RX_RECOVERY_COMPLETED;
+			dect_phy_mac_cluster_beacon_ra_rx_timing_report(&timing, params->status);
+		}
+	} else if (!response_completed &&
+		   (!DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(params->handle) ||
+		    params->status != NRF_MODEM_DECT_PHY_SUCCESS)) {
+		return;
+	}
+	if (ra_resp_tx.pending) {
+		return;
+	}
+	dect_phy_mac_cluster_beacon_ra_rx_resume(params->time);
+}
+
+bool dect_phy_mac_cluster_beacon_ra_rx_failure_is_reported(uint32_t handle)
+{
+	k_spinlock_key_t key = k_spin_lock(&ra_rx_restart.lock);
+	bool reported = handle && ra_rx_restart.failed_handle == handle;
+
+	k_spin_unlock(&ra_rx_restart.lock, key);
+	return reported;
+}
+
+void dect_phy_mac_cluster_beacon_phy_api_direct_op_complete_cb(
+	struct dect_phy_common_op_completed_params *params)
+{
+	bool association_completed = ra_resp_tx.pending && ra_resp_tx.submitted &&
+		ra_resp_tx.association && params->handle == ra_resp_tx.tx_op.handle;
+	bool peer_mcs_update_completed = ra_resp_tx.pending && ra_resp_tx.submitted &&
+		ra_resp_tx.peer_mcs_update && params->handle == ra_resp_tx.tx_op.handle;
+
+	if (ra_resp_tx.pending && params->handle == ra_resp_tx.rx_handle) {
+		ra_response_timing.rx_completed = params->time;
+	}
+	if (ra_resp_tx.pending && ra_resp_tx.submitted &&
+	    params->handle == ra_resp_tx.tx_op.handle &&
+	    (params->status || IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS))) {
+		ra_response_timing.completion_time = params->time;
+		ra_response_timing.completion_now = dect_app_modem_time_now();
+		dect_phy_mac_cluster_beacon_ra_response_timing_report(params->status);
+	}
+	uint32_t logical = dect_phy_mac_cluster_beacon_direct_complete(params->handle);
+
+	cluster_migration_tx_lbt_result(logical, params->status);
+	dect_phy_mac_ft_assoc_release_complete(logical,
+					     params->status == NRF_MODEM_DECT_PHY_SUCCESS);
+	if (peer_mcs_update_completed) {
+		if (params->status == NRF_MODEM_DECT_PHY_SUCCESS && beacon_data.running) {
+			dect_phy_mac_ft_assoc_peer_mcs_update_complete(
+				ra_resp_tx.peer_mcs_long_rd_id, ra_resp_tx.peer_mcs_short_rd_id,
+				ra_resp_tx.peer_max_mcs);
+		} else if (ra_resp_tx.peer_mcs_update_reserved) {
+			dect_phy_mac_ft_assoc_peer_mcs_update_cancel(
+				ra_resp_tx.peer_mcs_long_rd_id);
+		}
+		ra_resp_tx.peer_mcs_update = false;
+		ra_resp_tx.peer_mcs_update_reserved = false;
+	}
+	if (ra_resp_tx.pending && params->handle == ra_resp_tx.tx_op.handle &&
+	    ra_resp_tx.tx_occasion_peer) {
+		dect_phy_mac_ft_assoc_tx_occasion_complete(ra_resp_tx.tx_occasion_peer);
+		ra_resp_tx.tx_occasion_peer = 0;
+	}
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+	if (ra_resp_tx.pending && ra_resp_tx.submitted &&
+	    params->handle == ra_resp_tx.tx_op.handle) {
+		dect_phy_mac_harq_resp_complete(ra_resp_tx.harq_handle,
+					      params->status == NRF_MODEM_DECT_PHY_SUCCESS);
+	}
+#endif
+	struct dect_phy_common_op_completed_params completion = *params;
+
+	/* A direct handle without a live entry is an old completion. */
+	if (DECT_PHY_MAC_CLUSTER_DIRECT_HANDLE_IN_RANGE(params->handle)) {
+		if (logical == params->handle) {
+			return;
+		}
+		if (association_completed && beacon_data.running &&
+		    params->status == NRF_MODEM_DECT_PHY_SUCCESS) {
+			dect_phy_mac_association_req_t *request = &ra_resp_tx.association_request;
+			uint32_t long_rd_id = ra_resp_tx.association_long_rd_id;
+			uint16_t short_rd_id = ra_resp_tx.association_short_rd_id;
+			uint8_t flow_id = request->flow_count ? request->flow_id : 0;
+			int ret = dect_phy_mac_ft_assoc_pt_add_negotiated(
+				long_rd_id, short_rd_id, flow_id, ra_resp_tx.peer_max_mcs,
+				ra_resp_tx.association_peer_mesh, ra_resp_tx.association_harq_tx,
+				ra_resp_tx.association_harq_rx);
+
+			if (ret) {
+				dect_mac_error("Cannot store associated PT %u: %d",
+					       long_rd_id, ret);
+			} else {
+				ret = dect_phy_mac_ft_assoc_mode_update(long_rd_id, short_rd_id,
+								       request);
+				if (ret) {
+					dect_mac_warn("Cannot record child %u operating mode: %d",
+						      long_rd_id, ret);
+				}
+			}
+		}
+		if (logical == DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE ||
+		    (DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_IN_RANGE(logical) &&
+		     !(ra_resp_tx.pending && ra_resp_tx.submitted &&
+		       params->handle == ra_resp_tx.tx_op.handle))) {
+			completion.handle = logical;
+		}
+	}
+	if (beacon_data.reservation &&
+	    DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(completion.handle)) {
+		dect_phy_mac_radio_rx_shorten(beacon_data.reservation, params->handle,
+					      params->time);
+	}
+	dect_phy_mac_cluster_beacon_ra_op_complete(&completion, params->handle);
+}
+
+static void dect_phy_mac_cluster_beacon_direct_state_reset(void)
+{
+	atomic_set(&cluster_rach_scheduler_inflight, 0);
+	if (ra_resp_tx.pending) {
+		dect_phy_mac_cluster_beacon_ra_resp_failed();
+	}
+	ra_resp_tx.pending = false;
+	ra_resp_tx.submitted = false;
+	ra_resp_tx.peer_mcs_update = false;
+	ra_resp_tx.peer_mcs_update_reserved = false;
+	ra_resp_tx.tx_occasion_peer = 0;
+	ra_resp_tx.release_handle = 0;
+	k_spinlock_key_t key = k_spin_lock(&ra_rx_restart.lock);
+
+	ra_rx_restart.ongoing = false;
+	ra_rx_restart.handle = 0;
+	ra_rx_restart.busy_until = 0;
+	ra_rx_restart.recovery_window_end = 0;
+	ra_rx_restart.recovery_retried = false;
+	ra_rx_restart.recovery_sequence = 0;
+	k_spin_unlock(&ra_rx_restart.lock, key);
+}
+
+static int dect_phy_mac_cluster_beacon_ra_resp_submit(void)
+{
+	int ret;
+
+	ra_resp_tx.submitted = true;
+	if (!beacon_data.running ||
+	    (ra_resp_tx.release_handle &&
+	     !dect_phy_mac_ft_assoc_release_is_current(ra_resp_tx.release_handle))) {
+		ra_resp_tx.pending = false;
+		ra_resp_tx.submitted = false;
+		ret = -ESHUTDOWN;
+		dect_phy_mac_cluster_beacon_ra_resp_failed();
+		goto recover;
+	}
+	/* Response encoding took time since the request was received */
+	ra_response_timing.startup = dect_phy_ctrl_modem_latency_for_next_op_get(true);
+	ra_response_timing.rx_stop = dect_phy_ctrl_modem_latency_rx_stop_get();
+	ra_response_timing.lbt = ra_resp_tx.tx_op.lbt_period;
+	uint64_t earliest =
+		dect_phy_mac_cluster_beacon_ra_resp_earliest_get(ra_resp_tx.tx_op.lbt_period);
+
+	ra_resp_tx.tx_op.start_time = MAX(ra_resp_tx.tx_op.start_time, earliest);
+	ra_response_timing.start = ra_resp_tx.tx_op.start_time;
+	uint64_t end = dect_phy_mac_cluster_beacon_tx_end_get(&ra_resp_tx.tx_op);
+
+	ra_response_timing.end = end;
+	if (end > ra_resp_tx.window_end) {
+		dect_mac_warn("RA response misses advertised deadline by %llu us; not submitted",
+			     ((end - ra_resp_tx.window_end) * 1000) /
+				     NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ);
+		dect_phy_mac_cluster_beacon_ra_resp_failed();
+		dect_phy_mac_cluster_beacon_ra_response_timing_report(-ETIME);
+		ra_resp_tx.pending = false;
+		ra_resp_tx.submitted = false;
+		ret = -ETIME;
+		goto recover;
+	}
+	dect_phy_mac_cluster_beacon_ra_rx_busy_set(&ra_resp_tx.tx_op);
+	ret = dect_phy_mac_cluster_beacon_direct_tx(&ra_resp_tx.tx_op, false);
+	if (ret) {
+		dect_phy_mac_cluster_beacon_ra_resp_failed();
+		dect_phy_mac_cluster_beacon_ra_response_timing_report(ret);
+	}
+	if (ret) {
+		ra_resp_tx.pending = false;
+		ra_resp_tx.submitted = false;
+	}
+recover:
+	if (ret) {
+		dect_phy_mac_cluster_beacon_ra_rx_restart(ra_resp_tx.request_time,
+			dect_app_modem_time_now() +
+				dect_phy_ctrl_modem_latency_rx_to_rx_idle_get() +
+				US_TO_MODEM_TICKS(DECT_PHY_MAC_RA_RX_SUBMISSION_GUARD_US));
+	}
+	return ret;
+}
+
+/* Called from the PDC callback of the semi-continuous RA RX, which the modem stops after the
+ * request PDC: the response TX and the RA RX restart after it are queued right away, without
+ * a cancellation.
+ */
+static int dect_phy_mac_cluster_beacon_ra_resp_tx_typed(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	struct nrf_modem_dect_phy_tx_params *tx_op,
+	enum dect_phy_mac_ra_response_type response_type)
+{
+	uint32_t rx_handle = rcv_params->rx_status.handle;
+	uint64_t request_end;
+	k_spinlock_key_t key;
+	int ret;
+
+	if (!dect_phy_mac_cluster_beacon_ra_rx_owned(rx_handle)) {
+		dect_mac_error("Response received outside an owned cluster RX");
+		return -EINVAL;
+	}
+	if (ra_resp_tx.pending) {
+		return -EBUSY;
+	}
+	request_end = dect_phy_mac_cluster_beacon_ra_req_end_get(rcv_params);
+	if (beacon_data.reservation) {
+		dect_phy_mac_radio_rx_shorten(beacon_data.reservation, rx_handle, request_end);
+	}
+	key = k_spin_lock(&ra_rx_restart.lock);
+	if (ra_rx_restart.ongoing && ra_rx_restart.handle == rx_handle) {
+		/* This restarted RX stopped at the request: its completion is ignored */
+		ra_rx_restart.ongoing = false;
+	}
+	k_spin_unlock(&ra_rx_restart.lock, key);
+
+	memcpy(ra_resp_tx.data, tx_op->data, tx_op->data_size);
+	ra_resp_tx.phy_header = *tx_op->phy_header;
+	ra_resp_tx.tx_op = *tx_op;
+	ra_resp_tx.release_handle = DECT_PHY_MAC_CHILD_RELEASE_HANDLE_IN_RANGE(tx_op->handle) ?
+					   tx_op->handle : 0;
+	ra_resp_tx.harq_handle = DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_IN_RANGE(tx_op->handle) ?
+					tx_op->handle : 0;
+	ra_resp_tx.tx_op.data = ra_resp_tx.data;
+	ra_resp_tx.tx_op.phy_header = &ra_resp_tx.phy_header;
+	ra_resp_tx.rx_handle = rx_handle;
+	ra_resp_tx.request_time = rcv_params->time;
+	ra_resp_tx.window_end = dect_phy_mac_cluster_beacon_ra_resp_window_end(rcv_params);
+	ra_resp_tx.submitted = false;
+	ra_resp_tx.association = false;
+	ra_resp_tx.pending = true;
+	ra_response_handled_cycles = k_cycle_get_32();
+	ra_response_timing = (struct dect_phy_mac_ra_response_timing) {
+		.handle = tx_op->handle,
+		.association = tx_op->handle == DECT_PHY_MAC_BEACON_RA_RESP_TX_HANDLE,
+		.type = response_type,
+		.rx_handle = rx_handle,
+		.request_time = rcv_params->time,
+		.handled = dect_app_modem_time_now(),
+		.original_start = tx_op->start_time,
+		.request_end = request_end,
+		.window_end = ra_resp_tx.window_end,
+		.pdc_received = ra_pdc_received,
+		.pdc_decoded = ra_pdc_decoded,
+	};
+
+	ret = dect_phy_mac_cluster_beacon_ra_resp_submit();
+	if (ret) {
+		return ret;
+	}
+	/* Continue the RA RX right after the response, as after a HARQ response */
+	dect_phy_mac_cluster_beacon_ra_rx_restart(rcv_params->time, 0);
+	return 0;
+}
+
+static int dect_phy_mac_cluster_beacon_ra_resp_tx(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	struct nrf_modem_dect_phy_tx_params *tx_op)
+{
+	return dect_phy_mac_cluster_beacon_ra_resp_tx_typed(
+		rcv_params, tx_op, DECT_PHY_MAC_RA_RESPONSE_DATA);
+}
+
+/**************************************************************************************************/
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+/* HARQ response without data: 1 slot (packet length 0) at MCS 0, 17 bytes */
+#define HARQ_RESP_PACKET_LENGTH 0
+#define HARQ_RESP_MCS		0
+#define HARQ_RESP_MAX_LEN	17
+
+/* Secured HARQ responses without data, one per PT. The HARQ prepare worker secures them so that
+ * the PCC callback only copies one. Allocated on first use and then reused.
+ */
+struct harq_padding {
+	uint32_t pt_long_rd_id;
+	struct dect_phy_mac_security_tx_stamp stamp;
+	uint8_t length;
+	uint8_t pdu[HARQ_RESP_MAX_LEN];
+};
+
+static struct harq_padding *harq_paddings[DECT_PHY_MAC_FT_ASSOC_MAX_PTS];
+static struct k_spinlock harq_padding_lock;
+
+/* MAC PDU of the HARQ response without data, padded to the full length before security */
+static int dect_phy_mac_cluster_beacon_harq_resp_padding_encode(uint8_t **target_ptr)
+{
+	dect_phy_mac_type_header_t type_header = {
+		.version = 0,
+		.security = 0, /* 0b00: Not used */
+		.type = DECT_PHY_MAC_HEADER_TYPE_PDU,
+	};
+	dect_phy_mac_common_header_t common_header = {
+		.type = DECT_PHY_MAC_HEADER_TYPE_PDU,
+		.reset = 0,
+		.seq_nbr = beacon_data.tx_seq_nbr++,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+	sys_dlist_t sdu_list;
+	int total_byte_count =
+		dect_common_utils_slots_in_bytes(HARQ_RESP_PACKET_LENGTH, HARQ_RESP_MCS);
+	int err;
+
+	pdu_ptr = dect_phy_mac_pdu_type_header_encode(&type_header, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_common_header_encode(&common_header, pdu_ptr);
+
+	if (total_byte_count > HARQ_RESP_MAX_LEN ||
+	    total_byte_count < (pdu_ptr - *target_ptr) + dect_phy_mac_security_overhead()) {
+		return -EINVAL;
+	}
+	sys_dlist_init(&sdu_list);
+	err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list,
+		total_byte_count - (pdu_ptr - *target_ptr) - dect_phy_mac_security_overhead());
+	if (err) {
+		return err;
+	}
+	*target_ptr = pdu_ptr;
+	return 0;
+}
+
+/* Copies the prepared response of the PT if it is still the next secured PDU to the PT */
+static int dect_phy_mac_cluster_beacon_harq_padding_take(uint32_t pt_long_rd_id,
+							 uint8_t **target_ptr)
+{
+	k_spinlock_key_t key = k_spin_lock(&harq_padding_lock);
+	int ret = -ENOENT;
+
+	for (int i = 0; i < ARRAY_SIZE(harq_paddings); i++) {
+		struct harq_padding *entry = harq_paddings[i];
+
+		if (!entry || entry->pt_long_rd_id != pt_long_rd_id || !entry->length) {
+			continue;
+		}
+		if (dect_phy_mac_security_tx_is_latest(pt_long_rd_id, &entry->stamp)) {
+			memcpy(*target_ptr, entry->pdu, entry->length);
+			*target_ptr += entry->length;
+			ret = 0;
+		} else {
+			ret = -ESTALE;
+		}
+		entry->length = 0;
+		break;
+	}
+	k_spin_unlock(&harq_padding_lock, key);
+	return ret;
+}
+
+static bool dect_phy_mac_cluster_beacon_harq_padding_pt_listed(uint32_t pt_long_rd_id,
+							       const uint32_t *pt_long_rd_ids,
+							       int pt_count)
+{
+	for (int i = 0; i < pt_count; i++) {
+		if (pt_long_rd_ids[i] == pt_long_rd_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Called from the HARQ prepare worker after the data of the PT, so that the response is the
+ * latest secured PDU to the PT. Only the worker changes the entry pointers.
+ */
+static void dect_phy_mac_cluster_beacon_harq_padding_refresh(uint32_t pt_long_rd_id,
+							     const uint32_t *pt_long_rd_ids,
+							     int pt_count)
+{
+	struct dect_phy_mac_security_tx_stamp stamp;
+	uint8_t pdu[HARQ_RESP_MAX_LEN];
+	uint8_t *pdu_ptr = pdu;
+	struct harq_padding *entry = NULL;
+	int free_index = -1;
+	k_spinlock_key_t key;
+	int ret;
+
+	if (!dect_phy_mac_security_enabled()) {
+		return;
+	}
+	for (int i = 0; i < ARRAY_SIZE(harq_paddings); i++) {
+		if (harq_paddings[i] && harq_paddings[i]->pt_long_rd_id == pt_long_rd_id) {
+			entry = harq_paddings[i];
+			break;
+		}
+		if (free_index < 0 &&
+		    (!harq_paddings[i] ||
+		     !dect_phy_mac_cluster_beacon_harq_padding_pt_listed(
+			     harq_paddings[i]->pt_long_rd_id, pt_long_rd_ids, pt_count))) {
+			free_index = i;
+		}
+	}
+	if (entry) {
+		key = k_spin_lock(&harq_padding_lock);
+		bool latest = entry->length &&
+			      dect_phy_mac_security_tx_is_latest(pt_long_rd_id, &entry->stamp);
+
+		k_spin_unlock(&harq_padding_lock, key);
+		if (latest) {
+			return;
+		}
+	} else if (free_index < 0) {
+		return;
+	} else if (harq_paddings[free_index]) {
+		entry = harq_paddings[free_index];
+	} else {
+		entry = dect_phy_mac_mem_calloc(1, sizeof(*entry));
+		if (!entry) {
+			return;
+		}
+		key = k_spin_lock(&harq_padding_lock);
+		harq_paddings[free_index] = entry;
+		k_spin_unlock(&harq_padding_lock, key);
+	}
+
+	ret = dect_phy_mac_cluster_beacon_harq_resp_padding_encode(&pdu_ptr);
+	if (!ret) {
+		ret = dect_phy_mac_security_tx_prepare(pt_long_rd_id, pdu, &pdu_ptr, &stamp);
+	}
+	key = k_spin_lock(&harq_padding_lock);
+	entry->pt_long_rd_id = pt_long_rd_id;
+	entry->length = 0;
+	if (!ret) {
+		entry->stamp = stamp;
+		memcpy(entry->pdu, pdu, pdu_ptr - pdu);
+		entry->length = pdu_ptr - pdu;
+	}
+	k_spin_unlock(&harq_padding_lock, key);
+}
+
+/* HARQ response without data: the PHY header carries the HARQ feedback */
+static int dect_phy_mac_cluster_beacon_harq_resp_pdu_encode(
+	const struct dect_phy_header_type2_format0_t *rx_header, uint32_t pt_long_rd_id,
+	uint8_t **target_ptr, /* In/Out */
+	union nrf_modem_dect_phy_hdr *out_phy_header)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct dect_phy_header_type2_format1_t header = {
+		.packet_length = HARQ_RESP_PACKET_LENGTH,
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.format = DECT_PHY_HEADER_FORMAT_001,
+		.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = HARQ_RESP_MCS,
+		.transmit_power = dect_common_utils_dbm_to_phy_tx_power(
+			beacon_data.start_params.cluster_max_tx_power_dbm),
+		.receiver_identity_hi = rx_header->transmitter_identity_hi,
+		.receiver_identity_lo = rx_header->transmitter_identity_lo,
+		.feedback.format1.format = 1,
+		.feedback.format1.harq_process_number0 = rx_header->df_harq_process_number,
+		.feedback.format1.transmission_feedback0 = 0, /* ACK or NACK set by the modem */
+		.feedback.format1.buffer_status = 0,
+		.feedback.format1.CQI = 1,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+	int err;
+
+	if (dect_phy_mac_security_enabled()) {
+		/* Prepares the response for the next time, used now or not */
+		dect_phy_mac_cluster_beacon_harq_tx_prepare();
+		if (dect_phy_mac_cluster_beacon_harq_padding_take(pt_long_rd_id, &pdu_ptr)) {
+			err = dect_phy_mac_cluster_beacon_harq_resp_padding_encode(&pdu_ptr);
+			if (!err) {
+				err = dect_phy_mac_security_tx(pt_long_rd_id, *target_ptr,
+							       &pdu_ptr, false, false);
+			}
+			if (err) {
+				return err;
+			}
+		}
+	} else {
+		err = dect_phy_mac_cluster_beacon_harq_resp_padding_encode(&pdu_ptr);
+		if (err) {
+			return err;
+		}
+	}
+	*target_ptr = pdu_ptr;
+	memcpy(out_phy_header, &header, sizeof(out_phy_header->type_2));
+
+	return 0;
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_HARQ */
+
+/**************************************************************************************************/
+
+static atomic_t association_req_count;
+static atomic_t association_fail_count;
+
+void dect_phy_mac_cluster_beacon_association_stats_get(uint32_t *requests, uint32_t *failures)
+{
+	*requests = atomic_get(&association_req_count);
+	*failures = atomic_get(&association_fail_count);
+}
+
+void dect_phy_mac_cluster_beacon_association_req_handle(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	dect_phy_mac_common_header_t *common_header,
+	dect_phy_mac_association_req_t *association_req,
+	const dect_phy_mac_rd_capability_ie_t *capability)
+{
+	if (!beacon_data.running) {
+		printk("Beacon not running and received Association Req from %u (0x%04x)\n",
+		       common_header->transmitter_id, common_header->transmitter_id);
+		return;
+	}
+	if (!dect_phy_mac_cluster_beacon_ra_rx_owned(rcv_params->rx_status.handle)) {
+		/* No response window: the child retries in a later RA window */
+		return;
+	}
+	atomic_inc(&association_req_count);
+
+	union nrf_modem_dect_phy_hdr phy_header;
+	int ret;
+	uint8_t slot_count = 0;
+	uint8_t encoded_data_to_send2[DECT_DATA_MAX_LEN];
+	uint8_t *pdu_ptr = encoded_data_to_send2;
+
+	memset(encoded_data_to_send2, 0, DECT_DATA_MAX_LEN);
+	bool mode_change = association_req->setup_cause ==
+		DECT_PHY_MAC_ASSOCIATION_SETUP_CAUSE_CHANGE_OP_MODE;
+	bool stopping = dect_phy_mac_mesh_stopping();
+	bool accepted = !stopping;
+	bool peer_mcs_update_reserved = false;
+	uint8_t peer_max_mcs = capability ? capability->max_mcs : 0;
+	uint32_t peer_long_rd_id = common_header->transmitter_id;
+	uint16_t peer_short_rd_id = rcv_params->last_received_pcc_transmitter_short_rd_id;
+	int conflict = stopping ? 0 :
+		dect_phy_mac_rd_id_association_check(peer_long_rd_id, peer_short_rd_id);
+	uint8_t reject_cause = DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_OTHER;
+	uint8_t local_harq = dect_phy_mac_capability_local_harq_limit();
+	uint8_t harq_tx = MIN(MIN(local_harq, dect_phy_mac_capability_peer_harq_limit(capability)),
+			      MAX(1, association_req->harq_rx_process_count));
+	uint8_t harq_rx = MIN(local_harq, MAX(1, association_req->harq_tx_process_count));
+
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
+	    dect_phy_mac_ft_assoc_pt_is_associated(peer_long_rd_id)) {
+		/* A count change during reassociation would invalidate outstanding traffic. */
+		dect_phy_mac_harq_peer_limits_get(peer_long_rd_id, &harq_tx, &harq_rx);
+		if (harq_tx > MAX(1, association_req->harq_rx_process_count) ||
+		    harq_rx > MAX(1, association_req->harq_tx_process_count) ||
+		    harq_tx > dect_phy_mac_capability_peer_harq_limit(capability)) {
+			accepted = false;
+			dect_mac_warn("Child %u must release before reducing HARQ counts",
+				      peer_long_rd_id);
+		}
+	}
+
+	if (stopping) {
+		ret = -ESHUTDOWN;
+		dect_mac_warn("Reject association request from child %u during Mesh shutdown",
+			      common_header->transmitter_id);
+	} else if (conflict) {
+		accepted = false;
+		if (conflict == -EADDRINUSE) {
+			/* TS 103 636-4 V2.2.1, clause 5.8.5 and Table 6.4.2.5-2 */
+			reject_cause = DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_CONFLICTED_SHORT_ID;
+		}
+		dect_mac_warn("Reject association request from child %u: %s %u in use",
+			      peer_long_rd_id,
+			      conflict == -EADDRINUSE ? "short RD ID" : "local long RD ID",
+			      conflict == -EADDRINUSE ? peer_short_rd_id : peer_long_rd_id);
+	} else if (!dect_phy_mac_capability_supports_dlc_service_1(capability)) {
+		accepted = false;
+		dect_mac_warn("Reject association request from child %u: DLC service 1 unsupported",
+			      common_header->transmitter_id);
+	} else if (!mode_change && !dect_phy_mac_ft_assoc_pt_add_allowed(peer_long_rd_id)) {
+		accepted = false;
+		/* Local admission limit; reject encoding: TS 103 636-4 V2.2.1, Table 6.4.2.5-2. */
+		reject_cause = DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_NO_HW_CAPACITY;
+		dect_mac_warn("Reject association request from child %u: child limit reached",
+			      peer_long_rd_id);
+	} else if (mode_change && association_req->flow_count) {
+		ret = -EINVAL;
+		accepted = false;
+		dect_mac_warn("Reject operating-mode update from child %u: %d",
+			      common_header->transmitter_id, ret);
+	}
+	if (accepted) {
+		ret = dect_phy_mac_ft_assoc_peer_mcs_update_begin(
+			peer_long_rd_id, peer_max_mcs);
+		if (ret < 0) {
+			accepted = false;
+			dect_mac_warn("Reject association update from child %u: MCS limit cannot "
+				      "be lowered while HARQ is active",
+				      common_header->transmitter_id);
+		} else {
+			peer_mcs_update_reserved = ret > 0;
+		}
+	}
+	if (accepted && mode_change) {
+		ret = dect_phy_mac_ft_assoc_mode_update(common_header->transmitter_id,
+			rcv_params->last_received_pcc_transmitter_short_rd_id, association_req);
+		accepted = ret == 0;
+		if (!accepted) {
+			dect_mac_warn("Reject operating-mode update from child %u: %d",
+				  common_header->transmitter_id, ret);
+			if (peer_mcs_update_reserved) {
+				dect_phy_mac_ft_assoc_peer_mcs_update_cancel(peer_long_rd_id);
+				peer_mcs_update_reserved = false;
+			}
+		}
+	}
+
+	if (!accepted) {
+		atomic_inc(&association_fail_count);
+	}
+	/* Encode response PDU to be sent */
+	ret = dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
+		rcv_params, common_header, association_req, &pdu_ptr, &phy_header, accepted,
+		capability ? capability->max_mcs : 0, reject_cause, harq_tx, harq_rx);
+	if (ret < 0) {
+		if (accepted) {
+			atomic_inc(&association_fail_count);
+		}
+		if (peer_mcs_update_reserved) {
+			dect_phy_mac_ft_assoc_peer_mcs_update_cancel(peer_long_rd_id);
+		}
+		return;
+	}
+	slot_count = ret + 1;
+	uint16_t encoded_pdu_length = pdu_ptr - encoded_data_to_send2;
+
+	/* Schedule association response*/
+	uint64_t resp_start_time =
+		dect_phy_mac_cluster_beacon_ra_resp_start_time_get(rcv_params);
+
+	struct nrf_modem_dect_phy_tx_params tx_op; /* We need toi bypass scheduler */
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+
+	tx_op.bs_cqi = NRF_MODEM_DECT_PHY_BS_CQI_NOT_USED;
+	tx_op.carrier = beacon_data.start_params.beacon_channel;
+	tx_op.data_size = encoded_pdu_length;
+	tx_op.data = encoded_data_to_send2;
+	tx_op.lbt_period = NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	tx_op.lbt_rssi_threshold_max = current_settings->rssi_scan.busy_threshold;
+	tx_op.network_id = current_settings->common.network_id;
+	tx_op.phy_header = &phy_header;
+	tx_op.phy_type = DECT_PHY_HEADER_TYPE2;
+	tx_op.handle = DECT_PHY_MAC_BEACON_RA_RESP_TX_HANDLE;
+	tx_op.start_time = resp_start_time;
+	ret = dect_phy_mac_cluster_beacon_ra_resp_tx_typed(
+		rcv_params, &tx_op,
+		mode_change ? DECT_PHY_MAC_RA_RESPONSE_MODE_UPDATE :
+			      DECT_PHY_MAC_RA_RESPONSE_ASSOCIATION);
+	if (ret) {
+		if (accepted) {
+			atomic_inc(&association_fail_count);
+		}
+		if (peer_mcs_update_reserved) {
+			dect_phy_mac_ft_assoc_peer_mcs_update_cancel(peer_long_rd_id);
+		}
+		printk("(%s): RA response TX failed %d (handle %d)\n", (__func__), ret,
+		       tx_op.handle);
+		return;
+	}
+
+	ra_resp_tx.peer_mcs_update = accepted;
+	ra_resp_tx.peer_mcs_update_reserved = peer_mcs_update_reserved;
+	ra_resp_tx.peer_max_mcs = peer_max_mcs;
+	ra_resp_tx.peer_mcs_long_rd_id = peer_long_rd_id;
+	ra_resp_tx.peer_mcs_short_rd_id = peer_short_rd_id;
+
+	if (mode_change || !accepted) {
+		return;
+	}
+	ra_resp_tx.association_long_rd_id = common_header->transmitter_id;
+	ra_resp_tx.association_short_rd_id = rcv_params->last_received_pcc_transmitter_short_rd_id;
+	ra_resp_tx.association_request = *association_req;
+	/* Accepted requests carry the RD Capability IE (DLC service 1 check above). */
+	ra_resp_tx.association_peer_mesh = capability->mesh;
+	ra_resp_tx.association_harq_tx = harq_tx;
+	ra_resp_tx.association_harq_rx = harq_rx;
+	ra_resp_tx.association = true;
+}
+
+/**************************************************************************************************/
+
+static int dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
+	uint32_t pt_long_rd_id, struct dect_phy_mac_ft_assoc_tx_info *tx_info,
+	sys_dlist_t *sdu_list, uint8_t **target_ptr, /* In/Out */
+	union nrf_modem_dect_phy_hdr *out_phy_header, bool release)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct dect_phy_header_type2_format1_t header = {
+		.packet_length = 1, /* calculated later based on needs */
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.format = DECT_PHY_HEADER_FORMAT_001, /* No HARQ feedback requested */
+		.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = tx_info->mcs,
+		.transmit_power = dect_common_utils_dbm_to_phy_tx_power(
+			MIN(tx_info->tx_power_dbm,
+			    beacon_data.start_params.cluster_max_tx_power_dbm)),
+		.receiver_identity_hi = (uint8_t)(tx_info->short_rd_id >> 8),
+		.receiver_identity_lo = (uint8_t)(tx_info->short_rd_id & 0xFF),
+		.feedback.format1.format = 0,
+	};
+	dect_phy_mac_type_header_t type_header = {
+		.version = 0,
+		.security = 0, /* 0b00: Not used */
+		.type = DECT_PHY_MAC_HEADER_TYPE_PDU,
+	};
+	dect_phy_mac_common_header_t common_header = {
+		.type = DECT_PHY_MAC_HEADER_TYPE_PDU,
+		.reset = 0,
+		.seq_nbr = beacon_data.tx_seq_nbr++,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+
+	pdu_ptr = dect_phy_mac_pdu_type_header_encode(&type_header, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_common_header_encode(&common_header, pdu_ptr);
+	if (release) {
+		dect_phy_mac_mux_header_t mux = {
+			.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+			.ie_type = DECT_PHY_MAC_IE_TYPE_ASSOCIATION_REL,
+			.payload_length = DECT_PHY_MAC_ASSOCIATION_REL_LEN,
+		};
+		dect_phy_mac_association_rel_t rel = {
+			.rel_cause = DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_CONN_TERMINATION,
+		};
+
+		pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux, pdu_ptr);
+		pdu_ptr = dect_phy_mac_pdu_sdu_association_rel_encode(&rel, pdu_ptr);
+	} else {
+		pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, sdu_list);
+	}
+
+	uint16_t encoded_pdu_length = pdu_ptr - *target_ptr + dect_phy_mac_security_overhead();
+
+	header.packet_length = dect_common_utils_phy_packet_length_calculate(
+		encoded_pdu_length, header.packet_length_type, header.df_mcs);
+	if (header.packet_length < 0) {
+		return -EINVAL;
+	}
+	int16_t total_byte_count =
+		dect_common_utils_slots_in_bytes(header.packet_length, header.df_mcs);
+
+	if (total_byte_count <= 0) {
+		return -EINVAL;
+	}
+	int16_t padding_need = total_byte_count - encoded_pdu_length;
+	int err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, sdu_list, padding_need);
+
+	if (err) {
+		printk("(%s): Failed to add padding: err %d (continue)\n", __func__, err);
+	}
+
+	err = dect_phy_mac_security_tx_epoch(pt_long_rd_id, *target_ptr, &pdu_ptr, false, false,
+					    &tx_info->security_epoch);
+	if (err) {
+		dect_mac_error("Cannot secure FT data PDU: %d", err);
+		return err;
+	}
+	*target_ptr = pdu_ptr;
+	memcpy(out_phy_header, &header, sizeof(out_phy_header->type_2));
+
+	return header.packet_length;
+}
+
+/* Limit unsolicited releases across all PTs, including interleaved requests. */
+#define DECT_PHY_MAC_CLUSTER_BEACON_NOT_ASSOC_REL_MS 1000
+
+/* Owned by the serialized modem event callbacks */
+static int64_t not_assoc_rel_sent_ms;
+
+static int dect_phy_mac_cluster_beacon_not_assoc_rel_pdu_encode(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	const dect_phy_mac_common_header_t *common_header, uint8_t **target_ptr, /* In/Out */
+	union nrf_modem_dect_phy_hdr *out_phy_header)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint16_t pt_short_rd_id = rcv_params->last_received_pcc_transmitter_short_rd_id;
+	struct dect_phy_header_type2_format1_t header = {
+		.packet_length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS,
+		.format = DECT_PHY_HEADER_FORMAT_001, /* No HARQ feedback requested */
+		.short_network_id = (uint8_t)(current_settings->common.network_id & 0xFF),
+		.transmitter_identity_hi = (uint8_t)(current_settings->common.short_rd_id >> 8),
+		.transmitter_identity_lo = (uint8_t)(current_settings->common.short_rd_id & 0xFF),
+		.df_mcs = 0, /* The PHY capability of the PT is not known */
+		.transmit_power = dect_common_utils_dbm_to_phy_tx_power(
+			dect_phy_mac_link_tx_power_get(
+				common_header->transmitter_id,
+				beacon_data.start_params.cluster_max_tx_power_dbm)),
+		.receiver_identity_hi = (uint8_t)(pt_short_rd_id >> 8),
+		.receiver_identity_lo = (uint8_t)(pt_short_rd_id & 0xFF),
+		.feedback.format1.format = 0,
+	};
+	dect_phy_mac_type_header_t type_header = {
+		.version = 0,
+		.security = 0, /* 0b00: Not used */
+		.type = DECT_PHY_MAC_HEADER_TYPE_UNICAST,
+	};
+	dect_phy_mac_common_header_t rel_common_header = {
+		.type = DECT_PHY_MAC_HEADER_TYPE_UNICAST,
+		.reset = 1,
+		.seq_nbr = beacon_data.tx_seq_nbr++,
+		.nw_id = current_settings->common.network_id,
+		.transmitter_id = current_settings->common.transmitter_id,
+		.receiver_id = common_header->transmitter_id,
+	};
+	dect_phy_mac_mux_header_t mux = {
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_ASSOCIATION_REL,
+		.payload_length = DECT_PHY_MAC_ASSOCIATION_REL_LEN,
+	};
+	dect_phy_mac_association_rel_t rel = {
+		.rel_cause = DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_NOT_ASOCIATED_PT,
+	};
+	uint8_t *pdu_ptr = *target_ptr;
+	sys_dlist_t sdu_list;
+
+	pdu_ptr = dect_phy_mac_pdu_type_header_encode(&type_header, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_common_header_encode(&rel_common_header, pdu_ptr);
+	pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux, pdu_ptr);
+	pdu_ptr = dect_phy_mac_pdu_sdu_association_rel_encode(&rel, pdu_ptr);
+
+	uint16_t encoded_pdu_length = pdu_ptr - *target_ptr;
+
+	header.packet_length = dect_common_utils_phy_packet_length_calculate(
+		encoded_pdu_length, header.packet_length_type, header.df_mcs);
+	if (header.packet_length < 0) {
+		return -EINVAL;
+	}
+	int16_t total_byte_count =
+		dect_common_utils_slots_in_bytes(header.packet_length, header.df_mcs);
+
+	if (total_byte_count <= 0) {
+		return -EINVAL;
+	}
+	sys_dlist_init(&sdu_list);
+
+	int err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list,
+						       total_byte_count - encoded_pdu_length);
+
+	if (err) {
+		dect_mac_warn("(%s): Failed to add padding: err %d (continue)", __func__, err);
+	}
+	*target_ptr = pdu_ptr;
+	memcpy(out_phy_header, &header, sizeof(out_phy_header->type_2));
+
+	return 0;
+}
+
+/* ETSI TS 103 636-4 V2.2.1, clause 5.8.6 and Table 6.4.2.6-1: an RD can send an Association
+ * Release at any time; cause value 10 is "not associated". Project behavior: a Keep Alive from
+ * a PT that is not associated with this FT, for example after an FT restart, is answered with
+ * this release so that the PT does not keep assuming the association. A PT that uses only the
+ * DATA MAC PDU header cannot be answered: that header has no long RD ID.
+ */
+static void dect_phy_mac_cluster_beacon_not_assoc_rel_tx(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	const dect_phy_mac_common_header_t *common_header)
+{
+	static uint8_t encoded_data_to_send[DECT_DATA_MAX_LEN];
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct nrf_modem_dect_phy_tx_params tx_op;
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t *pdu_ptr = encoded_data_to_send;
+	int64_t now_ms = k_uptime_get();
+	int ret;
+
+	if (not_assoc_rel_sent_ms != 0 &&
+	    now_ms - not_assoc_rel_sent_ms < DECT_PHY_MAC_CLUSTER_BEACON_NOT_ASSOC_REL_MS) {
+		return;
+	}
+	memset(encoded_data_to_send, 0, sizeof(encoded_data_to_send));
+	ret = dect_phy_mac_cluster_beacon_not_assoc_rel_pdu_encode(rcv_params, common_header,
+								   &pdu_ptr, &phy_header);
+	if (ret) {
+		dect_mac_error("Cannot encode Association Release for PT %u: %d",
+			       common_header->transmitter_id, ret);
+		return;
+	}
+	tx_op.handle = DECT_PHY_MAC_BEACON_TX_DATA_HANDLE;
+	tx_op.bs_cqi = NRF_MODEM_DECT_PHY_BS_CQI_NOT_USED;
+	tx_op.carrier = beacon_data.start_params.beacon_channel;
+	tx_op.data_size = pdu_ptr - encoded_data_to_send;
+	tx_op.data = encoded_data_to_send;
+	tx_op.lbt_period = NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	tx_op.lbt_rssi_threshold_max = current_settings->rssi_scan.busy_threshold;
+	tx_op.network_id = current_settings->common.network_id;
+	tx_op.phy_header = &phy_header;
+	tx_op.phy_type = DECT_PHY_HEADER_TYPE2;
+	tx_op.start_time = dect_phy_mac_cluster_beacon_ra_resp_start_time_get(rcv_params);
+	ret = dect_phy_mac_cluster_beacon_ra_resp_tx_typed(
+		rcv_params, &tx_op, DECT_PHY_MAC_RA_RESPONSE_KEEP_ALIVE_RELEASE);
+	if (ret) {
+		dect_mac_warn("Cannot send Association Release to PT %u: %d",
+			      common_header->transmitter_id, ret);
+		return;
+	}
+	not_assoc_rel_sent_ms = now_ms ? now_ms : 1;
+	dect_mac_print("Keep Alive from PT %u that is not associated: Association Release sent",
+		       common_header->transmitter_id);
+}
+
+void dect_phy_mac_cluster_beacon_keep_alive_handle(
+	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
+	dect_phy_mac_type_header_t *type_header,
+	dect_phy_mac_common_header_t *common_header)
+{
+	/* Called from the modem event context: one PDU at a time */
+	static uint8_t encoded_data_to_send[DECT_DATA_MAX_LEN];
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct dect_phy_mac_ft_assoc_tx_info tx_info;
+	struct nrf_modem_dect_phy_tx_params tx_op;
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t *pdu_ptr = encoded_data_to_send;
+	uint32_t release_handle = 0;
+	sys_dlist_t sdu_list;
+	bool tx_occasion_started = false;
+	int ret;
+
+	if (!beacon_data.running || type_header->type != DECT_PHY_MAC_HEADER_TYPE_UNICAST ||
+	    common_header->receiver_id != current_settings->common.transmitter_id) {
+		return;
+	}
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
+	    dect_phy_mac_harq_rx_is_harq(rcv_params->time)) {
+		/* Already responded with the HARQ response from the PCC callback */
+		return;
+	}
+
+	dect_phy_mac_ft_assoc_paging_reset(common_header->transmitter_id);
+	if (!dect_phy_mac_cluster_beacon_ra_rx_owned(rcv_params->rx_status.handle)) {
+		/* No response window: a pending release and queued data wait for a later request */
+		return;
+	}
+	if (dect_phy_mac_security_enabled()) {
+		/* Format 001 finishes feedback; secured data is prepared for a HARQ fetch. */
+		return;
+	}
+	/* A request late in the RA window leaves less room for the response, and the data is fitted
+	 * to it. Queued data is kept for a later request when not even one slot fits.
+	 */
+	uint8_t max_slots = dect_phy_mac_cluster_beacon_ra_resp_slots_fit(
+		rcv_params, NRF_MODEM_DECT_LBT_PERIOD_MIN,
+		DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS);
+
+	if (!max_slots) {
+		return;
+	}
+	sys_dlist_init(&sdu_list);
+	ret = dect_phy_mac_ft_assoc_release_claim(common_header->transmitter_id,
+						&tx_info, &release_handle);
+	if (ret == -ENODATA) {
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+		uint32_t handle;
+		uint16_t length;
+
+		ret = dect_phy_mac_harq_resp_reserve(common_header->transmitter_id, &handle);
+		if (ret) {
+			dect_mac_error("Cannot reserve Keep Alive response for PT %u: %d",
+				       common_header->transmitter_id, ret);
+			return;
+		}
+		ret = dect_phy_mac_harq_resp_data_get(handle, encoded_data_to_send,
+			sizeof(encoded_data_to_send), &length, &phy_header);
+		if (!ret && dect_phy_mac_cluster_beacon_tx_duration_get(&phy_header) >
+				    (uint64_t)max_slots * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS) {
+			/* HARQ transmissions must be identical, so the PDU is not re-segmented.
+			 * It stays prepared for a later request.
+			 */
+			dect_phy_mac_harq_resp_complete(handle, false);
+			return;
+		}
+		if (!ret) {
+			pdu_ptr += length;
+			tx_op.handle = handle;
+			tx_info.queue_empty = dect_phy_mac_ft_assoc_tx_queue_bytes_get(
+				common_header->transmitter_id) == 0;
+			goto submit;
+		}
+		dect_phy_mac_harq_resp_complete(handle, false);
+		if (ret != -ENODATA) {
+			dect_mac_error("Cannot fetch Keep Alive data for PT %u: %d",
+				       common_header->transmitter_id, ret);
+			return;
+		}
+#endif
+		ret = dect_phy_mac_ft_assoc_tx_occasion(
+			common_header->transmitter_id, max_slots,
+			DECT_PHY_MAC_PDU_HEADER_SIZE + dect_phy_mac_security_overhead(),
+			&tx_info, &sdu_list);
+		tx_occasion_started = ret > 0;
+	} else if (!ret) {
+		ret = DECT_PHY_MAC_ASSOCIATION_REL_LEN;
+	}
+	if (ret == -ENOENT) {
+		dect_phy_mac_cluster_beacon_not_assoc_rel_tx(rcv_params, common_header);
+		return;
+	} else if (ret == -EMSGSIZE) {
+		printk("Queued data for PT %u does not fit into %u slots: discarded\n",
+		       common_header->transmitter_id, max_slots);
+		return;
+	} else if (ret <= 0) {
+		/* Nothing queued or out of memory */
+		return;
+	}
+
+	memset(encoded_data_to_send, 0, sizeof(encoded_data_to_send));
+	ret = dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
+		common_header->transmitter_id, &tx_info, &sdu_list, &pdu_ptr, &phy_header,
+		release_handle != 0);
+	if (ret < 0) {
+		dect_phy_mac_ft_assoc_release_complete(release_handle, false);
+		if (tx_occasion_started) {
+			dect_phy_mac_ft_assoc_tx_occasion_complete(common_header->transmitter_id);
+		}
+		printk("(%s): Failed to encode data PDU for PT %u\n", (__func__),
+		       common_header->transmitter_id);
+		return;
+	}
+
+	tx_op.handle = release_handle ? release_handle : DECT_PHY_MAC_BEACON_TX_DATA_HANDLE;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+submit:
+#endif
+	tx_op.bs_cqi = NRF_MODEM_DECT_PHY_BS_CQI_NOT_USED;
+	tx_op.carrier = beacon_data.start_params.beacon_channel;
+	tx_op.data_size = pdu_ptr - encoded_data_to_send;
+	tx_op.data = encoded_data_to_send;
+	tx_op.lbt_period = NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	tx_op.lbt_rssi_threshold_max = current_settings->rssi_scan.busy_threshold;
+	tx_op.network_id = current_settings->common.network_id;
+	tx_op.phy_header = &phy_header;
+	tx_op.phy_type = DECT_PHY_HEADER_TYPE2;
+	tx_op.start_time = dect_phy_mac_cluster_beacon_ra_resp_start_time_get(rcv_params);
+	ret = dect_phy_mac_cluster_beacon_ra_resp_tx(rcv_params, &tx_op);
+	if (ret) {
+		dect_phy_mac_ft_assoc_release_complete(release_handle, false);
+		if (tx_occasion_started) {
+			dect_phy_mac_ft_assoc_tx_occasion_complete(common_header->transmitter_id);
+		}
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+		dect_phy_mac_harq_resp_complete(tx_op.handle, false);
+#endif
+		printk("(%s): RA response TX failed %d (handle %d)\n", (__func__), ret,
+		       tx_op.handle);
+	} else if (tx_occasion_started) {
+		ra_resp_tx.tx_occasion_peer = common_header->transmitter_id;
+	}
+	if (tx_info.queue_empty) {
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_paging_refresh_work);
+	}
+}
+
+/**************************************************************************************************/
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+/* The HARQ response must be sent within a few subslots from the PCC callback, so the prints of
+ * the callback are deferred to the work queue.
+ */
+struct dect_phy_mac_cluster_beacon_harq_print {
+	uint32_t pt_long_rd_id;
+	enum dect_phy_mac_harq_tx_result result;
+	bool nack;
+	uint8_t retx_nbr; /* Nonzero: retransmission sent */
+	int error;
+};
+
+static atomic_t beacon_harq_print_dropped;
+K_MSGQ_DEFINE(beacon_harq_print_msgq, sizeof(struct dect_phy_mac_cluster_beacon_harq_print), 8,
+	      4);
+
+static void dect_phy_mac_cluster_beacon_harq_print_worker(struct k_work *work_item)
+{
+	struct dect_phy_mac_cluster_beacon_harq_print item;
+	atomic_val_t dropped = atomic_set(&beacon_harq_print_dropped, 0);
+
+	if (dropped) {
+		dect_mac_warn("HARQ: dropped %ld reports", (long)dropped);
+	}
+	while (k_msgq_get(&beacon_harq_print_msgq, &item, K_NO_WAIT) == 0) {
+		if (item.error) {
+			dect_mac_warn("Cannot submit HARQ response to PT %u: %d",
+				  item.pt_long_rd_id, item.error);
+		} else if (item.retx_nbr) {
+			dect_mac_print("HARQ retransmission #%d to PT %u", item.retx_nbr,
+				   item.pt_long_rd_id);
+		} else {
+			dect_phy_mac_harq_tx_result_print(item.pt_long_rd_id, item.result,
+							  item.nack);
+		}
+	}
+}
+
+static K_WORK_DEFINE(beacon_harq_print_work, dect_phy_mac_cluster_beacon_harq_print_worker);
+
+static void dect_phy_mac_cluster_beacon_harq_error(uint32_t pt_long_rd_id, int error)
+{
+	struct dect_phy_mac_cluster_beacon_harq_print item = {
+		.pt_long_rd_id = pt_long_rd_id,
+		.error = error,
+	};
+
+	if (k_msgq_put(&beacon_harq_print_msgq, &item, K_NO_WAIT)) {
+		atomic_inc(&beacon_harq_print_dropped);
+	}
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_harq_print_work);
+}
+
+static void dect_phy_mac_cluster_beacon_harq_print(uint32_t pt_long_rd_id,
+						   enum dect_phy_mac_harq_tx_result result,
+						   bool nack, uint8_t retx_nbr)
+{
+	struct dect_phy_mac_cluster_beacon_harq_print item = {
+		.pt_long_rd_id = pt_long_rd_id,
+		.result = result,
+		.nack = nack,
+		.retx_nbr = retx_nbr,
+	};
+
+	if (result == DECT_PHY_MAC_HARQ_TX_RESULT_NONE && retx_nbr == 0) {
+		return;
+	}
+	if (k_msgq_put(&beacon_harq_print_msgq, &item, K_NO_WAIT) == 0) {
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_harq_print_work);
+	}
+}
+
+/* Moves queued data of a PT with a free HARQ TX process into the process, encoded, so that the
+ * PCC callback only copies it into the HARQ response
+ */
+static bool dect_phy_mac_cluster_beacon_harq_data_prepare(uint32_t pt_long_rd_id)
+{
+	static uint8_t encoded_data[DECT_DATA_MAX_LEN];
+	struct dect_phy_mac_ft_assoc_tx_info tx_info;
+	union nrf_modem_dect_phy_hdr phy_header;
+	sys_dlist_t sdu_list;
+	uint8_t *pdu_ptr;
+	int ret;
+
+	if (dect_phy_mac_harq_tx_free_process_get(pt_long_rd_id) < 0 ||
+	    dect_phy_mac_security_tx_draining(pt_long_rd_id)) {
+		return false;
+	}
+	sys_dlist_init(&sdu_list);
+	ret = dect_phy_mac_ft_assoc_tx_occasion(
+		pt_long_rd_id, DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS,
+		DECT_PHY_MAC_PDU_HEADER_SIZE + dect_phy_mac_security_overhead(),
+		&tx_info, &sdu_list);
+	if (ret == -EMSGSIZE) {
+		dect_mac_warn("Queued data for PT %u does not fit into %d slots: discarded",
+			      pt_long_rd_id, DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS);
+	}
+	if (ret <= 0) {
+		return false;
+	}
+
+	pdu_ptr = encoded_data;
+	memset(encoded_data, 0, sizeof(encoded_data));
+	ret = dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
+		pt_long_rd_id, &tx_info, &sdu_list, &pdu_ptr, &phy_header, false);
+	if (ret >= 0) {
+		ret = dect_phy_mac_ft_assoc_harq_tx_prepare_epoch(
+			pt_long_rd_id, encoded_data, pdu_ptr - encoded_data,
+			&phy_header, tx_info.security_epoch);
+	}
+	if (ret < 0) {
+		dect_mac_error("Cannot prepare data for PT %u: %d, data discarded",
+			   pt_long_rd_id, ret);
+	}
+	dect_phy_mac_ft_assoc_tx_occasion_complete(pt_long_rd_id);
+	return ret == 0;
+}
+
+static void dect_phy_mac_cluster_beacon_harq_prepare_worker(struct k_work *work_item)
+{
+	uint32_t pt_long_rd_ids[DECT_PHY_MAC_FT_ASSOC_MAX_PTS];
+	int pt_count;
+
+	ARG_UNUSED(work_item);
+
+	pt_count = dect_phy_mac_ft_assoc_long_rd_ids_get(pt_long_rd_ids,
+							 DECT_PHY_MAC_FT_ASSOC_MAX_PTS);
+	for (int i = 0; i < pt_count; i++) {
+		for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
+			if (!dect_phy_mac_cluster_beacon_harq_data_prepare(pt_long_rd_ids[i])) {
+				break;
+			}
+		}
+		dect_phy_mac_cluster_beacon_harq_padding_refresh(pt_long_rd_ids[i], pt_long_rd_ids,
+								 pt_count);
+	}
+}
+
+static K_WORK_DEFINE(beacon_harq_prepare_work, dect_phy_mac_cluster_beacon_harq_prepare_worker);
+
+void dect_phy_mac_cluster_beacon_harq_tx_prepare(void)
+{
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_harq_prepare_work);
+}
+
+void dect_phy_mac_cluster_beacon_harq_try_prepare_pt(uint32_t pt_long_rd_id)
+{
+	for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
+		if (!dect_phy_mac_cluster_beacon_harq_data_prepare(pt_long_rd_id)) {
+			break;
+		}
+	}
+	if (dect_phy_mac_security_enabled()) {
+		dect_phy_mac_cluster_beacon_harq_padding_refresh(pt_long_rd_id, &pt_long_rd_id, 1);
+	}
+}
+
+/* Data for the HARQ response: a pending retransmission or the prepared data for the PT */
+static int dect_phy_mac_cluster_beacon_harq_resp_data_get(uint32_t handle,
+							  uint32_t pt_long_rd_id, uint8_t *buf,
+							  uint16_t *data_len_out,
+							  union nrf_modem_dect_phy_hdr *phy_header,
+							  uint8_t *retx_out)
+{
+	int ret;
+
+	*retx_out = 0;
+	ret = dect_phy_mac_harq_resp_data_get(handle, buf, DECT_DATA_MAX_LEN, data_len_out,
+					   phy_header);
+	if (ret == 0) {
+		const struct dect_phy_header_type2_format0_t *header = (const void *)phy_header;
+		uint8_t count = dect_phy_mac_harq_tx_process_count_get(
+			pt_long_rd_id, header->df_harq_process_number);
+
+		if (count > 1) {
+			*retx_out = count - 1;
+			dect_phy_mac_cluster_beacon_harq_print(
+				pt_long_rd_id, DECT_PHY_MAC_HARQ_TX_RESULT_NONE, false, count - 1);
+		}
+	}
+	return ret;
+}
+
+/* Called from the modem event context for PCCs received in the RA RX. A PT sends its data and
+ * Keep Alive with HARQ feedback requested (header format 000): the FT sends the HARQ response
+ * from here, and the modem sets ACK or NACK into it based on the PDC reception. As in the modem
+ * MAC, the response carries a pending retransmission or prepared data for the PT, and the PT sends
+ * the feedback for it in the PHY header of its next TX. The buffer status in the feedback reports
+ * the data still queued for the PT, which the PT polls for in its next TXs.
+ */
+void dect_phy_mac_cluster_beacon_phy_api_direct_pcc_cb(
+	struct dect_phy_common_op_pcc_rcv_params *params)
+{
+	static uint8_t encoded_data_to_send[DECT_DATA_MAX_LEN];
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	const struct dect_phy_header_type2_format0_t *rx_header = (const void *)&params->phy_header;
+	const dect_phy_feedback_t *rx_feedback = &rx_header->feedback;
+	struct dect_phy_header_type2_format0_t *tx_header;
+	enum dect_phy_mac_harq_tx_result result;
+	struct nrf_modem_dect_phy_tx_params tx_op;
+	union nrf_modem_dect_phy_hdr phy_header;
+	uint8_t *pdu_ptr = encoded_data_to_send;
+	uint16_t receiver_id, pt_short_rd_id, data_len;
+	bool data_sent;
+	uint8_t retx_count = 0;
+	uint32_t pt_long_rd_id = 0;
+	uint32_t response_handle;
+	uint32_t release_handle;
+	struct dect_phy_mac_ft_assoc_tx_info release_info;
+	uint32_t rx_handle =
+		dect_phy_mac_cluster_beacon_direct_logical_handle(params->pcc_status.handle);
+	uint64_t rx_len;
+	int ret;
+
+	if (!beacon_data.running ||
+	    params->pcc_status.header_status != NRF_MODEM_DECT_PHY_HDR_STATUS_VALID ||
+	    params->pcc_status.phy_type != DECT_PHY_HEADER_TYPE2 ||
+	    !DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_IN_RANGE(rx_handle)) {
+		return;
+	}
+	receiver_id = (rx_header->receiver_identity_hi << 8) | rx_header->receiver_identity_lo;
+	pt_short_rd_id =
+		(rx_header->transmitter_identity_hi << 8) | rx_header->transmitter_identity_lo;
+	if (rx_header->short_network_id != (uint8_t)(current_settings->common.network_id & 0xFF) ||
+	    receiver_id != current_settings->common.short_rd_id) {
+		return;
+	}
+	rx_len = (rx_header->packet_length + 1) *
+		 ((rx_header->packet_length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS)
+			  ? DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS
+			  : DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+	if (beacon_data.reservation && rx_header->format == DECT_PHY_HEADER_FORMAT_000) {
+		dect_phy_mac_radio_rx_shorten(beacon_data.reservation, params->pcc_status.handle,
+					      params->stf_start_time + rx_len);
+	}
+
+	dect_phy_mac_cluster_beacon_ra_rx_pcc_record(rx_handle,
+		params->stf_start_time, pt_short_rd_id);
+	ret = dect_phy_mac_ft_assoc_harq_pcc_handle(
+		pt_short_rd_id, params->stf_start_time, rx_header, &pt_long_rd_id,
+		&response_handle, &result);
+	if (ret) {
+		if (ret != -ENOENT) {
+			dect_phy_mac_cluster_beacon_harq_error(pt_long_rd_id, ret);
+		}
+		return;
+	}
+	if (rx_header->format != DECT_PHY_HEADER_FORMAT_000) {
+		/* No HARQ feedback requested: only take the feedback for our data, if any */
+		if (rx_feedback->format1.format == 1) {
+			dect_phy_mac_cluster_beacon_harq_print(
+				pt_long_rd_id, result,
+				dect_phy_mac_harq_tx_feedback_is_valid(rx_feedback), 0);
+			if (result == DECT_PHY_MAC_HARQ_TX_RESULT_ACK ||
+			    result == DECT_PHY_MAC_HARQ_TX_RESULT_FAILED) {
+				dect_phy_mac_cluster_beacon_harq_tx_prepare();
+				k_work_submit_to_queue(&dect_phy_ctrl_work_q,
+						       &beacon_paging_refresh_work);
+			}
+		}
+		return;
+	}
+
+	dect_phy_mac_cluster_beacon_harq_print(pt_long_rd_id, result,
+					       dect_phy_mac_harq_tx_feedback_is_valid(rx_feedback),
+					       0);
+
+	ret = dect_phy_mac_ft_assoc_release_claim(pt_long_rd_id, &release_info, &release_handle);
+	if (!ret) {
+		sys_dlist_t sdu_list;
+
+		dect_phy_mac_harq_resp_complete(response_handle, false);
+		response_handle = release_handle;
+		sys_dlist_init(&sdu_list);
+		ret = dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
+			pt_long_rd_id, &release_info, &sdu_list, &pdu_ptr, &phy_header, true);
+		if (ret >= 0) {
+			data_len = pdu_ptr - encoded_data_to_send;
+			ret = 0;
+		}
+	} else {
+		ret = dect_phy_mac_cluster_beacon_harq_resp_data_get(
+			response_handle, pt_long_rd_id, encoded_data_to_send, &data_len,
+			&phy_header, &retx_count);
+	}
+	if (ret && ret != -ENODATA) {
+		dect_phy_mac_ft_assoc_release_complete(release_handle, false);
+		dect_phy_mac_harq_resp_complete(response_handle, false);
+		dect_phy_mac_cluster_beacon_harq_error(pt_long_rd_id, ret);
+		return;
+	}
+	data_sent = (ret == 0);
+	if (!data_sent) {
+		ret = dect_phy_mac_cluster_beacon_harq_resp_pdu_encode(rx_header, pt_long_rd_id,
+								       &pdu_ptr, &phy_header);
+		if (ret) {
+			dect_phy_mac_harq_resp_complete(response_handle, false);
+			dect_phy_mac_cluster_beacon_harq_error(pt_long_rd_id, ret);
+			return;
+		}
+		data_len = pdu_ptr - encoded_data_to_send;
+	}
+	tx_header = (void *)&phy_header;
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_LINK_CTRL)) {
+		/* The latest TX power to the PT, also for data encoded earlier */
+		tx_header->transmit_power = dect_common_utils_dbm_to_phy_tx_power(
+			dect_phy_mac_link_retx_tx_power_get(
+				pt_long_rd_id, beacon_data.start_params.cluster_max_tx_power_dbm,
+				retx_count));
+	}
+	memset(&tx_header->feedback, 0, sizeof(tx_header->feedback));
+	tx_header->feedback.format1.format = 1;
+	tx_header->feedback.format1.harq_process_number0 = rx_header->df_harq_process_number;
+	tx_header->feedback.format1.transmission_feedback0 = 0; /* ACK or NACK set by the modem */
+	tx_header->feedback.format1.CQI = 1;
+	/* ETSI TS 103 636-4 V2.2.1, clause 6.2.2: the remaining available data in the MAC buffer
+	 * after this MAC PDU, including data already taken from the queue but not yet sent.
+	 */
+	tx_header->feedback.format1.buffer_status = dect_phy_mac_harq_buffer_status_get(
+		dect_phy_mac_ft_assoc_tx_buffered_bytes_get(pt_long_rd_id));
+
+	tx_op.bs_cqi = NRF_MODEM_DECT_PHY_BS_CQI_NOT_USED;
+	tx_op.carrier = beacon_data.start_params.beacon_channel;
+	tx_op.data_size = data_len;
+	tx_op.data = encoded_data_to_send;
+	tx_op.lbt_period = 0;
+	tx_op.lbt_rssi_threshold_max = current_settings->rssi_scan.busy_threshold;
+	tx_op.network_id = current_settings->common.network_id;
+	tx_op.phy_header = &phy_header;
+	tx_op.phy_type = DECT_PHY_HEADER_TYPE2;
+	tx_op.handle = response_handle;
+	tx_op.start_time = params->stf_start_time + rx_len +
+			   (current_settings->harq.harq_feedback_tx_delay_subslot_count *
+			    DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+	dect_phy_mac_cluster_beacon_ra_rx_busy_set(&tx_op);
+	ret = dect_phy_mac_cluster_beacon_direct_tx(&tx_op, true);
+	if (ret) {
+		dect_phy_mac_ft_assoc_release_complete(release_handle, false);
+		dect_phy_mac_harq_resp_complete(response_handle, false);
+		dect_phy_mac_cluster_beacon_harq_error(pt_long_rd_id, ret);
+	} else if (rx_handle != DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE) {
+		/* The RX stops after the PDC: continue right after the HARQ response */
+		dect_phy_mac_cluster_beacon_ra_rx_restart(params->stf_start_time, 0);
+	}
+
+	if (result == DECT_PHY_MAC_HARQ_TX_RESULT_ACK ||
+	    result == DECT_PHY_MAC_HARQ_TX_RESULT_FAILED) {
+		dect_phy_mac_cluster_beacon_harq_tx_prepare();
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_paging_refresh_work);
+	}
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_HARQ */
+
+void dect_phy_mac_cluster_beacon_status_print(dect_phy_mac_print_fn print, const void *context)
+{
+	print(context, "Cluster beacon status:");
+	print(context, "  Channel selection active: %s",
+		       dect_phy_mac_channel_active() ? "yes" : "no");
+	print(context, "  Beacon running: %s", beacon_data.running ? "yes" : "no");
+	if (beacon_data.running) {
+		print(context, "  Beacon channel:                %d",
+			   beacon_data.start_params.beacon_channel);
+		print(context, "  Beacon tx power:               %d dBm",
+			   beacon_data.start_params.tx_power_dbm);
+		print(context, "  Cluster max tx power:          %d dBm",
+			   beacon_data.start_params.cluster_max_tx_power_dbm);
+		print(context, "  Beacon interval:               %d ms",
+			   cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms));
+		print(context, "  Beacon payload PDU byte count: %d",
+			   beacon_data.encoded_cluster_beacon_pdu_len);
+
+		k_spinlock_key_t key = k_spin_lock(&migration_lock);
+		uint32_t skipped = migration.skipped;
+		uint32_t switches = migration.switches;
+		uint32_t unannounced = migration.unannounced;
+		uint16_t next = migration.next_channel;
+		bool announced = migration.announced;
+
+		k_spin_unlock(&migration_lock, key);
+		print(context, "  Busy LMS skipped beacons:      %u", skipped);
+		print(context, "  Channel changes:               %u (unannounced %u)", switches,
+		      unannounced);
+		if (next) {
+			print(context, "  Moving to channel:             %u (%s)", next,
+			      announced ? "announced" : "announcing");
+		}
+	}
+}
+
+int64_t dect_phy_mac_cluster_beacon_rcv_time_shift_calculate(
+	dect_phy_mac_cluster_beacon_period_t interval,
+	uint64_t last_rcv_time,
+	uint64_t now_rcv_time)
+{
+	__ASSERT_NO_MSG(last_rcv_time < now_rcv_time);
+
+	uint64_t next_beacon_frame_start, beacon_interval_mdm_ticks, prev_frame_start;
+	uint64_t now_diff_to_prev_frame;
+	uint64_t now_diff_to_next_frame;
+	int64_t diff_out = 0;
+	int32_t beacon_interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(interval);
+
+	beacon_interval_mdm_ticks = MS_TO_MODEM_TICKS(beacon_interval_ms);
+
+	next_beacon_frame_start = last_rcv_time;
+	while (next_beacon_frame_start < now_rcv_time) {
+		next_beacon_frame_start += beacon_interval_mdm_ticks;
+	}
+	prev_frame_start = next_beacon_frame_start - beacon_interval_mdm_ticks;
+
+	now_diff_to_prev_frame = now_rcv_time - prev_frame_start;
+
+	now_diff_to_next_frame = next_beacon_frame_start - now_rcv_time;
+
+	if (now_diff_to_prev_frame < now_diff_to_next_frame) {
+		/* we have received later than expected */
+		diff_out = now_diff_to_prev_frame;
+	} else {
+		/* we have received earlier than expected */
+		diff_out = -now_diff_to_next_frame;
+	}
+	return diff_out;
+}

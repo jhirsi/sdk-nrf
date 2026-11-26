@@ -2,6 +2,25 @@
 #
 # SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
 
+rsource "common/Kconfig"
+
+config DECT_PHY_MAC_SAMPLE_RUNTIME
+	bool "Experimental application-core DECT MAC runtime"
+	depends on (NRF_MODEM_LIB && NRF_MODEM_LINK_BINARY_DECT) || (ZTEST && ARCH_POSIX)
+	depends on SETTINGS
+	depends on !DECT_MDM
+	select DECT_RADIO_RESOURCE_CTRL
+	select ENTROPY_GENERATOR
+	help
+	  Build the independent experimental PHY MAC runtime. This does not
+	  register a DECT networking device. Use only for driver development.
+
+if DECT_PHY_MAC_SAMPLE_RUNTIME
+
+rsource "dect_phy_mac_sample/Kconfig"
+
+endif
+
 menu "Configure DECT NR+ stack below DECT NR+ HAL"
 
 config DECT
@@ -25,7 +44,15 @@ config DECT_MDM
 	help
 	  DECT NR+ architecture where, for example, MAC is running on the modem.
 
-# Note: DECT_PHY is not supported.
+config DECT_PHY_MAC_SAMPLE
+	bool "Experimental application-core PHY MAC"
+	depends on SETTINGS
+	select NET_L2_DECT
+	select NET_L2_DECT_MGMT
+	select DECT_UTILS_LIB
+	select DECT_PHY_MAC_SAMPLE_RUNTIME
+	help
+	  Independent application-core MAC, DLC and automatic Mesh operation.
 
 endchoice
 
@@ -124,9 +151,9 @@ config DECT_MDM_DEFAULT_FT_CLUSTER_CHANNEL_LOADED_PERCENT
 	default 80
 	help
 	  Channel loaded percentage (CHANNEL_LOADED per MAC spec), which impacts
-	  on triggering cluster channel and subslot reselection procedure. If current cluster channel
-	  load is above this value, then cluster channel is considered as too loaded for running
-	  a cluster.
+	  on triggering cluster channel and subslot reselection procedure. If
+	  current cluster channel load is above this value, then cluster channel
+	  is considered as too loaded for running a cluster.
 
 config DECT_MDM_DEFAULT_FT_NEIGHBOR_INACTIVITY_DISCONNECT_TIMER_MS
 	int "Default neighbor inactivity disconnect timer on FT side"

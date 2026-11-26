@@ -1,0 +1,475 @@
+# Copyright (c) 2026 Nordic Semiconductor ASA
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+
+module = DECT_PHY_MAC_SAMPLE
+module-str = DECT PHY sample MAC
+source "subsys/logging/Kconfig.template.log_config"
+
+config NET_LINK_ADDR_CUSTOM_LENGTH
+	default 8 if DECT_PHY_MAC_SAMPLE
+
+config DECT_PHY_MAC_SAMPLE_CTRL_QUEUE_LEN
+	int "PHY control event queue length"
+	range 32 1000
+	default 128
+
+config DECT_PHY_MAC_SAMPLE_HEAP_SIZE
+	int "MAC heap size"
+	range 2048 65536
+	default 8192
+	help
+	  Size in bytes of the MAC heap for scheduled operations, PDU and SDU
+	  buffers, modem event copies and DLC queues. Allocation never waits:
+	  when the heap is full, the operation fails or is retried later. The
+	  dect mac status command shows the current and peak use and the
+	  allocation failures. RSSI scan window-round results and the
+	  security benchmark use the system heap, since their size depends on
+	  user input.
+	  A full-MTU IPv6 packet keeps about 1.3 KB per queued DLC SDU, plus
+	  scheduler and HARQ copies. Use at least 16384 when both ends send
+	  full-MTU packets at the same time.
+
+config DECT_PHY_MAC_SAMPLE_CONNECT_TIMEOUT_SECONDS
+	int "Initial automatic Mesh connection deadline in seconds"
+	range 0 3600
+	default 300
+	help
+	  Zero disables the deadline. Once connected, MAC owns parent recovery
+	  without a connection deadline or competing connection-manager retry.
+
+config DECT_PHY_MAC_SAMPLE_AUTO_ACTIVATE
+	bool "Default to automatic activation at boot"
+	default y
+	help
+	  Sets the default persisted auto_start.activate value. Connection intent
+	  and automatic Mesh startup are controlled by connection management.
+
+config DECT_PHY_MAC_SAMPLE_SHELL
+	bool "Experimental MAC diagnostic commands"
+	depends on SHELL
+	help
+	  Add diagnostic MAC commands to the application's existing dect shell
+	  root. The application must register that root.
+
+config DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS
+	bool "Verbose packet and tracking output"
+
+config DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG
+	bool "Random access timing diagnostics"
+	default y if DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS
+	help
+	  Queue detailed FT random access response and RA RX restart timing
+	  records from modem event context and print them from the control work
+	  queue. Without this option, a failed RA response or an unrecovered RA
+	  RX restart failure is logged as a single warning. Uses about 2.2 KB of
+	  RAM.
+
+config DECT_PHY_MAC_SAMPLE_CONNECT_TRACE
+	bool "Immediate connection freeze diagnostics"
+	depends on PRINTK && !LOG_PRINTK
+	help
+	  Print timestamped connection, Mesh discovery and modem RX breadcrumbs
+	  directly to the console. Disable LOG_PRINTK so the last breadcrumb is
+	  not left in the deferred log queue if a thread freezes.
+	  Diagnostic output changes timing; disable it for normal operation.
+
+DT_CHOSEN_NORDIC_DECT_MAC_CAPTURE_UART := nordic,dect-mac-capture-uart
+
+config DECT_PHY_MAC_SAMPLE_CAPTURE
+	bool "MAC capture to UART for Wireshark"
+	default y if $(dt_chosen_enabled,$(DT_CHOSEN_NORDIC_DECT_MAC_CAPTURE_UART))
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_NORDIC_DECT_MAC_CAPTURE_UART))
+	depends on SERIAL
+	depends on UART_ASYNC_API
+	select CRC
+	help
+	  Copy the PHY header and MAC PDU of every received and transmitted frame to the UART
+	  chosen as nordic,dect-mac-capture-uart. The script
+	  nrf/scripts/dect_mac_capture/dect_mac_capture.py converts the output to a pcap file
+	  for Wireshark. Add it with the nrf91-dect-mac-capture-uart snippet.
+	  Cannot be used together with the UART backend of the modem trace.
+
+if DECT_PHY_MAC_SAMPLE_CAPTURE
+
+config DECT_PHY_MAC_SAMPLE_CAPTURE_BUFFER_SIZE
+	int "MAC capture buffer size"
+	range 1024 65536
+	default 4096
+	help
+	  Size in bytes of the buffer for frames waiting for the UART. When the buffer is full,
+	  the frame is dropped and the host script reports the number of lost frames. The UART
+	  at 1 Mbaud empties 4096 bytes in about 40 ms.
+
+config DECT_PHY_MAC_SAMPLE_CAPTURE_QUEUE_LEN
+	int "MAC capture queue length"
+	range 4 256
+	default 32
+	help
+	  Maximum number of frames waiting for the UART.
+
+config DECT_PHY_MAC_SAMPLE_CAPTURE_STACK_SIZE
+	int "MAC capture thread stack size"
+	default 1024
+
+endif # DECT_PHY_MAC_SAMPLE_CAPTURE
+
+config DECT_PHY_MAC_SAMPLE_MAX_PARENTS
+	int "Maximum parent associations"
+	range 1 16
+	default 1
+	help
+	  Number of concurrent parent associations and parent background scans. Network
+	  attach and Mesh use one parent; additional parents are reachable only from the
+	  dect mac associate shell command. Each slot costs about 0.8 KB of RAM.
+
+config DECT_PHY_MAC_SAMPLE_PT_BEACON_RX_INTERVAL
+	int "Parent beacon RX interval"
+	range 1 20
+	default 1
+
+config DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_SHARE_PERCENT
+	int "PT-FT relay cluster share of the free time"
+	range 1 100
+	default 50
+	help
+	  A PT-FT relay fits its own cluster between the tracking windows of its parent.
+	  The random access span of the own cluster is limited to this percentage of the time
+	  that is free between those windows. The rest stays free for the relay's own upstream
+	  traffic to the parent. The configured RACH fill percentage still applies as an upper
+	  limit.
+
+config DECT_PHY_MAC_SAMPLE_PT_MAX_BEACON_RX_FAILURES
+	int "Parent beacon loss threshold"
+	range 0 255
+	default 10
+	help
+	  Missed parent beacon RX windows, one every DECT_PHY_MAC_SAMPLE_PT_BEACON_RX_INTERVAL
+	  beacon periods, before the PT searches other channels for its parent or releases it.
+	  The default matches the dect_mdm driver
+	  (CONFIG_DECT_MDM_DEFAULT_PT_ASSOCIATION_MAX_BEACON_RX_FAILURES).
+
+config DECT_PHY_MAC_SAMPLE_CLUSTER_MIGRATION_BUSY_LIMIT
+	int "Busy results before the FT moves its cluster"
+	range 1 255
+	default 4
+	help
+	  Consecutive busy results on the cluster channel before the FT moves its cluster to
+	  another channel. A busy Last Minute Scan before a beacon and an LBT busy result of a
+	  cluster transmission, such as data, HARQ response or random access response, each
+	  count as one. A free Last Minute Scan resets the count. A successful cluster
+	  transmission resets it when no busy Last Minute Scan is part of the count.
+
+config DECT_PHY_MAC_SAMPLE_PT_PARENT_SEARCH_MAX_CHANNELS
+	int "Parent search channel limit"
+	range 0 512
+	default 27
+	help
+	  When the parent beacon loss threshold is reached, the PT searches the parent on the
+	  channels that follow the lost channel in band order before releasing the parent, in
+	  case the cluster moved without an announcement received here. One channel is tried
+	  per parent beacon period. The default covers all alternatives in bands 1, 2, 4, 9 and 22.
+	  Band 1 search uses only odd channels, as required by the harmonized standard.
+	  A nonzero value limits the search, and zero releases the parent without searching.
+
+config DECT_PHY_MAC_SAMPLE_DLC_SDU_LIFETIME
+	int "Default DLC SDU lifetime code"
+	range 1 255
+	default 26
+	help
+	  Boot default of the DLC settings sdu_lifetime, as enum dect_dlc_sdu_lifetime:
+	  1..31 for 0.5 ms to 60 s (26 is 5 s), 255 for infinity. In this MAC, HARQ
+	  failure discards the PDU instead of keeping it in a DLC queue, so the lifetime
+	  is the period of unanswered transmissions to the parent that counts as one
+	  discard-timer expiry, see DECT_PHY_MAC_SAMPLE_DLC_DISCARD_RELEASE_ASSOC_COUNT.
+
+config DECT_PHY_MAC_SAMPLE_DLC_DISCARD_RELEASE_ASSOC_COUNT
+	int "Default association release after DLC discard-timer expiries"
+	range 0 255
+	default 4
+	help
+	  Boot default of the DLC settings discard_timer_release_assoc_count. A PT
+	  releases its parent association, with cause bad radio quality, when its
+	  transmissions to the parent get no response for this many SDU lifetimes. Any
+	  response from the parent, an ACK or a NACK, resets the count. The release
+	  takes about count times the SDU lifetime: 20 s with the defaults. 0 never
+	  releases for unanswered transmissions, and an infinite SDU lifetime has the
+	  same effect.
+
+config DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD
+	int "PT association maintenance period code"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 0 11
+	default 0
+	help
+	  ULPeriod of ETSI TS 103 636-4 V2.2.1, clause 6.4.3.18, which the PT keeps as
+	  UL_PERIOD: 0 is 10 s, 1 is 20 s, 2 is 48 s, 3 is 90 s, 4 is 5 min, 5 is 10 min,
+	  6 is 30 min, 7 is 1 h, 8 is 6 h, 9 is 12 h, 10 is 24 h and 11 is 48 h. The PT
+	  sends a Keep Alive to its parent when it has had no response from the parent
+	  for this long, clause 5.8.7.
+
+config DECT_PHY_MAC_SAMPLE_PT_KEEP_ALIVE_RETRY_MS
+	int "PT Keep Alive retry interval in milliseconds"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 100 10000
+	default 1000
+	help
+	  A PT repeats the Keep Alive of the association maintenance at this interval
+	  until the parent responds or the association is released.
+
+config DECT_PHY_MAC_SAMPLE_ASSOCIATION_CONTROL_IE
+	bool "Association Control IE"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	help
+	  The PT sends the Association Control IE of ETSI TS 103 636-4 V2.2.1,
+	  clause 6.4.3.18, in its Association Request with the configured ULPeriod.
+	  The FT always decodes the IE. It answers with the same IE only when this option
+	  is enabled and the PT sent one. The FT does not limit the ULPeriod.
+	  A peer that does not know the IE may reject the request. Leave this disabled
+	  for modem MAC peers until it is verified with them. The PT then uses the
+	  configured ULPeriod without telling the parent.
+
+config DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_COUNT
+	int "Child paging attempt limit"
+	range 1 255
+	default 6
+
+config DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_PER_BEACON
+	int "Maximum children paged per beacon"
+	range 1 8
+	default 4
+
+config DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_SDUS
+	int "Maximum queued TX SDUs per peer"
+	range 1 64
+	default 16
+
+config DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_BYTES
+	int "Maximum queued TX bytes per peer"
+	range 1536 65535
+	default 16384
+
+config DECT_PHY_MAC_SAMPLE_DLC_RX_TIMEOUT_MS
+	int "RX reassembly lifetime in milliseconds"
+	range 1000 600000
+	default 120000
+
+config DECT_PHY_MAC_SAMPLE_DLC_RX_CONTEXTS
+	int "Concurrent DLC service 1 RX reassembly contexts"
+	range 4 24
+	default 4
+	default 6 if DECT_PHY_MAC_SAMPLE_HARQ_PIPELINE
+	help
+	  Each context retains one in-progress or delivered service 1 SDU until
+	  timeout or reuse. HARQ pipeline and large TX queues need more slots so
+	  fragments are not rejected with -ENOBUFS under load.
+
+config DECT_PHY_MAC_SAMPLE_MESH_SINK_HOLD_TIME
+	int "Mesh sink hold time in seconds"
+	range 15 3600
+	default 60
+	help
+	  Time a Mesh node without a parent keeps its stored sink while no
+	  neighbor advertises a feasible route to it. When the time expires,
+	  the node clears the stored sink, releases its children and selects
+	  a new sink. A relay that serves children also waits until it has
+	  completed one bounded recovery discovery after the hold started.
+	  Released children apply the same hold time, so a tree of depth N
+	  migrates in at least N times this value. The value must
+	  exceed the 12 s candidate lifetime. Project-specific behavior; the
+	  DECT NR+ specifications do not define a sink hold time.
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_SSR
+	bool "Selective Source Routing (Release 2)"
+	help
+	  Advertise source routing information, register topology at the sink,
+	  and use explicit next hops for backend downlink. Disabled by default.
+	  Enable on every RD in a source-routed tree. The extension chain uses
+	  a final CVG element consuming the remaining SDU.
+
+if DECT_PHY_MAC_SAMPLE_ROUTE_SSR
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_SSR_ENTRIES
+	int "Sink source route registrations"
+	default 16
+	range 1 256
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_SSR_HOP_LIMIT
+	int "Source-routed hops from sink"
+	default 4
+	range 1 15
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_SSR_VALIDITY
+	int "Registration validity timer code"
+	default 7
+	range 1 19
+	help
+	  TS 103 636-4 Source Routing IE timer encoding. Code 7 is five minutes.
+	  The sink expires registrations after two intervals without a refresh.
+
+endif # DECT_PHY_MAC_SAMPLE_ROUTE_SSR
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL
+	bool "Cached Downlink Routing"
+	default y
+	help
+	  Learn the child that last forwarded uplink data from a non-adjacent
+	  source, and use that child for downlink data to the source instead
+	  of flooding. See ETSI TS 103 636-5 clause 5.2.8.2.
+
+if DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL_ENTRIES
+	int "Cached downlink route entries"
+	range 1 256
+	default 16
+	help
+	  Each entry uses 16 bytes of RAM. The oldest entry is replaced when
+	  the cache is full.
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL_LIFETIME_S
+	int "Cached downlink route lifetime in seconds"
+	range 10 86400
+	default 600
+
+endif # DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_MCAST_FIRST
+	hex "First multicast Long RD ID"
+	range 0x0 0xfffffffd
+	default 0x0
+	help
+	  ETSI TS 103 636-5 leaves the multicast address range to the
+	  application. Routed data to an ID in the range floods the network
+	  like broadcast data, and is delivered only to joined members.
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_MCAST_COUNT
+	int "Number of multicast Long RD IDs"
+	range 0 65535
+	default 0
+	help
+	  Zero disables multicast routing.
+
+config DECT_PHY_MAC_SAMPLE_ROUTE_MCAST_MEMBERSHIPS
+	int "Maximum joined multicast groups"
+	range 1 32
+	default 4
+
+config DECT_PHY_MAC_SAMPLE_HARQ
+	bool "Per-peer unicast HARQ"
+	default y
+
+config DECT_PHY_MAC_SAMPLE_HARQ_PIPELINE
+	bool "Experimental two-process HARQ"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	help
+	  Negotiate up to two independently scheduled HARQ processes in each direction.
+	  Enable on both ends for throughput testing.
+
+config DECT_PHY_MAC_SAMPLE_HARQ_MAX_RETX
+	int "HARQ retransmission limit"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 0 15
+	default 4
+
+config DECT_PHY_MAC_SAMPLE_HARQ_RETX_INTERVAL_MS
+	int "Time to a PT retransmission after missing HARQ feedback in milliseconds"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 0 1000
+	default 50
+	help
+	  A PT retransmits data or a Keep Alive when the HARQ feedback is missing
+	  not earlier than this long after the start of the previous TX. Without
+	  it the retransmissions follow each other at the random access occasions
+	  of the parent, which a short disturbance of the parent can all fall
+	  into. A NACK retransmits at the next random access occasion. 0
+	  disables the wait.
+
+config DECT_PHY_MAC_SAMPLE_HARQ_REPLY_POLL_COUNT
+	int "PT reply polls after uplink data"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 0 8
+	default 2
+	help
+	  Keep Alives that a PT sends to its parent after uplink data with HARQ, once
+	  nothing else is pending to the parent. A reply that the FT queues after its
+	  HARQ response, for example to a ping, is then sent in the HARQ response to a
+	  poll instead of waiting for paging at the next cluster beacon. FT data in a
+	  HARQ response stops the polls. 0 disables the polls.
+
+config DECT_PHY_MAC_SAMPLE_HARQ_REPLY_POLL_DELAY_MS
+	int "Delay before each PT reply poll in milliseconds"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	range 1 1000
+	default 20
+	help
+	  Time from the end of the previous HARQ exchange with the parent to each
+	  reply poll, giving the FT time to queue the reply.
+
+config DECT_PHY_MAC_SAMPLE_LINK_CTRL
+	bool "Automatic TX power and MCS for each peer"
+	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	default y
+	help
+	  Open-loop link adaptation, as in the DECT PHY raw driver. The TX power
+	  to a peer follows the path loss, which is the peer TX power in the
+	  received PHY header minus the RSSI, so that the peer receives at
+	  DECT_PHY_MAC_SAMPLE_PWR_CTRL_EXPECTED_RSSI_DBM. Configure both sides
+	  the same. HARQ ACKs step the MCS up, and HARQ NACKs or missing
+	  feedback step it down, up to the MCS that the SNR of the received
+	  packets of the peer allows. The L2 maximum TX power and MCS cap both.
+	  This covers data, Keep Alives, HARQ responses, and the association
+	  request and response. Cluster beacons use the L2 maximum TX power.
+
+if DECT_PHY_MAC_SAMPLE_LINK_CTRL
+
+config DECT_PHY_MAC_SAMPLE_PWR_CTRL_EXPECTED_RSSI_DBM
+	int "Expected RSSI of peer TX at own RX (dBm)"
+	default -60
+	range -100 -20
+	help
+	  The TX power to a peer is set so that the peer receives at this
+	  level. The peer is expected to use the same value.
+
+config DECT_PHY_MAC_SAMPLE_PWR_CTRL_MIN_TX_DBM
+	int "Minimum automatic TX power (dBm)"
+	default -40
+	range -40 23
+
+config DECT_PHY_MAC_SAMPLE_PWR_CTRL_HYSTERESIS_DB
+	int "TX power change hysteresis (dB)"
+	default 3
+	range 0 10
+
+config DECT_PHY_MAC_SAMPLE_HARQ_RETX_POWER_BOOST_DB
+	int "TX power boost for each HARQ retransmission (dB)"
+	default 3
+	range 0 12
+	help
+	  Each HARQ retransmission of data or a Keep Alive is sent with this
+	  much more power than the previous TX, up to the PHY power step at or
+	  above the boosted value. The cluster maximum TX power and the L2
+	  maximum TX power cap the result. The MCS is not changed. The default
+	  gives +3, +6, +9 and +12 dB for the first four retransmissions. 0
+	  disables the boost.
+
+config DECT_PHY_MAC_SAMPLE_LINK_MAX_AGE_MS
+	int "Max age of peer RX metrics (ms)"
+	default 5000
+	range 500 60000
+	help
+	  Without RX from a peer for this long, the TX power to the peer stays
+	  at its last value, and the path loss and SNR averages restart at the
+	  next RX.
+
+config DECT_PHY_MAC_SAMPLE_LINK_UPDATE_INTERVAL_MS
+	int "Minimum interval between TX power updates (ms)"
+	default 100
+	range 0 2000
+	help
+	  Received packets update the TX power to a peer at most once per this
+	  interval: up to the target at once, down by one PHY power step. The
+	  first packet from a peer sets the TX power directly. Keep it well
+	  below DECT_PHY_MAC_SAMPLE_LINK_MAX_AGE_MS.
+
+endif # DECT_PHY_MAC_SAMPLE_LINK_CTRL

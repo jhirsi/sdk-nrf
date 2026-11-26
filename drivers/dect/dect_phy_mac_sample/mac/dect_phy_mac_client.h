@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) 2024 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+
+#ifndef DECT_PHY_MAC_CLIENT_H
+#define DECT_PHY_MAC_CLIENT_H
+
+#include <zephyr/kernel.h>
+#include "dect_phy_common.h"
+#include "dect_phy_mac_common.h"
+#include "dect_phy_mac_sample_log.h"
+
+#define DECT_PHY_MAC_CLIENT_ASSOCIATION_RESP_WAIT_TIME_SEC (3)
+
+/******************************************************************************/
+
+/* Association and HARQ entry points serialize client state and require thread context. */
+
+struct dect_phy_mac_nbr_info_list_item;
+
+int dect_phy_mac_client_rach_tx_start(
+	struct dect_phy_mac_nbr_info_list_item *target_nbr,
+	struct dect_phy_mac_rach_tx_params *params);
+
+int dect_phy_mac_client_tx_raw(struct dect_phy_mac_nbr_info_list_item *target_nbr,
+			       struct dect_phy_mac_tx_raw_params *params);
+
+void dect_mac_client_rach_tx_stop(void);
+
+/* True while a periodic rach_tx is scheduled */
+bool dect_phy_mac_client_rach_tx_ongoing(void);
+
+int dect_phy_mac_client_associate(struct dect_phy_mac_nbr_info_list_item *target_nbr,
+				  struct dect_phy_mac_associate_params *params);
+
+bool dect_phy_mac_client_association_ongoing(void);
+bool dect_phy_mac_client_is_active(void);
+/* Reconcile associated parents after a successful own-cluster start or stop. */
+void dect_phy_mac_client_cluster_state_changed(void);
+/* Snapshot parent carriers for own-cluster selection; capacity is MAX_NEIGBORS. */
+int dect_phy_mac_client_parent_channels_get(uint16_t *channels);
+/* Associated parents only; capacity is MAX_NEIGBORS. */
+int dect_phy_mac_client_parent_ids_get(uint32_t *ids);
+bool dect_phy_mac_client_parent_matches(uint32_t id, uint16_t short_id);
+/* True for an associated parent whose RD Capability IE indicates Mesh support. */
+bool dect_phy_mac_client_parent_mesh(uint32_t id);
+/* Release the association when an associated parent beacons with a new Short RD ID. */
+void dect_phy_mac_client_parent_short_rd_id_check(uint32_t long_rd_id, uint16_t short_rd_id);
+int dect_phy_mac_client_routed_tx(uint32_t id, const uint8_t *data, uint16_t length);
+int dect_phy_mac_client_extension_tx(uint32_t id, const uint8_t *data, uint16_t length);
+/* One-hop DLC data to an associated parent without a routing header. */
+int dect_phy_mac_client_direct_tx(uint32_t id, const uint8_t *data, uint16_t length);
+/* Probe a complete parent beacon period after not_before, not just free startup airtime. */
+int dect_phy_mac_client_parent_service_check(uint64_t not_before);
+
+/* Abort a pending exchange when its association request TX fails. */
+void dect_phy_mac_client_association_op_completed(
+	const struct dect_phy_common_op_completed_params *params);
+
+int dect_phy_mac_client_dissociate(struct dect_phy_mac_nbr_info_list_item *target_nbr,
+				   struct dect_phy_mac_associate_params *params);
+
+void dect_phy_mac_client_associate_resp_handle(
+	dect_phy_mac_common_header_t *common_header,
+	dect_phy_mac_association_resp_t *association_resp, uint32_t rx_handle,
+	const dect_phy_mac_rd_capability_ie_t *capability);
+
+/* Association Release from an associated FT: the association is removed locally */
+void dect_phy_mac_client_association_rel_handle(uint16_t ft_short_rd_id,
+						dect_phy_mac_association_rel_t *association_rel);
+
+/* Paged by an associated FT: sends a Keep Alive to its random access resource and
+ * receives the data in the response window.
+ */
+int dect_phy_mac_client_paging_handle(uint32_t ft_long_rd_id);
+
+/* After a CDD/CVG uplink is queued: parent answers after HARQ; open RA occasions for the reply. */
+void dect_phy_mac_client_cdd_request_queued(uint32_t parent_long_rd_id);
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+/* HARQ with associated FTs: takes the HARQ feedback for our data from a received PCC */
+void dect_phy_mac_client_harq_pcc_handle(struct dect_phy_common_op_pcc_rcv_params *params);
+
+/* Completes only the current attempt matching the RX handle; false for retired/unknown handles. */
+bool dect_phy_mac_client_harq_rx_completed(uint32_t phy_op_handle);
+
+/* Records completion timing before failure handling can retire the current operation handles. */
+void dect_phy_mac_client_harq_op_completed(
+	const struct dect_phy_common_op_completed_params *params);
+
+/* True when the operation handle belongs to a current association's HARQ attempt */
+bool dect_phy_mac_client_harq_phy_op_is_tx(uint32_t phy_op_handle);
+bool dect_phy_mac_client_harq_phy_op_is_rx(uint32_t phy_op_handle);
+
+/* A PHY operation failed or was cancelled: if it was the TX of the data in HARQ, the TX did not
+ * start and the data is retransmitted without counting the TX.
+ */
+void dect_phy_mac_client_harq_tx_op_failed(uint32_t phy_op_handle);
+
+/* True while an attempt, retransmission or deferred HARQ occasion is pending */
+bool dect_phy_mac_client_harq_tx_ongoing(void);
+
+/* Drop a precomputed RACH exchange plan when the parent beacon time changes. */
+void dect_phy_mac_client_parent_beacon_timing_updated(uint32_t long_rd_id);
+#else
+static inline bool dect_phy_mac_client_harq_tx_ongoing(void)
+{
+	return false;
+}
+
+static inline bool dect_phy_mac_client_harq_phy_op_is_tx(uint32_t phy_op_handle)
+{
+	(void)phy_op_handle;
+	return false;
+}
+
+static inline bool dect_phy_mac_client_harq_phy_op_is_rx(uint32_t phy_op_handle)
+{
+	(void)phy_op_handle;
+	return false;
+}
+#endif
+
+void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *context);
+
+/******************************************************************************/
+
+bool dect_phy_mac_client_associated_by_target_short_rd_id(uint16_t target_short_rd_id);
+bool dect_phy_mac_client_associated_by_target_long_rd_id(uint32_t target_long_rd_id);
+/* Includes a pending association, so dissociation can still cancel acquisition. */
+bool dect_phy_mac_client_association_exists(uint32_t target_long_rd_id);
+
+#endif /* DECT_PHY_MAC_CLIENT_H */
