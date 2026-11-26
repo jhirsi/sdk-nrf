@@ -215,6 +215,46 @@ static struct k_work_delayable sink_dhcpv6_start_work;
 static struct k_work_delayable sink_eth_unsol_na_work;
 #endif
 
+/*
+ * Re-addressing dect0 posts a burst of net_mgmt events. Doing it inside a net_mgmt
+ * callback blocks the only thread that drains that queue: once the queue is full, every
+ * further event waits CONFIG_NET_MGMT_EVENT_QUEUE_TIMEOUT and is dropped, with the
+ * iface lock held. Apply sink prefix changes from the system workqueue instead; the
+ * latest prefix wins.
+ */
+static struct dect_net_ipv6_prefix_config sink_pending_prefix;
+static struct k_spinlock sink_pending_lock;
+
+static void sink_config_changed_work_handler(struct k_work *work)
+{
+	struct dect_net_ipv6_prefix_config cfg;
+	k_spinlock_key_t key;
+
+	ARG_UNUSED(work);
+
+	if (iface_for_dect == NULL) {
+		return;
+	}
+
+	key = k_spin_lock(&sink_pending_lock);
+	cfg = sink_pending_prefix;
+	k_spin_unlock(&sink_pending_lock, key);
+
+	dect_net_l2_sink_ipv6_config_changed(iface_for_dect, &cfg);
+}
+
+static K_WORK_DEFINE(sink_config_changed_work, sink_config_changed_work_handler);
+
+static void sink_config_changed_defer(const struct dect_net_ipv6_prefix_config *cfg)
+{
+	k_spinlock_key_t key = k_spin_lock(&sink_pending_lock);
+
+	sink_pending_prefix = *cfg;
+	k_spin_unlock(&sink_pending_lock, key);
+
+	(void)k_work_submit(&sink_config_changed_work);
+}
+
 static void sink_learn_prefix_from_global_addr(const struct in6_addr *ipv6_addr)
 {
 	struct dect_sink_status_evt sink_status_data = {
@@ -238,7 +278,7 @@ static void sink_learn_prefix_from_global_addr(const struct in6_addr *ipv6_addr)
 		net_sprint_ipv6_addr(ipv6_addr),
 		(unsigned int)new_prefix.prefix_len * 8U);
 
-	dect_net_l2_sink_ipv6_config_changed(iface_for_dect, &new_prefix);
+	sink_config_changed_defer(&new_prefix);
 	dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
 
 #if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_UPSTREAM_PREFIX_ROUTE)
@@ -404,9 +444,7 @@ static void dect_net_l2_net_mgmt_ipv6_event_handler(struct net_mgmt_event_callba
 			sink_remove_eth_upstream_prefix_route();
 #endif
 			sink_clear_prefix();
-			dect_net_l2_sink_ipv6_config_changed(
-				iface_for_dect,
-				&empty_prefix);
+			sink_config_changed_defer(&empty_prefix);
 			dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
 
 			LOG_INF("SINK: starting router solicitation for iface %p",
@@ -482,9 +520,7 @@ static void dect_net_l2_net_mgmt_ipv6_event_handler(struct net_mgmt_event_callba
 				new_prefix.prefix = sink_prefix_addr;
 				new_prefix.prefix_len = sink_dect_prefix_len_bytes;
 
-				dect_net_l2_sink_ipv6_config_changed(
-					iface_for_dect,
-					&new_prefix);
+				sink_config_changed_defer(&new_prefix);
 				dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
 			}
 #if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_UPSTREAM_PREFIX_ROUTE)
@@ -538,9 +574,7 @@ static void dect_net_l2_net_mgmt_ipv6_event_handler(struct net_mgmt_event_callba
 				iface);
 			sink_clear_prefix();
 
-			dect_net_l2_sink_ipv6_config_changed(
-				iface_for_dect,
-				&empty_prefix);
+			sink_config_changed_defer(&empty_prefix);
 			dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
 		}
 		break;
@@ -658,9 +692,7 @@ static void dect_net_l2_sink_net_if_mgmt_event_handler(struct net_mgmt_event_cal
 #endif
 
 		/* Update our addressing */
-		dect_net_l2_sink_ipv6_config_changed(
-			iface_for_dect,
-			&empty_prefix);
+		sink_config_changed_defer(&empty_prefix);
 
 #if defined(CONFIG_MODEM_CELLULAR)
 		struct net_if_ipv6 *ipv6 = iface->config.ip.ipv6;
@@ -1031,11 +1063,9 @@ static int dect_net_l2_sink_init(void)
 	}
 	LOG_INF("Ethernet interface found for sink");
 #endif
-	iface_for_dect = net_if_get_by_index(
-		net_if_get_by_name(CONFIG_DECT_MDM_DEVICE_NAME));
+	iface_for_dect = net_if_get_first_by_type(&NET_L2_GET_NAME(DECT));
 	if (!iface_for_dect) {
-		LOG_ERR("%s: interface %s not found", (__func__),
-			CONFIG_DECT_MDM_DEVICE_NAME);
+		LOG_ERR("%s: DECT interface not found", (__func__));
 	}
 
 #if defined(CONFIG_MODEM_CELLULAR)
