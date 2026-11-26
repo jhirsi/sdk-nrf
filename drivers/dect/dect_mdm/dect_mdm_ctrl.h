@@ -38,7 +38,7 @@
  * message queue thread to avoid blocking modem operations.
  */
 
-#define NRF91_DECT_UL_BUFFER_SIZE DECT_MTU
+#define NRF91_DECT_UL_BUFFER_SIZE DECT_L2_SDU_MAX
 
 #define DECT_MDM_DATA_TX_HANDLE_START 1000
 #define DECT_MDM_DATA_TX_HANDLE_END   1039
