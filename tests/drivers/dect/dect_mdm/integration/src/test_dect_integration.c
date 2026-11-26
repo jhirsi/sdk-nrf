@@ -29,6 +29,14 @@
 #include "mock_nrf_modem_dect_mac.h"
 #include "test_dect_utils.h"
 #include "test_dect_sink_uplink.h"
+#include "test_dect_cvg_helpers.h"
+#if defined(CONFIG_NET_L2_DECT_CVG)
+#include "dect_net_l2_cvg.h"
+#endif
+#if defined(CONFIG_NET_L2_DECT_CVG) && defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+#include <6lo.h>
+#include <zephyr/net/net_pkt.h>
+#endif
 
 /* Real DECT API includes for integration testing */
 #include <zephyr/net/net_if.h>
@@ -60,6 +68,93 @@ extern uint16_t conn_mgr_if_state(struct net_if *iface);
 #include <string.h>
 
 LOG_MODULE_REGISTER(test_dect_integration, CONFIG_TEST_DECT_INTEGRATION_LOG_LEVEL);
+
+#if defined(CONFIG_NET_L2_DECT_CVG) && defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+/** CVG SDU (0x8002 or 0x8003) → full IPv6 bytes for assertion helpers. */
+static bool test_cvg_dlc_wire_to_ipv6(struct net_if *iface, const uint8_t *wire, size_t wire_len,
+				      uint8_t *ipv6_out, size_t ipv6_max, size_t *ipv6_len_out)
+{
+	uint16_t ep;
+	const uint8_t *hc_payload;
+	size_t hc_len;
+	const uint8_t *ipv6_pkt = wire;
+	size_t inner_len;
+	struct net_pkt *pkt;
+
+	if (iface == NULL || wire == NULL || ipv6_out == NULL || ipv6_len_out == NULL) {
+		return false;
+	}
+
+	if (!test_cvg_sdu_ep_id(wire, wire_len, &ep)) {
+		if (wire_len >= sizeof(struct net_ipv6_hdr) && (wire[0] >> 4) == 0x6U) {
+			if (wire_len > ipv6_max) {
+				return false;
+			}
+			memcpy(ipv6_out, wire, wire_len);
+			*ipv6_len_out = wire_len;
+			return true;
+		}
+		return false;
+	}
+
+	if (ep == DECT_CVG_EP_IPV6_FULL &&
+	    test_cvg_sdu_payload(wire, wire_len, &ipv6_pkt, &inner_len)) {
+		if (inner_len > ipv6_max) {
+			return false;
+		}
+		memcpy(ipv6_out, ipv6_pkt, inner_len);
+		*ipv6_len_out = inner_len;
+		return true;
+	}
+
+	if (ep != DECT_CVG_EP_IPV6_HC ||
+	    dect_net_l2_cvg_decode_sdu(wire, wire_len, &ep, &hc_payload, &hc_len) < 0 ||
+	    ep != DECT_CVG_EP_IPV6_HC) {
+		return false;
+	}
+
+	pkt = net_pkt_alloc_with_buffer(iface, hc_len, AF_INET6, 0, K_NO_WAIT);
+	if (pkt == NULL) {
+		return false;
+	}
+
+	net_pkt_cursor_init(pkt);
+	if (net_pkt_write(pkt, hc_payload, hc_len) != 0 || !net_6lo_uncompress(pkt)) {
+		net_pkt_unref(pkt);
+		return false;
+	}
+
+	inner_len = net_pkt_get_len(pkt);
+	if (inner_len > ipv6_max) {
+		net_pkt_unref(pkt);
+		return false;
+	}
+
+	net_pkt_cursor_init(pkt);
+	if (net_pkt_read(pkt, ipv6_out, inner_len) != 0) {
+		net_pkt_unref(pkt);
+		return false;
+	}
+
+	*ipv6_len_out = inner_len;
+	net_pkt_unref(pkt);
+	return true;
+}
+#endif
+
+static bool test_dect_await_dlc_tx(int after_call, uint32_t want_rd, int timeout_ms)
+{
+	for (int ms = 0; ms < timeout_ms; ms += 10) {
+		if (mock_nrf_modem_dect_dlc_data_tx_call_count > after_call) {
+			if (want_rd == 0U || mock_last_dlc_data_tx_long_rd_id == want_rd) {
+				return true;
+			}
+		}
+		k_sleep(K_MSEC(10));
+	}
+
+	return false;
+}
 
 /* Test beacon/scan parameter constants (used across scan, association, neighbor, cluster tests) */
 #define TEST_BEACON_CHANNEL	   1657
@@ -1219,6 +1314,7 @@ void test_dect_pt_neighbor_list_info_req(void)
 	/* Validate the neighbor info event data */
 	TEST_ASSERT_EQUAL_MESSAGE(DECT_STATUS_OK, received_neighbor_info_data.status,
 				  "Neighbor info status should be DECT_STATUS_OK (success)");
+	TEST_ASSERT_EQUAL(DECT_NEIGHBOR_INFO_VALID_ALL, received_neighbor_info_data.valid_fields);
 	TEST_ASSERT_EQUAL_MESSAGE(TEST_BEACON_LONG_RD_ID, received_neighbor_info_data.long_rd_id,
 				  "Neighbor info Long RD ID should match our associated parent");
 	TEST_ASSERT_TRUE_MESSAGE(
@@ -1793,6 +1889,11 @@ void test_dect_pt_conn_mgr_connect(void)
 		assoc_params.association_response.max_number_of_harq_re_rx = 0;
 		assoc_params.association_response.number_of_tx_harq_processes = 0;
 		assoc_params.association_response.max_number_of_harq_re_tx = 0;
+#if defined(CONFIG_NET_L2_DECT_CVG) && defined(CONFIG_NET_L2_DECT_CDD_CLIENT)
+		mock_last_dlc_data_tx_len = 0;
+		mock_dlc_data_tx_history_reset();
+		mock_inject_cdd_request_tx_error = -EALREADY;
+#endif
 		mock_op_callbacks.association(&assoc_params);
 		k_sleep(K_MSEC(150));
 	} else {
@@ -2502,6 +2603,7 @@ void test_dect_deactivated_requests_fail(void)
 	TEST_ASSERT_EQUAL_MESSAGE(
 		DECT_STATUS_NOT_ALLOWED, received_cluster_info_data.status,
 		"Cluster info should fail with DECT_STATUS_NOT_ALLOWED when stack is deactivated");
+	TEST_ASSERT_EQUAL(0, received_cluster_info_data.valid_fields);
 
 	/* Test 13: Network create when deactivated */
 	LOG_DBG("Test 13: Network create when deactivated");
@@ -4055,7 +4157,9 @@ void test_dect_ft_local_multicast_tx(void)
 
 	/* Reset dlc_data_tx record so next sends fill mock_dlc_data_tx_long_rd_ids[0..1] */
 	mock_dlc_data_tx_record_count = 0;
+	mock_dlc_data_tx_history_reset();
 	memset(mock_dlc_data_tx_long_rd_ids, 0, sizeof(mock_dlc_data_tx_long_rd_ids));
+	mock_dlc_data_tx_peak_reset();
 
 	int baseline_dlc_tx = mock_nrf_modem_dect_dlc_data_tx_call_count;
 
@@ -4134,12 +4238,57 @@ void test_dect_ft_local_multicast_tx(void)
 	/* L2 sends full IPv6+UDP packet to modem (not just app payload); verify len and payload */
 #define IPV6_HDR_LEN 40
 #define UDP_HDR_LEN  8
-	TEST_ASSERT_TRUE_MESSAGE(mock_last_dlc_data_tx_len >=
-					 IPV6_HDR_LEN + UDP_HDR_LEN + mcast_len,
-				 "Multicast packet should contain IPv6+UDP+payload");
-	TEST_ASSERT_EQUAL_MEMORY_MESSAGE(
-		mcast_payload, mock_last_dlc_data_tx_data + (mock_last_dlc_data_tx_len - mcast_len),
-		mcast_len, "Multicast payload should appear at end of transmitted packet");
+	{
+		const uint8_t *wire = NULL;
+		size_t wire_len = 0;
+
+#if defined(CONFIG_NET_L2_DECT_CVG)
+		TEST_ASSERT_TRUE_MESSAGE(
+			mock_dlc_data_tx_history_best_user_sdu(child1, baseline_dlc_tx, &wire,
+								 &wire_len) ||
+				mock_dlc_data_tx_history_best_user_sdu(child2, baseline_dlc_tx,
+									       &wire, &wire_len),
+			"multicast user SDU in TX history (not CDD broadcast)");
+#if defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+		{
+			uint8_t ipv6_buf[256];
+			size_t ipv6_len = 0;
+
+			TEST_ASSERT_TRUE_MESSAGE(
+				test_cvg_dlc_wire_to_ipv6(test_iface, wire, wire_len, ipv6_buf,
+							  sizeof(ipv6_buf), &ipv6_len),
+				"decode multicast CVG SDU");
+			TEST_ASSERT_TRUE_MESSAGE(ipv6_len >= IPV6_HDR_LEN + UDP_HDR_LEN + mcast_len,
+						 "Multicast packet should contain IPv6+UDP+payload");
+			TEST_ASSERT_EQUAL_MEMORY_MESSAGE(
+				mcast_payload, ipv6_buf + (ipv6_len - mcast_len), mcast_len,
+				"Multicast payload should appear at end of transmitted packet");
+		}
+#else
+		{
+			const uint8_t *ipv6_pkt = wire;
+			size_t inner_len;
+
+			if (test_cvg_sdu_payload(wire, wire_len, &ipv6_pkt, &inner_len)) {
+				wire_len = inner_len;
+			}
+			TEST_ASSERT_TRUE_MESSAGE(wire_len >= IPV6_HDR_LEN + UDP_HDR_LEN + mcast_len,
+						 "Multicast packet should contain IPv6+UDP+payload");
+			TEST_ASSERT_EQUAL_MEMORY_MESSAGE(
+				mcast_payload, ipv6_pkt + (wire_len - mcast_len), mcast_len,
+				"Multicast payload should appear at end of transmitted packet");
+		}
+#endif
+#else
+		wire = mock_last_dlc_data_tx_data;
+		wire_len = mock_last_dlc_data_tx_len;
+		TEST_ASSERT_TRUE_MESSAGE(wire_len >= IPV6_HDR_LEN + UDP_HDR_LEN + mcast_len,
+					 "Multicast packet should contain IPv6+UDP+payload");
+		TEST_ASSERT_EQUAL_MEMORY_MESSAGE(
+			mcast_payload, wire + (wire_len - mcast_len), mcast_len,
+			"Multicast payload should appear at end of transmitted packet");
+#endif
+	}
 #undef UDP_HDR_LEN
 #undef IPV6_HDR_LEN
 #else
@@ -4623,6 +4772,7 @@ void test_dect_ft_cluster_info(void)
 				 "NET_EVENT_DECT_CLUSTER_INFO should be received");
 	TEST_ASSERT_EQUAL_MESSAGE(DECT_STATUS_OK, received_cluster_info_data.status,
 				  "Cluster info event status should be OK");
+	TEST_ASSERT_EQUAL(DECT_CLUSTER_INFO_VALID_ALL, received_cluster_info_data.valid_fields);
 	TEST_ASSERT_EQUAL_MESSAGE(
 		expected_cluster_channel,
 		received_cluster_info_data.status_info.rssi_result.channel,
@@ -5002,8 +5152,9 @@ void test_dect_ft_cluster_associated_icmp_ping(void)
 
 	TEST_ASSERT_NOT_NULL_MESSAGE(our_ll_addr, "FT device should have IPv6 link-local address");
 
-	/* Reset TX call counter */
+	/* Reset TX call counter and history (associate/CDD may have sent before this test). */
 	mock_nrf_modem_dect_dlc_data_tx_call_count = 0;
+	mock_dlc_data_tx_history_reset();
 	mock_last_dlc_data_tx_len = 0;
 
 	/* Child device identity (from test_dect_ft_cluster_associate_child) */
@@ -5098,28 +5249,131 @@ void test_dect_ft_cluster_associated_icmp_ping(void)
 
 	LOG_INF("Simulating DLC data RX from child 0x%08X with ICMPv6 Echo Request",
 		child_long_rd_id);
-	mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
+	{
+		int raw_baseline = mock_nrf_modem_dect_dlc_data_tx_call_count;
 
-	/* Wait for the stack to process the packet and send the reply */
-	k_sleep(K_MSEC(500));
+		mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
 
-	/* Verify that dlc_data_tx was called (ICMPv6 Echo Reply sent) */
-	TEST_ASSERT_TRUE_MESSAGE(mock_nrf_modem_dect_dlc_data_tx_call_count > 0,
-				 "nrf_modem_dect_dlc_data_tx should be called to send Echo Reply");
+		/* Verify that dlc_data_tx was called (ICMPv6 Echo Reply sent) */
+		TEST_ASSERT_TRUE_MESSAGE(
+			test_dect_await_dlc_tx(raw_baseline, child_long_rd_id, 500),
+			"nrf_modem_dect_dlc_data_tx should be called to send Echo Reply");
 
-	/* Verify the reply was sent to the correct destination */
-	TEST_ASSERT_EQUAL_MESSAGE(child_long_rd_id, mock_last_dlc_data_tx_long_rd_id,
-				  "Echo Reply should be sent to the child device");
+		/* Verify the reply contains ICMPv6 Echo Reply (type 129) */
+		{
+			const uint8_t *wire = NULL;
+			size_t wire_len = 0;
+			int raw_tx_before = raw_baseline;
 
-	/* Verify the reply contains ICMPv6 Echo Reply (type 129) */
-	if (mock_last_dlc_data_tx_len >= sizeof(ipv6_hdr) + 1) {
-		uint8_t *reply_icmp = mock_last_dlc_data_tx_data + sizeof(ipv6_hdr);
-		uint8_t icmp_type = reply_icmp[0];
+#if defined(CONFIG_NET_L2_DECT_CVG) && defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+		uint8_t ipv6_buf[128];
+		size_t ipv6_len = 0;
 
-		TEST_ASSERT_EQUAL_MESSAGE(NET_ICMPV6_ECHO_REPLY, icmp_type,
-					  "Response should be ICMPv6 Echo Reply (type 129)");
-		LOG_INF("Verified ICMPv6 Echo Reply sent (type=%d)", icmp_type);
+		TEST_ASSERT_TRUE_MESSAGE(
+			mock_dlc_data_tx_history_first_to(child_long_rd_id, raw_tx_before, &wire,
+							  &wire_len),
+			"raw ICMP reply in TX history");
+		TEST_ASSERT_TRUE_MESSAGE(
+			test_cvg_dlc_wire_to_ipv6(test_iface, wire, wire_len, ipv6_buf,
+						  sizeof(ipv6_buf), &ipv6_len),
+			"decode raw ICMP reply SDU");
+		if (ipv6_len >= NET_IPV6H_LEN + 1U) {
+			TEST_ASSERT_EQUAL_MESSAGE(NET_ICMPV6_ECHO_REPLY, ipv6_buf[NET_IPV6H_LEN],
+						  "Response should be ICMPv6 Echo Reply (type 129)");
+			LOG_INF("Verified ICMPv6 Echo Reply sent (type=%d)",
+				ipv6_buf[NET_IPV6H_LEN]);
+		}
+#else
+		TEST_ASSERT_TRUE_MESSAGE(
+			mock_dlc_data_tx_history_first_to(child_long_rd_id, raw_tx_before, &wire,
+							  &wire_len),
+			"raw ICMP reply in TX history");
+		if (wire_len >= sizeof(ipv6_hdr) + 1) {
+			const uint8_t *ipv6_pkt = wire;
+
+#if defined(CONFIG_NET_L2_DECT_CVG)
+			{
+				size_t inner_len;
+
+				if (test_cvg_sdu_payload(wire, wire_len, &ipv6_pkt, &inner_len)) {
+					wire_len = inner_len;
+				}
+			}
+#endif
+			TEST_ASSERT_EQUAL_MESSAGE(NET_ICMPV6_ECHO_REPLY,
+						  ipv6_pkt[sizeof(ipv6_hdr)],
+						  "Response should be ICMPv6 Echo Reply (type 129)");
+			LOG_INF("Verified ICMPv6 Echo Reply sent (type=%d)",
+				ipv6_pkt[sizeof(ipv6_hdr)]);
+		}
+#endif
 	}
+	}
+
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	{
+		uint8_t cvg_sdu[128];
+		int cvg_len;
+		int tx_before = mock_nrf_modem_dect_dlc_data_tx_call_count;
+
+		cvg_len = dect_net_l2_cvg_encode_sdu(DECT_CVG_EP_IPV6_FULL, icmp_echo_request,
+						     pkt_len, cvg_sdu, sizeof(cvg_sdu));
+		TEST_ASSERT_TRUE_MESSAGE(cvg_len > 0, "CVG encode ICMP Echo Request");
+
+		rx_params.data = cvg_sdu;
+		rx_params.data_len = (uint16_t)cvg_len;
+		LOG_INF("Simulating CVG-wrapped (0x8002) Echo Request from child 0x%08X",
+			child_long_rd_id);
+		mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
+		TEST_ASSERT_TRUE_MESSAGE(test_dect_await_dlc_tx(tx_before, child_long_rd_id, 500),
+					 "Echo Reply for CVG-wrapped Echo Request");
+
+		{
+			const uint8_t *wire = NULL;
+			size_t wire_len = 0;
+			uint16_t ep;
+#if defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+			uint8_t ipv6_buf[128];
+			size_t ipv6_len = 0;
+#endif
+
+			TEST_ASSERT_TRUE_MESSAGE(
+				mock_dlc_data_tx_history_first_to(child_long_rd_id, tx_before,
+								  &wire, &wire_len),
+				"CVG ICMP reply in TX history");
+			TEST_ASSERT_TRUE_MESSAGE(test_cvg_sdu_ep_id(wire, wire_len, &ep),
+						 "CVG reply framing");
+			TEST_ASSERT_TRUE_MESSAGE(ep == DECT_CVG_EP_IPV6_FULL ||
+						 ep == DECT_CVG_EP_IPV6_HC,
+						 "ICMP reply EP 0x8002 or 0x8003");
+#if defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
+			TEST_ASSERT_TRUE_MESSAGE(
+				test_cvg_dlc_wire_to_ipv6(test_iface, wire, wire_len, ipv6_buf,
+							  sizeof(ipv6_buf), &ipv6_len),
+				"decode CVG ICMP reply SDU");
+			if (ipv6_len >= NET_IPV6H_LEN + 1U) {
+				TEST_ASSERT_EQUAL_MESSAGE(NET_ICMPV6_ECHO_REPLY,
+							  ipv6_buf[NET_IPV6H_LEN],
+							  "CVG-wrapped Echo Reply type");
+			}
+#else
+			{
+				const uint8_t *ipv6_pkt = wire;
+				size_t inner_len;
+
+				if (ep == DECT_CVG_EP_IPV6_FULL &&
+				    test_cvg_sdu_payload(wire, wire_len, &ipv6_pkt, &inner_len) &&
+				    inner_len >= sizeof(ipv6_hdr) + 1) {
+					TEST_ASSERT_EQUAL_MESSAGE(
+						NET_ICMPV6_ECHO_REPLY,
+						ipv6_pkt[sizeof(ipv6_hdr)],
+						"CVG-wrapped Echo Reply type");
+				}
+			}
+#endif
+		}
+	}
+#endif
 
 	LOG_DBG("=== FT cluster data transfer test completed successfully! ===");
 	LOG_DBG("- DLC data TX calls: %d", mock_nrf_modem_dect_dlc_data_tx_call_count);
@@ -5226,6 +5480,17 @@ void test_dect_settings_write_scopes_and_reset(void)
 	result = net_mgmt(NET_REQUEST_DECT_SETTINGS_READ, test_iface, &current_settings,
 			  sizeof(current_settings));
 	TEST_ASSERT_EQUAL_MESSAGE(0, result, "Initial settings read should succeed");
+	TEST_ASSERT_EQUAL_MESSAGE(DECT_SETTINGS_PROFILE_BALANCED,
+				  current_settings.performance_profile,
+				  "Modem profile should default to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(50, current_settings.rach.fill_percentage,
+				  "Modem RACH fill should default to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(1, current_settings.rach.cw_min_sig,
+				  "Modem RACH minimum CW should default to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(7, current_settings.rach.cw_max_sig,
+				  "Modem RACH maximum CW should default to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(15, current_settings.cluster.rach_conf_resp_win_length,
+				  "Modem RACH response window should default to balanced");
 
 	invalid_settings = current_settings;
 	invalid_settings.cmd_params.write_scope_bitmap = 0;
@@ -5265,6 +5530,45 @@ void test_dect_settings_write_scopes_and_reset(void)
 	TEST_ASSERT_EQUAL_MESSAGE(
 		-EINVAL, result,
 		"Settings write should fail with TX scope when TX power is unsupported by band");
+
+	invalid_settings = current_settings;
+	invalid_settings.cmd_params.write_scope_bitmap =
+		DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
+	invalid_settings.performance_profile = DECT_SETTINGS_PROFILE_POWER;
+
+	result = net_mgmt(NET_REQUEST_DECT_SETTINGS_WRITE, test_iface, &invalid_settings,
+			  sizeof(invalid_settings));
+	TEST_ASSERT_EQUAL_MESSAGE(-EINVAL, result,
+				  "Modem MAC should reject non-balanced performance profiles");
+
+	invalid_settings = current_settings;
+	invalid_settings.cmd_params.write_scope_bitmap =
+		DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION;
+	invalid_settings.rach.start_subslot++;
+
+	result = net_mgmt(NET_REQUEST_DECT_SETTINGS_WRITE, test_iface, &invalid_settings,
+			  sizeof(invalid_settings));
+	TEST_ASSERT_EQUAL_MESSAGE(-EINVAL, result,
+				  "Modem MAC should reject custom RACH resource layouts");
+
+	write_settings = current_settings;
+	write_settings.cmd_params.write_scope_bitmap =
+		DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION;
+	write_settings.rach.fill_percentage = 60;
+	write_settings.rach.cw_min_sig = 2;
+
+	result = net_mgmt(NET_REQUEST_DECT_SETTINGS_WRITE, test_iface, &write_settings,
+			  sizeof(write_settings));
+	TEST_ASSERT_EQUAL_MESSAGE(0, result,
+				  "Modem MAC should accept supported RACH fill and CW settings");
+	result = net_mgmt(NET_REQUEST_DECT_SETTINGS_READ, test_iface, &read_settings,
+			  sizeof(read_settings));
+	TEST_ASSERT_EQUAL_MESSAGE(0, result,
+				  "Settings read after supported RACH write should succeed");
+	TEST_ASSERT_EQUAL_MESSAGE(60, read_settings.rach.fill_percentage,
+				  "RACH fill should match the supported scoped write");
+	TEST_ASSERT_EQUAL_MESSAGE(2, read_settings.rach.cw_min_sig,
+				  "RACH minimum CW should match the supported scoped write");
 
 	invalid_settings = current_settings;
 	invalid_settings.cmd_params.write_scope_bitmap = DECT_SETTINGS_WRITE_SCOPE_CLUSTER;
@@ -5417,6 +5721,17 @@ void test_dect_settings_write_scopes_and_reset(void)
 				  "TX max power should be restored to default");
 	TEST_ASSERT_EQUAL_MESSAGE(4, reset_read_settings.tx.max_mcs,
 				  "TX max MCS should be restored to default");
+	TEST_ASSERT_EQUAL_MESSAGE(DECT_SETTINGS_PROFILE_BALANCED,
+				  reset_read_settings.performance_profile,
+				  "Performance profile should be restored to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(50, reset_read_settings.rach.fill_percentage,
+				  "RACH fill should be restored to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(1, reset_read_settings.rach.cw_min_sig,
+				  "RACH minimum CW should be restored to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(7, reset_read_settings.rach.cw_max_sig,
+				  "RACH maximum CW should be restored to balanced");
+	TEST_ASSERT_EQUAL_MESSAGE(15, reset_read_settings.cluster.rach_conf_resp_win_length,
+				  "RACH response window should be restored to balanced");
 	TEST_ASSERT_FALSE_MESSAGE(reset_read_settings.power_save,
 				  "Power save should be restored to default");
 	TEST_ASSERT_EQUAL_MESSAGE(1, reset_read_settings.band_nbr,
