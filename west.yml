@@ -16,6 +16,8 @@ manifest:
   # "remotes" is a list of locations where git repositories are cloned
   # and fetched from.
   remotes:
+    - name: jhirsi
+      url-base: https://github.com/jhirsi
     # nRF Connect SDK GitHub organization.
     # NCS repositories are hosted here.
     - name: ncs
@@ -65,7 +67,9 @@ manifest:
     # https://developer.nordicsemi.com/nRF_Connect_SDK/doc/latest/zephyr/guides/modules.html
     - name: zephyr
       repo-path: sdk-zephyr
-      revision: fc0a9c7432e6751c4005883f2d79f6a1587e1ec3
+      remote: jhirsi
+      revision: zephyr_desh_dev
+#      revision: fc0a9c7432e6751c4005883f2d79f6a1587e1ec3
       import:
         # In addition to the zephyr repository itself, NCS also
         # imports the contents of zephyr/west.yml at the above
