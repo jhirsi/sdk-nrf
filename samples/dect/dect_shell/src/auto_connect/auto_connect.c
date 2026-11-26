@@ -182,8 +182,7 @@ static void date_time_event_handler(const struct date_time_evt *evt)
 
 #if defined(CONFIG_NET_CONNECTION_MANAGER)
 #define L4_EVENT_MASK                                                                              \
-	(NET_EVENT_L4_CONNECTED | NET_EVENT_L4_DISCONNECTED | NET_EVENT_L4_IPV6_CONNECTED |        \
-	 NET_EVENT_L4_IPV6_DISCONNECTED)
+	(NET_EVENT_L4_CONNECTED | NET_EVENT_L4_DISCONNECTED | NET_EVENT_L4_IPV6_CONNECTED)
 #define CONN_LAYER_EVENT_MASK (NET_EVENT_CONN_IF_FATAL_ERROR)
 
 static struct net_mgmt_event_callback l4_cb;
@@ -194,26 +193,17 @@ static void l4_event_handler(struct net_mgmt_event_callback *cb, uint64_t event,
 {
 	switch (event) {
 	case NET_EVENT_L4_CONNECTED:
-		desh_print("NET_EVENT_L4_CONNECTED: Network connectivity established "
-			   "and global IPv6 address assigned, iface %p", iface);
 		context.l4_connected = true;
 		auto_connect_try_trigger();
 		break;
 	case NET_EVENT_L4_DISCONNECTED:
-		desh_print("NET_EVENT_L4_DISCONNECTED: IP down, iface %p", iface);
 		context.l4_connected = false;
 		break;
 	case NET_EVENT_L4_IPV6_CONNECTED:
-		desh_print("NET_EVENT_L4_IPV6_CONNECTED: IPv6 connectivity established, iface %p",
-			iface);
 #if defined(CONFIG_DATE_TIME_NTP)
 		/* Get time over NTP */
 		date_time_update_async(date_time_event_handler);
 #endif
-		break;
-	case NET_EVENT_L4_IPV6_DISCONNECTED:
-		desh_print("NET_EVENT_L4_IPV6_DISCONNECTED: IPv6 connectivity lost, iface %p",
-			iface);
 		break;
 	default:
 		break;

@@ -27,6 +27,7 @@ target_sources(app PRIVATE
   src/utils/desh_print.c
 )
 
+target_sources_ifdef(CONFIG_NET_CONNECTION_MANAGER app PRIVATE src/net_events.c)
 target_sources_ifdef(CONFIG_SAMPLE_DESH_AUTO_CONNECT app PRIVATE
   src/auto_connect/auto_connect.c
   src/auto_connect/auto_connect_shell.c

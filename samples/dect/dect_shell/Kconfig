@@ -4,6 +4,9 @@
 # SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
 #
 
+config DECT_MDM_LOG_LEVEL
+	default 2 if DECT_MDM
+
 menu "DECT NR+ Shell config"
 
 config SAMPLE_DESH_PRINT_BUFFER_SIZE
@@ -95,6 +98,8 @@ menuconfig SAMPLE_DESH_AUTO_CONNECT
 
 	  Disable to drop both auto_connect.c and auto_connect_shell.c from the
 	  build when the sample only needs manual network bring-up.
+	  L4 connectivity event reporting remains enabled with
+	  NET_CONNECTION_MANAGER.
 
 if SAMPLE_DESH_AUTO_CONNECT
 
