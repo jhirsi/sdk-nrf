@@ -57,6 +57,32 @@ extern void test_dect_ft_nw_beacon_stop(void);
 extern void test_dect_ft_cluster_associate_child(void);
 extern void test_dect_ft_cluster_associated_icmp_ping(void);
 extern void test_dect_ft_cluster_associated_child_dissociates(void);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+extern void test_dect_cvg_cdd_wire_profile_helpers(void);
+extern void test_dect_cvg_cdd_relay_cdc_cache(void);
+extern void test_dect_cvg_cdd_annex_a_spec_bytes(void);
+#if defined(CONFIG_NET_L2_DECT_CDD_INCLUDE_PROPRIETARY_SINK_LONG_RD)
+extern void test_dect_cvg_cdd_proprietary_sink_long_rd_ie(void);
+#endif
+extern void test_dect_cvg_cdd_negative_and_dns_apply(void);
+extern void test_dect_cvg_rx_security_defaults(void);
+extern void test_dect_cvg_hc_data_transfer_roundtrip(void);
+extern void test_dect_cvg_hc_rx_private_pool_enobufs_regression(void);
+extern void test_dect_cvg_pt_cdd_no_gua_ula_ll_client_apply(void);
+extern void test_dect_cvg_pkt_recv_and_build_tx_sdu(void);
+extern void test_dect_cvg_ft_cdd_server_tx_on_request(void);
+extern void test_dect_cvg_ft_cdd_wrong_child_peer(void);
+extern void test_dect_cvg_pt_cdd_request_after_parent_connect(void);
+extern void test_dect_cvg_pt_cdd_wrong_parent_peer(void);
+extern void test_dect_cvg_pt_ipv6_udp_tx_cvg_framed(void);
+extern void test_dect_cvg_pt_cdd_refresh_on_route_info(void);
+extern void test_dect_cvg_ft_server_broadcast_cdd(void);
+extern void test_dect_cvg_pt_fallback_raw_ipv6_tx(void);
+#if defined(CONFIG_NET_L2_DECT_CVG_EP_HANDLERS)
+extern void test_dect_cvg_ep_handler_exclusive_rx(void);
+extern void test_dect_cvg_ep_send_framed_opaque(void);
+#endif
+#endif
 extern void test_dect_settings_write_scopes_and_reset(void);
 extern void test_dect_association_callback_failure(void);
 extern void test_dect_association_rejected(void);
@@ -173,6 +199,26 @@ int main(void)
 	RUN_TEST_AND_TRACK(test_dect_configure_callback_failure, 1);
 	RUN_TEST_AND_TRACK(test_dect_activation_callback_failure, 2);
 	RUN_TEST_AND_TRACK(test_dect_stack_initialization, 3);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	RUN_TEST(test_dect_cvg_cdd_wire_profile_helpers);
+	RUN_TEST(test_dect_cvg_cdd_relay_cdc_cache);
+	RUN_TEST(test_dect_cvg_cdd_annex_a_spec_bytes);
+#if defined(CONFIG_NET_L2_DECT_CDD_INCLUDE_PROPRIETARY_SINK_LONG_RD)
+	RUN_TEST(test_dect_cvg_cdd_proprietary_sink_long_rd_ie);
+#endif
+	RUN_TEST(test_dect_cvg_cdd_negative_and_dns_apply);
+	RUN_TEST(test_dect_cvg_rx_security_defaults);
+	RUN_TEST(test_dect_cvg_hc_data_transfer_roundtrip);
+	RUN_TEST(test_dect_cvg_hc_rx_private_pool_enobufs_regression);
+#if !defined(CONFIG_NET_L2_DECT_CDD_SERVER)
+	RUN_TEST(test_dect_cvg_pt_cdd_no_gua_ula_ll_client_apply);
+#endif
+	RUN_TEST(test_dect_cvg_pkt_recv_and_build_tx_sdu);
+#if defined(CONFIG_NET_L2_DECT_CVG_EP_HANDLERS)
+	RUN_TEST(test_dect_cvg_ep_handler_exclusive_rx);
+	RUN_TEST(test_dect_cvg_ep_send_framed_opaque);
+#endif
+#endif
 	RUN_TEST_AND_TRACK(test_dect_settings_reset_to_defaults, 4);
 	RUN_TEST_AND_TRACK(test_dect_scan_request_band1, 5);
 	RUN_TEST_AND_TRACK(test_dect_pt_association_request, 6);
@@ -195,6 +241,11 @@ int main(void)
 	RUN_TEST_AND_TRACK(test_dect_ft_nw_beacon_start, 23);
 	RUN_TEST_AND_TRACK(test_dect_ft_nw_beacon_stop, 24);
 	RUN_TEST_AND_TRACK(test_dect_ft_cluster_associate_child, 25);
+#if defined(CONFIG_NET_L2_DECT_CVG) && defined(CONFIG_NET_L2_DECT_CDD_SERVER)
+	RUN_TEST(test_dect_cvg_ft_cdd_server_tx_on_request);
+	RUN_TEST(test_dect_cvg_ft_cdd_wrong_child_peer);
+	RUN_TEST(test_dect_cvg_ft_server_broadcast_cdd);
+#endif
 	RUN_TEST_AND_TRACK(test_dect_ft_status, 26);
 	RUN_TEST_AND_TRACK(test_dect_ft_cluster_associated_icmp_ping, 27);
 	RUN_TEST_AND_TRACK(test_dect_ft_cluster_associated_child_dissociates, 28);
@@ -241,6 +292,13 @@ int main(void)
 	 */
 	RUN_TEST_AND_TRACK(test_dect_ft_sink_down, 56);
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_connect, 57);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	RUN_TEST(test_dect_cvg_pt_cdd_request_after_parent_connect);
+	RUN_TEST(test_dect_cvg_pt_cdd_wrong_parent_peer);
+	RUN_TEST(test_dect_cvg_pt_fallback_raw_ipv6_tx);
+	RUN_TEST(test_dect_cvg_pt_ipv6_udp_tx_cvg_framed);
+	RUN_TEST(test_dect_cvg_pt_cdd_refresh_on_route_info);
+#endif
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_disconnect, 58);
 #else
 	RUN_TEST_AND_TRACK(test_dect_ft_conn_mgr_connect, 45);
@@ -251,6 +309,13 @@ int main(void)
 	 */
 	RUN_TEST_AND_TRACK(test_dect_ft_sink_down, 47);
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_connect, 48);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	RUN_TEST(test_dect_cvg_pt_cdd_request_after_parent_connect);
+	RUN_TEST(test_dect_cvg_pt_cdd_wrong_parent_peer);
+	RUN_TEST(test_dect_cvg_pt_fallback_raw_ipv6_tx);
+	RUN_TEST(test_dect_cvg_pt_ipv6_udp_tx_cvg_framed);
+	RUN_TEST(test_dect_cvg_pt_cdd_refresh_on_route_info);
+#endif
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_disconnect, 49);
 #endif
 	/* TODO more tests & coverity */

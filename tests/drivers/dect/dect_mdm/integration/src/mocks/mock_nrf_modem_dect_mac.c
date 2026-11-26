@@ -19,6 +19,10 @@
 #include <zephyr/sys/printk.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/sys/byteorder.h>
+#if defined(CONFIG_NET_L2_DECT_CVG)
+#include "dect_net_l2_cvg.h"
+#endif
 
 /* Mock modem info enum - simplified version for testing */
 enum modem_info {
@@ -37,6 +41,7 @@ bool mock_cluster_creation_band1; /* Track if this is a cluster creation RSSI sc
  * nrf_modem_dect_mac_association_release is called (e.g. network remove with children).
  */
 bool mock_auto_invoke_association_release_cb;
+int mock_inject_cdd_request_tx_error;
 
 /* Test-controlled inject (one-shot: used once then reset to OK / false). */
 enum nrf_modem_dect_mac_err mock_inject_configure_status = NRF_MODEM_DECT_MAC_STATUS_OK;
@@ -143,6 +148,115 @@ size_t mock_last_dlc_data_tx_len;
 uint32_t mock_last_dlc_data_tx_long_rd_id;
 uint32_t mock_dlc_data_tx_long_rd_ids[MOCK_DLC_DATA_TX_RECORD_MAX];
 int mock_dlc_data_tx_record_count;
+size_t mock_peak_dlc_data_tx_len;
+uint8_t mock_peak_dlc_data_tx_data[MOCK_DLC_DATA_TX_MAX_SIZE];
+
+struct mock_dlc_data_tx_entry mock_dlc_data_tx_history[MOCK_DLC_DATA_TX_HISTORY_MAX];
+int mock_dlc_data_tx_history_count;
+
+void mock_dlc_data_tx_peak_reset(void)
+{
+	mock_peak_dlc_data_tx_len = 0;
+	memset(mock_peak_dlc_data_tx_data, 0, sizeof(mock_peak_dlc_data_tx_data));
+}
+
+void mock_dlc_data_tx_history_reset(void)
+{
+	mock_dlc_data_tx_history_count = 0;
+	memset(mock_dlc_data_tx_history, 0, sizeof(mock_dlc_data_tx_history));
+}
+
+static void mock_dlc_data_tx_history_push(uint32_t long_rd_id, const uint8_t *data, size_t len)
+{
+	struct mock_dlc_data_tx_entry *e;
+	int idx = mock_dlc_data_tx_history_count;
+
+	if (idx >= MOCK_DLC_DATA_TX_HISTORY_MAX) {
+		memmove(&mock_dlc_data_tx_history[0], &mock_dlc_data_tx_history[1],
+			(MOCK_DLC_DATA_TX_HISTORY_MAX - 1) * sizeof(mock_dlc_data_tx_history[0]));
+		idx = MOCK_DLC_DATA_TX_HISTORY_MAX - 1;
+	} else {
+		mock_dlc_data_tx_history_count++;
+	}
+
+	e = &mock_dlc_data_tx_history[idx];
+	e->long_rd_id = long_rd_id;
+	e->call_index = mock_nrf_modem_dect_dlc_data_tx_call_count;
+	e->len = MIN(len, (size_t)MOCK_DLC_DATA_TX_MAX_SIZE);
+	if (data != NULL && e->len > 0U) {
+		memcpy(e->data, data, e->len);
+	}
+}
+
+static bool mock_dlc_wire_is_cdd_resp(const uint8_t *data, size_t len)
+{
+	if (data == NULL || len < 4U) {
+		return false;
+	}
+
+	if ((data[0] >> 4) == 0x6U) {
+		return false;
+	}
+
+	return sys_get_be16(data) == 0x8005U;
+}
+
+bool mock_dlc_data_tx_history_first_to(uint32_t rd_id, int after_call, const uint8_t **data,
+				       size_t *len)
+{
+	for (int i = 0; i < mock_dlc_data_tx_history_count; i++) {
+		const struct mock_dlc_data_tx_entry *e = &mock_dlc_data_tx_history[i];
+
+		if (e->call_index <= after_call || e->long_rd_id != rd_id) {
+			continue;
+		}
+
+		if (data != NULL) {
+			*data = e->data;
+		}
+		if (len != NULL) {
+			*len = e->len;
+		}
+		return true;
+	}
+
+	return false;
+}
+
+bool mock_dlc_data_tx_history_best_user_sdu(uint32_t rd_id, int after_call,
+					    const uint8_t **data, size_t *len)
+{
+	const struct mock_dlc_data_tx_entry *best = NULL;
+
+	for (int i = 0; i < mock_dlc_data_tx_history_count; i++) {
+		const struct mock_dlc_data_tx_entry *e = &mock_dlc_data_tx_history[i];
+
+		if (e->call_index <= after_call) {
+			continue;
+		}
+		if (rd_id != 0U && e->long_rd_id != rd_id) {
+			continue;
+		}
+		if (mock_dlc_wire_is_cdd_resp(e->data, e->len)) {
+			continue;
+		}
+		if (best == NULL || e->len > best->len) {
+			best = e;
+		}
+	}
+
+	if (best == NULL) {
+		return false;
+	}
+
+	if (data != NULL) {
+		*data = best->data;
+	}
+	if (len != NULL) {
+		*len = best->len;
+	}
+	return true;
+}
 
 /* Remove the extern - this is where we define the variables */
 
@@ -571,6 +685,22 @@ int nrf_modem_dect_mac_neighbor_list(void)
 int nrf_modem_dect_dlc_data_tx(struct nrf_modem_dect_dlc_data_tx_params *params)
 {
 	mock_nrf_modem_dect_dlc_data_tx_call_count++;
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	if (mock_inject_cdd_request_tx_error && params && params->data) {
+		uint16_t ep_id;
+		const uint8_t *payload;
+		size_t payload_len;
+
+		if (dect_net_l2_cvg_decode_sdu(params->data, params->data_len, &ep_id, &payload,
+					       &payload_len) == 0 &&
+		    ep_id == DECT_CVG_EP_CDD_REQ) {
+			int ret = mock_inject_cdd_request_tx_error;
+
+			mock_inject_cdd_request_tx_error = 0;
+			return ret;
+		}
+	}
+#endif
 
 	if (params) {
 		LOG_INF("MOCK: nrf_modem_dect_dlc_data_tx called: long_rd_id=0x%08X, "
@@ -582,6 +712,12 @@ int nrf_modem_dect_dlc_data_tx(struct nrf_modem_dect_dlc_data_tx_params *params)
 		mock_last_dlc_data_tx_len = params->data_len;
 		if (params->data && params->data_len <= MOCK_DLC_DATA_TX_MAX_SIZE) {
 			memcpy(mock_last_dlc_data_tx_data, params->data, params->data_len);
+			if (params->data_len >= mock_peak_dlc_data_tx_len) {
+				mock_peak_dlc_data_tx_len = params->data_len;
+				memcpy(mock_peak_dlc_data_tx_data, params->data, params->data_len);
+			}
+			mock_dlc_data_tx_history_push(params->long_rd_id, params->data,
+						      params->data_len);
 		}
 
 		/* Record long_rd_id for multicast tests (ring of last N) */
@@ -717,6 +853,7 @@ void mock_nrf_modem_dect_mac_reset(void)
 	mock_last_configured_cluster_channel = 0;
 	mock_cluster_creation_band1 = false;
 	mock_auto_invoke_association_release_cb = false;
+	mock_inject_cdd_request_tx_error = 0;
 	memset(mock_last_configured_ipv6_prefix, 0, MOCK_IPV6_PREFIX_LEN);
 	mock_last_configured_ipv6_prefix_type = NRF_MODEM_DECT_MAC_IPV6_ADDRESS_TYPE_NONE;
 	mock_inject_configure_status = NRF_MODEM_DECT_MAC_STATUS_OK;
@@ -728,6 +865,7 @@ void mock_nrf_modem_dect_mac_reset(void)
 	mock_last_dlc_data_tx_len = 0;
 	mock_last_dlc_data_tx_long_rd_id = 0;
 	mock_dlc_data_tx_record_count = 0;
+	mock_dlc_data_tx_history_reset();
 	memset(mock_last_dlc_data_tx_data, 0, sizeof(mock_last_dlc_data_tx_data));
 	memset(mock_dlc_data_tx_long_rd_ids, 0, sizeof(mock_dlc_data_tx_long_rd_ids));
 

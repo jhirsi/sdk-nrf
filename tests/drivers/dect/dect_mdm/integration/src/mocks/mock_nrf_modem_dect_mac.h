@@ -43,6 +43,7 @@ extern uint8_t mock_last_configured_ipv6_prefix[MOCK_IPV6_PREFIX_LEN];
 extern int mock_last_configured_ipv6_prefix_type; /* NRF_MODEM_DECT_MAC_IPV6_ADDRESS_TYPE_* */
 extern int mock_nrf_modem_dect_dlc_data_tx_call_count;
 extern bool mock_cluster_creation_band1; /* Flag to indicate cluster creation RSSI scan at band 1 */
+extern int mock_inject_cdd_request_tx_error;
 /** Set true before network remove so mock invokes association_release op callback for each child */
 extern bool mock_auto_invoke_association_release_cb;
 
@@ -64,6 +65,34 @@ extern uint32_t mock_last_dlc_data_tx_long_rd_id;
 /** Last N long_rd_ids passed to dlc_data_tx (for multicast verification) */
 extern uint32_t mock_dlc_data_tx_long_rd_ids[MOCK_DLC_DATA_TX_RECORD_MAX];
 extern int mock_dlc_data_tx_record_count;
+
+/** Largest dlc_data_tx payload since mock_dlc_data_tx_peak_reset() (multicast vs CDD). */
+extern size_t mock_peak_dlc_data_tx_len;
+extern uint8_t mock_peak_dlc_data_tx_data[MOCK_DLC_DATA_TX_MAX_SIZE];
+
+void mock_dlc_data_tx_peak_reset(void);
+
+/** Ring of recent dlc_data_tx payloads (for tests when CDD broadcast overwrites "last"). */
+struct mock_dlc_data_tx_entry {
+	uint32_t long_rd_id;
+	size_t len;
+	uint8_t data[MOCK_DLC_DATA_TX_MAX_SIZE];
+	int call_index;
+};
+
+#define MOCK_DLC_DATA_TX_HISTORY_MAX 16
+extern struct mock_dlc_data_tx_entry mock_dlc_data_tx_history[MOCK_DLC_DATA_TX_HISTORY_MAX];
+extern int mock_dlc_data_tx_history_count;
+
+void mock_dlc_data_tx_history_reset(void);
+
+/** First TX to @p rd_id with call_index > @p after_call. */
+bool mock_dlc_data_tx_history_first_to(uint32_t rd_id, int after_call, const uint8_t **data,
+				       size_t *len);
+
+/** Longest non-CDD-Response SDU after @p after_call (optional @p rd_id filter). */
+bool mock_dlc_data_tx_history_best_user_sdu(uint32_t rd_id, int after_call,
+					    const uint8_t **data, size_t *len);
 
 /* Mock return values */
 extern int mock_nrf_modem_dect_mac_callback_set_return;
