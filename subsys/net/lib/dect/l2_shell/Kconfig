@@ -4,21 +4,38 @@
 
 config DECT_L2_SHELL_LIB
 	bool "DECT L2 shell library"
+	depends on DECT
 	depends on NET_MGMT
 	depends on NET_MGMT_EVENT
 	depends on NET_MGMT_EVENT_INFO
 	depends on NET_L2_DECT_MGMT
 	depends on GETOPT_LONG
 	depends on DECT_UTILS_LIB
+	depends on DECT_MDM || DECT_PHY_MAC_SAMPLE
 	help
 	  DECT L2 shell library providing shell commands for DECT NR+ network
 	  management interface.
 
+if DECT_L2_SHELL_LIB
+
+config DECT_L2_SHELL_CVG_RAW_EP
+	hex "CVG endpoint for shell dect tx opaque data"
+	depends on NET_L2_DECT_CVG
+	default 0xA00C
+	range 0xA00C 0xA00F
+	help
+	  Default sockaddr_ll.sll_protocol for the dect tx shell command only when
+	  CONFIG_NET_L2_DECT_CVG is enabled (Nordic PNNS block 0xA00C–0xA00F). Other applications
+	  may use any dect_cvg_ep_is_opaque_application() EP on AF_PACKET sends; see
+	  include/net/dect/dect_cvg_ep.h and doc/nrf/protocols/dect/l2_cvg_cdd.rst. Does not
+	  affect IPv6 or CDD traffic handled by the L2.
+
 config DECT_L2_SHELL_RPC
 	bool "DECT L2 shell support for RPC (session lock, exec_by_name)"
-	depends on DECT_L2_SHELL_LIB
 	help
 	  When enabled, the L2 shell can be used over DECT RPC: session lock/unlock
 	  stubs and dect_shell_exec_by_name are compiled. Selected by
 	  CONFIG_DECT_NR_RPC_SHELL on the server. Leave disabled when not using
 	  DECT shell over RPC.
+
+endif # DECT_L2_SHELL_LIB

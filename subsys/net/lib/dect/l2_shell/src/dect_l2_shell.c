@@ -41,6 +41,14 @@
 #include <net/dect/dect_net_l2_mgmt.h>
 #include <net/dect/dect_net_l2_shell_util.h>
 
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+#define DECT_SHELL_NET_IF_NAME "dect0"
+#elif defined(CONFIG_DECT_MDM)
+#define DECT_SHELL_NET_IF_NAME CONFIG_DECT_MDM_DEVICE_NAME
+#else
+#error "DECT L2 shell requires CONFIG_DECT_MDM"
+#endif
+
 #define DECT_L2_SHELL_STR_BUFF_SIZE 128
 
 #define ANSI_RESET_ALL	  "\x1b[0m"
@@ -158,8 +166,22 @@ static const char dect_shell_sett_common_usage_str[] =
 	"      --max_mcs <uint>,        Set max used MCS.\n"
 	"      --power_save <on/off>,  \"on\" to enable power save on modem, \"off\" to disable.\n"
 	"                               Note: PT device only.\n"
-	"      --dev_type <dev_type>    Set device type. dev_type: \"FT\" or \"PT\".\n";
+	"      --dev_type <dev_type>    Device type: \"FT\", \"PT\", or experimental \"PT-FT\".\n";
+static const char dect_shell_sett_profile_usage_str[] =
+	"Performance and random access settings:\n"
+	"      --profile <custom/power/balanced/throughput>, Select a performance preset.\n"
+	"      --rach_start_subslot <0-47>,  First advertised RA subslot (even values only).\n"
+	"      --rach_length_slots <1-24>,   Advertised RA resource length in slots.\n"
+	"      --rach_max_length_slots <1-24>, Maximum RACH packet length in slots.\n"
+	"      --rach_cw_min <0-7>,          Minimum contention window signal.\n"
+	"      --rach_cw_max <0-7>,          Maximum contention window signal.\n"
+	"      --rach_repetition <1-255>,    RA resource repetition interval in frames.\n"
+	"      --rach_fill_percent <1-100>,  Fraction of the cluster period allocated to RA.\n";
 static const char dect_shell_sett_auto_start_usage_str[] =
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+	"      --mesh <on/off>,          Enable or disable experimental Mesh routing.\n"
+	"                                Off keeps tree connections and suppresses Route Info.\n"
+#endif
 	"      --auto_activate <on/off>, \"on\" to enable activation at bootup, \"off\" to "
 	"disable.\n"
 	"                                Default: on.\n"
@@ -213,7 +235,7 @@ static const char dect_shell_sett_cluster_usage_str2[] =
 	"                                          Use 0 to disable timer.\n"
 	"      --cluster_rach_resp_win <0-15>, Random access response window length (in subslots)\n"
 	"                                      used in the cluster RA configuration broadcast.\n"
-	"                                      Range: 0-15. Default: 8.\n";
+	"                                      Range: 0-15. Default: 15.\n";
 static const char dect_shell_sett_network_beacon_usage_str[] =
 	"Network beacon settings\n"
 	"      --nw_beacon_period <#>,        Set network beacon period in ms. Possible values:\n"
@@ -236,7 +258,8 @@ static const char dect_shell_sett_dlc_usage_str[] =
 	"                                     from a peer before releasing the association\n"
 	"                                     (cause BAD_RADIO_QUALITY). 0 = never release;\n"
 	"                                     counter resets on successful DLC TX.\n"
-#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING)
+#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING) || \
+	defined(CONFIG_DECT_PHY_MAC_SAMPLE)
 	"                                     Valid: 0 or 1..255. Default: 1.\n"
 #else
 	"                                     Valid: 0 or 1 only (Kconfig count > 1 required\n"
@@ -251,6 +274,7 @@ static const char dect_shell_sett_dlc_usage_str[] =
 /* The following do not have short options: */
 enum {
 	DECT_SHELL_SETT_CMD_RESET_ALL,
+	DECT_SHELL_SETT_CMD_MESH,
 	DECT_SHELL_SETT_CMD_AUTO_ACTIVATE,
 	DECT_SHELL_SETT_CMD_NW_JOIN_TARGET,
 	DECT_SHELL_SETT_CMD_DEV_TYPE,
@@ -277,6 +301,14 @@ enum {
 	DECT_SHELL_SETT_CMD_SEC_CIPHER_KEY,
 	DECT_SHELL_SETT_CMD_DLC_DISCARD_RELEASE_ASSOC_COUNT,
 	DECT_SHELL_SETT_CMD_DLC_SDU_LIFETIME,
+	DECT_SHELL_SETT_CMD_PERFORMANCE_PROFILE,
+	DECT_SHELL_SETT_CMD_RACH_START_SUBSLOT,
+	DECT_SHELL_SETT_CMD_RACH_LENGTH_SLOTS,
+	DECT_SHELL_SETT_CMD_RACH_MAX_LENGTH_SLOTS,
+	DECT_SHELL_SETT_CMD_RACH_CW_MIN,
+	DECT_SHELL_SETT_CMD_RACH_CW_MAX,
+	DECT_SHELL_SETT_CMD_RACH_REPETITION,
+	DECT_SHELL_SETT_CMD_RACH_FILL_PERCENTAGE,
 };
 
 /* Specifying the expected options (both long and short): */
@@ -285,11 +317,28 @@ static struct sys_getopt_option long_options_sett_cmd[] = {
 	{"tx_id", sys_getopt_required_argument, 0, 't'},
 	{"band_nbr", sys_getopt_required_argument, 0, 'b'},
 	{"reset", sys_getopt_no_argument, 0, DECT_SHELL_SETT_CMD_RESET_ALL},
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+	{"mesh", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_MESH},
+#endif
 	{"region", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_REGION},
 	{"auto_activate", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_AUTO_ACTIVATE},
 	{"nw_join_target", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_NW_JOIN_TARGET},
 	{"dev_type", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_DEV_TYPE},
 	{"power_save", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_PWR_SAVE},
+	{"profile", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_PERFORMANCE_PROFILE},
+	{"rach_start_subslot", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_RACH_START_SUBSLOT},
+	{"rach_length_slots", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_RACH_LENGTH_SLOTS},
+	{"rach_max_length_slots", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_RACH_MAX_LENGTH_SLOTS},
+	{"rach_cw_min", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_RACH_CW_MIN},
+	{"rach_cw_max", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_RACH_CW_MAX},
+	{"rach_repetition", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_RACH_REPETITION},
+	{"rach_fill_percent", sys_getopt_required_argument, 0,
+	 DECT_SHELL_SETT_CMD_RACH_FILL_PERCENTAGE},
 	{"max_mcs", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_MAX_MCS},
 	{"max_tx_pwr", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_MAX_TX_PWR},
 	{"rssi_scan_time", sys_getopt_required_argument, 0,
@@ -786,7 +835,7 @@ static void handle_dect_rssi_scan_result_evt(struct net_mgmt_event_callback *cb)
 		dect_l2_shell_print("  Frame subslot verdicts: "
 						     "(Free=F, Possible=P, Busy=B, Unknown=U)");
 
-		for (int i = 0; i < sizeof(entry->frame_subslot_verdicts); i++) {
+		for (int i = 0; i < ARRAY_SIZE(entry->frame_subslot_verdicts); i++) {
 			tmp_ptr = dect_shell_util_rssi_scan_result_verdict_to_string(
 				entry->frame_subslot_verdicts[i], tmp_ptr, sizeof(verdict_str));
 		}
@@ -857,10 +906,24 @@ static void handle_dect_scan_done(struct net_mgmt_event_callback *cb)
 		dect_l2_shell_print("Scan request done");
 	}
 }
+static void diagnostic_value_print(const char *label, bool valid, int64_t value,
+				   const char *suffix)
+{
+	if (valid) {
+		dect_l2_shell_print("%s%lld%s", label, (long long)value, suffix);
+	} else {
+		dect_l2_shell_print("%sunavailable", label);
+	}
+}
+
 static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 					      uint64_t mgmt_event, struct net_if *iface)
 {
 	char err_str[DECT_L2_SHELL_STR_BUFF_SIZE] = {0};
+	const struct shell *saved_shell = context.shell;
+
+	/* Always printk/log here — never shell_print from net_mgmt (see dect_shell_init). */
+	context.shell = NULL;
 
 	switch (mgmt_event) {
 	case NET_EVENT_DECT_ACTIVATE_DONE: {
@@ -1027,9 +1090,8 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 			dect_l2_shell_warn("Cluster info request failed (%d)",
 					   resp_data->status);
 		} else {
-			struct dect_rssi_scan_result_data *entry =
-				(struct dect_rssi_scan_result_data *)&resp_data->status_info
-					.rssi_result;
+			const struct dect_rssi_scan_result_data *entry =
+				&resp_data->status_info.rssi_result;
 
 			char verdict_str[48 + ((48 * 6) * 2) + 1] = {0};
 			char *tmp_ptr = verdict_str;
@@ -1038,24 +1100,29 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 			dect_l2_shell_print(
 					    "  Cluster channel:                 %d",
 					    resp_data->status_info.rssi_result.channel);
-			dect_l2_shell_print(
-					    "  Number of Association requests:  %d",
-					    resp_data->status_info.num_association_requests);
-			dect_l2_shell_print(
-					    "  Number of Association failures:  %d",
-					    resp_data->status_info.num_association_failures);
-			dect_l2_shell_print(
-					    "  Number of neighbors:             %d",
-					    resp_data->status_info.num_neighbors);
-			dect_l2_shell_print(
-					    "  Number of FTPT neighbors:        %d",
-					    resp_data->status_info.num_ftpt_neighbors);
-			dect_l2_shell_print(
-					    "  Number of received RACH PDCs:    %d",
-					    resp_data->status_info.num_rach_rx_pdc);
-			dect_l2_shell_print(
-					    "  Number of RACH PCC CRC failures: %d",
-					    resp_data->status_info.num_rach_rx_pcc_crc_failures);
+			diagnostic_value_print("  Number of Association requests:  ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_ASSOCIATIONS,
+				resp_data->status_info.num_association_requests, "");
+			diagnostic_value_print("  Number of Association failures:  ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_ASSOCIATIONS,
+				resp_data->status_info.num_association_failures, "");
+			diagnostic_value_print("  Number of neighbors:             ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_NEIGHBORS,
+				resp_data->status_info.num_neighbors, "");
+			diagnostic_value_print("  Number of FTPT neighbors:        ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_NEIGHBORS,
+				resp_data->status_info.num_ftpt_neighbors, "");
+			diagnostic_value_print("  Number of received RACH PDCs:    ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_RACH,
+				resp_data->status_info.num_rach_rx_pdc, "");
+			diagnostic_value_print("  Number of RACH PCC CRC failures: ",
+				resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_RACH,
+				resp_data->status_info.num_rach_rx_pcc_crc_failures, "");
+			if (!(resp_data->valid_fields & DECT_CLUSTER_INFO_VALID_RSSI)) {
+				dect_l2_shell_print(
+					"  Current RSSI scan result of cluster channel: unavailable");
+				break;
+			}
 			dect_l2_shell_print(
 					    "  Current RSSI scan result of cluster channel:");
 			dect_l2_shell_print(
@@ -1083,7 +1150,8 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 				dect_l2_shell_print(
 						    "  Frame subslot verdicts: "
 						    "(Free=F, Possible=P, Busy=B, Unknown=U)");
-				for (int i = 0; i < sizeof(entry->frame_subslot_verdicts); i++) {
+				for (int i = 0; i < ARRAY_SIZE(entry->frame_subslot_verdicts);
+				     i++) {
 					tmp_ptr =
 						dect_shell_util_rssi_scan_result_verdict_to_string(
 							entry->frame_subslot_verdicts[i], tmp_ptr,
@@ -1171,6 +1239,8 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 			dect_l2_shell_warn("Neighbor info request failed: %d (%s)",
 					   evt_data->status, err_str);
 		} else {
+			uint32_t valid = evt_data->valid_fields;
+
 			dect_l2_shell_print("Neighbor status information:");
 			dect_l2_shell_print(
 				"  Network ID.....................................%u (0x%08x)",
@@ -1184,86 +1254,91 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 			dect_l2_shell_print(
 					    "  FT mode........................................%s",
 					    evt_data->ft_mode ? "true" : "false");
-			dect_l2_shell_print(
-					    "  Channel........................................%d",
-					    evt_data->channel);
-			dect_l2_shell_print(
-				"  Time in ms since neighbor is last seen.........%u ms",
-				evt_data->time_since_last_rx_ms);
-			dect_l2_shell_print(
-					    "  Last RX mcs....................................%u",
-					    evt_data->last_rx_signal_info.mcs);
-			dect_l2_shell_print(
-				"  Last RX transmit power.........................%d (%d dBm)",
-				evt_data->last_rx_signal_info.transmit_power,
-				dect_utils_lib_phy_tx_power_to_dbm(
-					evt_data->last_rx_signal_info.transmit_power));
-			dect_l2_shell_print(
-					    "  Last RX RSSI 2.................................%d",
-					    evt_data->last_rx_signal_info.rssi_2);
-			dect_l2_shell_print(
-					    "  Last RX SNR....................................%d",
-					    evt_data->last_rx_signal_info.snr);
-			dect_l2_shell_print(
-					    "  beacon_average_rx_rssi_2.......................%d",
-					    evt_data->beacon_average_rx_rssi_2);
-			dect_l2_shell_print(
-					    "  beacon_average_rx_snr..........................%d",
-					    evt_data->beacon_average_rx_snr);
-			dect_l2_shell_print(
-					    "  total_missed_cluster_beacons...................%u",
-					    evt_data->status_info.total_missed_cluster_beacons);
-			dect_l2_shell_print(
-				"  current_consecutive_missed_cluster_beacons.....%u",
-				evt_data->status_info.current_consecutive_missed_cluster_beacons);
-			dect_l2_shell_print(
-					    "  num_rx_paging..................................%u",
-					    evt_data->status_info.num_rx_paging);
-			dect_l2_shell_print(
-					    "  average_rx_mcs.................................%u",
-					    evt_data->status_info.average_rx_mcs);
-			dect_l2_shell_print(
-					    "  average_rx_txpower.............................%d",
-					    evt_data->status_info.average_rx_txpower);
-			dect_l2_shell_print(
-					    "  average_rx_rssi_2..............................%d",
-					    evt_data->status_info.average_rx_rssi_2);
-			dect_l2_shell_print(
-					    "  average_rx_snr.................................%d",
-					    evt_data->status_info.average_rx_snr);
-			dect_l2_shell_print(
-					    "  average_tx_mcs.................................%u",
-					    evt_data->status_info.average_tx_mcs);
-			dect_l2_shell_print(
-					    "  average_tx_txpower.............................%d",
-					    evt_data->status_info.average_tx_txpower);
-			dect_l2_shell_print(
-					    "  num_tx_attempts................................%u",
-					    evt_data->status_info.num_tx_attempts);
-			dect_l2_shell_print(
-					    "  num_lbt_failures...............................%u",
-					    evt_data->status_info.num_lbt_failures);
-			dect_l2_shell_print(
-					    "  num_rx_pdc.....................................%u",
-					    evt_data->status_info.num_rx_pdc);
-			dect_l2_shell_print(
-					    "  num_rx_pdc_crc_fail............................%u",
-					    evt_data->status_info.num_rx_pdc_crc_failures);
-			dect_l2_shell_print(
-					    "  num_no_response................................%u",
-					    evt_data->status_info.num_no_response);
-			dect_l2_shell_print(
-					    "  num_harq_ack...................................%u",
-					    evt_data->status_info.num_harq_ack);
-			dect_l2_shell_print(
-					    "  num_harq_nack..................................%u",
-					    evt_data->status_info.num_harq_nack);
-			dect_l2_shell_print(
-					    "  num_arq_retx...................................%u",
-					    evt_data->status_info.num_arq_retx);
-			dect_l2_shell_print(
-				"  inactive_time_ms...............................%u ms",
-				evt_data->status_info.inactive_time_ms);
+			diagnostic_value_print("  Channel........................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_CHANNEL, evt_data->channel, "");
+			diagnostic_value_print("  Time in ms since neighbor is last seen.........",
+				valid & DECT_NEIGHBOR_INFO_VALID_LAST_SEEN,
+				evt_data->time_since_last_rx_ms, " ms");
+			diagnostic_value_print("  Last RX mcs....................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_RX_MCS,
+				evt_data->last_rx_signal_info.mcs, "");
+			if (valid & DECT_NEIGHBOR_INFO_VALID_RX_POWER) {
+				dect_l2_shell_print(
+					"  Last RX transmit power.........................%d (%d dBm)",
+					evt_data->last_rx_signal_info.transmit_power,
+					dect_utils_lib_phy_tx_power_to_dbm(
+						evt_data->last_rx_signal_info.transmit_power));
+			} else {
+				dect_l2_shell_print(
+					"  Last RX transmit power.........................unavailable");
+			}
+			diagnostic_value_print("  Last RX RSSI 2.................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_RX_RSSI,
+				evt_data->last_rx_signal_info.rssi_2, "");
+			diagnostic_value_print("  Last RX SNR....................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_RX_SNR,
+				evt_data->last_rx_signal_info.snr, "");
+			diagnostic_value_print("  beacon_average_rx_rssi_2.......................",
+				valid & DECT_NEIGHBOR_INFO_VALID_BEACON_AVERAGES,
+				evt_data->beacon_average_rx_rssi_2, "");
+			diagnostic_value_print("  beacon_average_rx_snr..........................",
+				valid & DECT_NEIGHBOR_INFO_VALID_BEACON_AVERAGES,
+				evt_data->beacon_average_rx_snr, "");
+			diagnostic_value_print("  total_missed_cluster_beacons...................",
+				valid & DECT_NEIGHBOR_INFO_VALID_BEACON_COUNTERS,
+				evt_data->status_info.total_missed_cluster_beacons, "");
+			diagnostic_value_print("  current_consecutive_missed_cluster_beacons.....",
+				valid & DECT_NEIGHBOR_INFO_VALID_BEACON_COUNTERS,
+				evt_data->status_info.current_consecutive_missed_cluster_beacons,
+				"");
+			diagnostic_value_print("  num_rx_paging..................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_BEACON_COUNTERS,
+				evt_data->status_info.num_rx_paging, "");
+			diagnostic_value_print("  average_rx_mcs.................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_rx_mcs, "");
+			diagnostic_value_print("  average_rx_txpower.............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_rx_txpower, "");
+			diagnostic_value_print("  average_rx_rssi_2..............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_rx_rssi_2, "");
+			diagnostic_value_print("  average_rx_snr.................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_rx_snr, "");
+			diagnostic_value_print("  average_tx_mcs.................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_tx_mcs, "");
+			diagnostic_value_print("  average_tx_txpower.............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES,
+				evt_data->status_info.average_tx_txpower, "");
+			diagnostic_value_print("  num_tx_attempts................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_tx_attempts, "");
+			diagnostic_value_print("  num_lbt_failures...............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_lbt_failures, "");
+			diagnostic_value_print("  num_rx_pdc.....................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_rx_pdc, "");
+			diagnostic_value_print("  num_rx_pdc_crc_fail............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_rx_pdc_crc_failures, "");
+			diagnostic_value_print("  num_no_response................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_no_response, "");
+			diagnostic_value_print("  num_harq_ack...................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_harq_ack, "");
+			diagnostic_value_print("  num_harq_nack..................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_harq_nack, "");
+			diagnostic_value_print("  num_arq_retx...................................",
+				valid & DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS,
+				evt_data->status_info.num_arq_retx, "");
+			diagnostic_value_print("  inactive_time_ms...............................",
+				valid & DECT_NEIGHBOR_INFO_VALID_INACTIVE_TIME,
+				evt_data->status_info.inactive_time_ms, " ms");
 		}
 		break;
 	}
@@ -1318,6 +1393,8 @@ static void dect_shell_net_mgmt_event_handler(struct net_mgmt_event_callback *cb
 				    mgmt_event);
 		break;
 	}
+
+	context.shell = saved_shell;
 }
 
 static void dect_shell_rssi_scan_cmd_impl(const struct shell *shell, size_t argc, char **argv)
@@ -1552,7 +1629,7 @@ static void dect_shell_tx_cmd_impl(const struct shell *shell, size_t argc, char 
 	int long_index = 0;
 	int opt;
 	int sockfd, ret;
-	char tx_data_buf[DECT_TX_CMD_MAX_SEND_DATA_LEN];
+	const char *tx_data = NULL;
 	int tx_data_len = 0;
 	uint32_t target_long_rd_id = 0;
 
@@ -1563,21 +1640,19 @@ static void dect_shell_tx_cmd_impl(const struct shell *shell, size_t argc, char 
 
 	sys_getopt_init();
 
-	memset(tx_data_buf, 0, sizeof(tx_data_buf));
-
 	while ((opt = sys_getopt_long(argc, argv, "d:t:h", long_options_tx, &long_index)) != -1) {
 		switch (opt) {
 		case 'd':
 			tx_data_len = strlen(sys_getopt_optarg) + 1;
 			if (tx_data_len > DECT_TX_CMD_MAX_SEND_DATA_LEN) {
 				dect_l2_shell_error(
-						    "Data length (%d) exceeded the maximum (%d). "
+						    "Data length (%zu) exceeded the maximum (%d). "
 						    "Given data: %s",
 						    tx_data_len, DECT_TX_CMD_MAX_SEND_DATA_LEN,
 						    sys_getopt_optarg);
 				return;
 			}
-			strcpy(tx_data_buf, sys_getopt_optarg);
+			tx_data = sys_getopt_optarg;
 			break;
 		case 't': {
 			target_long_rd_id = (uint32_t)atoll(sys_getopt_optarg);
@@ -1609,6 +1684,10 @@ static void dect_shell_tx_cmd_impl(const struct shell *shell, size_t argc, char 
 		dect_l2_shell_error("Data needs to be given. See usage:");
 		goto show_usage;
 	}
+	if (!tx_data) {
+		dect_l2_shell_error("Data needs to be given. See usage:");
+		goto show_usage;
+	}
 
 	ret = dect_shell_tx_rx_cmd_setup_socket(&sockfd, &dst);
 	if (ret < 0) {
@@ -1620,8 +1699,11 @@ static void dect_shell_tx_cmd_impl(const struct shell *shell, size_t argc, char 
 	target_long_rd_id = htonl(target_long_rd_id);
 	memcpy(&dst.sll_addr, &target_long_rd_id, sizeof(target_long_rd_id));
 	dst.sll_halen = sizeof(uint32_t);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	dst.sll_protocol = htons(CONFIG_DECT_L2_SHELL_CVG_RAW_EP);
+#endif
 
-	ret = zsock_sendto(sockfd, tx_data_buf, tx_data_len, 0, (const struct sockaddr *)&dst,
+	ret = zsock_sendto(sockfd, tx_data, tx_data_len, 0, (const struct sockaddr *)&dst,
 		     sizeof(struct sockaddr_ll));
 	if (ret < 0) {
 		dect_l2_shell_error("Unable to send data: %s", strerror(errno));
@@ -1670,8 +1752,6 @@ static void dect_shell_rx_thread_handler(void)
 			       errno);
 			break;
 		}
-		rx_data_buf[recv_len] = '\0';
-
 		/* Get source from ll addr */
 		uint32_t src_long_rd_id = 0;
 
@@ -1680,7 +1760,7 @@ static void dect_shell_rx_thread_handler(void)
 		dect_l2_shell_print(
 				    "Received data (len %d, src long RD ID %u):", recv_len,
 				    src_long_rd_id);
-		dect_l2_shell_print("  %s", rx_data_buf);
+		dect_l2_shell_print("  %.*s", recv_len, rx_data_buf);
 	}
 }
 
@@ -1910,6 +1990,23 @@ static char *dect_common_utils_settings_region_to_string(enum dect_settings_regi
 	}
 }
 
+static const char *dect_settings_performance_profile_to_string(
+	enum dect_settings_performance_profile profile)
+{
+	switch (profile) {
+	case DECT_SETTINGS_PROFILE_CUSTOM:
+		return "custom";
+	case DECT_SETTINGS_PROFILE_POWER:
+		return "power";
+	case DECT_SETTINGS_PROFILE_BALANCED:
+		return "balanced";
+	case DECT_SETTINGS_PROFILE_THROUGHPUT:
+		return "throughput";
+	default:
+		return "Unknown";
+	}
+}
+
 static char *
 dect_common_utils_settings_write_scope_to_string(enum dect_settings_cmd_params_write_scope scope)
 {
@@ -1925,7 +2022,7 @@ dect_common_utils_settings_write_scope_to_string(enum dect_settings_cmd_params_w
 	case DECT_SETTINGS_WRITE_SCOPE_IDENTITIES:
 		return "identities";
 	case DECT_SETTINGS_WRITE_SCOPE_TX:
-		return "tx";
+		return "tx/performance_profile";
 	case DECT_SETTINGS_WRITE_SCOPE_POWER_SAVE:
 		return "power_save";
 	case DECT_SETTINGS_WRITE_SCOPE_BAND_NBR:
@@ -1944,8 +2041,30 @@ dect_common_utils_settings_write_scope_to_string(enum dect_settings_cmd_params_w
 		return "security_configuration";
 	case DECT_SETTINGS_WRITE_SCOPE_DLC:
 		return "dlc";
+	case DECT_SETTINGS_WRITE_SCOPE_MESH:
+		return "mesh";
+	case DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION:
+		return "rach_configuration";
 	default:
 		return "Unknown";
+	}
+}
+
+static void settings_write_failure_print(int error, uint16_t failed)
+{
+	dect_l2_shell_error("Cannot write new settings: %d (failure scope bitmap: 0x%04x)",
+			    error, failed);
+	if (failed == DECT_SETTINGS_WRITE_SCOPE_ALL) {
+		dect_l2_shell_error("  Failed setting scope: all");
+		return;
+	}
+	for (int bit = 0; bit < 16; bit++) {
+		if (failed & BIT(bit)) {
+			const char *name =
+				dect_common_utils_settings_write_scope_to_string(BIT(bit));
+
+			dect_l2_shell_error("  Failed setting scope: %s", name);
+		}
 	}
 }
 
@@ -2061,14 +2180,34 @@ static void dect_shell_sett_cmd_print(struct dect_settings *dect_sett)
 			    dect_sett->band_nbr);
 	dect_l2_shell_print("  Auto activate:                        %s",
 			    dect_sett->auto_start.activate ? "on" : "off");
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+	dect_l2_shell_print("  Mesh:                                 %s",
+			    dect_sett->mesh.enabled ? "on" : "off");
+#endif
 	dect_l2_shell_print("  Device type:                          %s",
-			    (dect_sett->device_type & DECT_DEVICE_TYPE_FT) ? "FT" : "PT");
+			    dect_sett->device_type == (DECT_DEVICE_TYPE_PT | DECT_DEVICE_TYPE_FT) ?
+			    "PT-FT" : (dect_sett->device_type & DECT_DEVICE_TYPE_FT) ? "FT" : "PT");
 	dect_l2_shell_print("  Max TX power:                         %d dBm",
 			    dect_sett->tx.max_power_dbm);
 	dect_l2_shell_print("  Max MCS:                              %d",
 			    dect_sett->tx.max_mcs);
 	dect_l2_shell_print("  Power save:                           %s",
 			    dect_sett->power_save ? "on" : "off");
+	dect_l2_shell_print("  Performance profile:                  %s",
+			    dect_settings_performance_profile_to_string(
+				    dect_sett->performance_profile));
+	dect_l2_shell_print("  RACH start subslot:                   %u",
+			    dect_sett->rach.start_subslot);
+	dect_l2_shell_print("  RACH resource length:                 %u slots",
+			    dect_sett->rach.length_slots);
+	dect_l2_shell_print("  RACH maximum packet length:           %u slots",
+			    dect_sett->rach.max_transmission_length_slots);
+	dect_l2_shell_print("  RACH contention window:               %u/%u",
+			    dect_sett->rach.cw_min_sig, dect_sett->rach.cw_max_sig);
+	dect_l2_shell_print("  RACH repetition:                      %u frames",
+			    dect_sett->rach.repetition);
+	dect_l2_shell_print("  RACH fill:                            %u%%",
+			    dect_sett->rach.fill_percentage);
 
 	dect_l2_shell_print("Common RSSI scanning settings:");
 	dect_l2_shell_print("  ch access: RSSI scan (msecs) per ch:  %d",
@@ -2238,6 +2377,18 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 			newsettings.cmd_params.reset_to_driver_defaults = true;
 			break;
 		}
+		case DECT_SHELL_SETT_CMD_MESH: {
+			if (!strcmp(sys_getopt_optarg, "on")) {
+				newsettings.mesh.enabled = true;
+			} else if (!strcmp(sys_getopt_optarg, "off")) {
+				newsettings.mesh.enabled = false;
+			} else {
+				dect_l2_shell_error("Invalid mesh value: %s", sys_getopt_optarg);
+				return;
+			}
+			newsettings.cmd_params.write_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_MESH;
+			break;
+		}
 		case 'n': {
 			tmp_value = shell_strtoull(sys_getopt_optarg, 10, &ret);
 			if (ret || tmp_value > UINT32_MAX ||
@@ -2271,7 +2422,8 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 		}
 		case 'b': {
 			tmp_value = atoi(sys_getopt_optarg);
-			if (tmp_value == 1 || tmp_value == 2 || tmp_value == 4 || tmp_value == 9 ||
+			if ((IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE) && tmp_value == 32) ||
+			    tmp_value == 1 || tmp_value == 2 || tmp_value == 4 || tmp_value == 9 ||
 			    tmp_value == 22) {
 				newsettings.band_nbr = tmp_value;
 				newsettings.cmd_params.write_scope_bitmap |=
@@ -2330,6 +2482,9 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 				newsettings.device_type = DECT_DEVICE_TYPE_FT;
 			} else if (!strcmp(sys_getopt_optarg, "PT")) {
 				newsettings.device_type = DECT_DEVICE_TYPE_PT;
+			} else if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE) &&
+				   !strcmp(sys_getopt_optarg, "PT-FT")) {
+				newsettings.device_type = DECT_DEVICE_TYPE_PT | DECT_DEVICE_TYPE_FT;
 			} else {
 				dect_l2_shell_error("Invalid device type: %s",
 						    sys_getopt_optarg);
@@ -2537,6 +2692,97 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 				DECT_SETTINGS_WRITE_SCOPE_POWER_SAVE;
 			break;
 		}
+		case DECT_SHELL_SETT_CMD_PERFORMANCE_PROFILE: {
+			if (!strcmp(sys_getopt_optarg, "custom")) {
+				newsettings.performance_profile = DECT_SETTINGS_PROFILE_CUSTOM;
+			} else if (!strcmp(sys_getopt_optarg, "power")) {
+				newsettings.performance_profile = DECT_SETTINGS_PROFILE_POWER;
+			} else if (!strcmp(sys_getopt_optarg, "balanced")) {
+				newsettings.performance_profile = DECT_SETTINGS_PROFILE_BALANCED;
+			} else if (!strcmp(sys_getopt_optarg, "throughput")) {
+				newsettings.performance_profile = DECT_SETTINGS_PROFILE_THROUGHPUT;
+			} else {
+				dect_l2_shell_error("Invalid performance profile: %s",
+						    sys_getopt_optarg);
+				return;
+			}
+			newsettings.cmd_params.write_scope_bitmap |=
+				DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
+			break;
+		}
+		case DECT_SHELL_SETT_CMD_RACH_START_SUBSLOT:
+		case DECT_SHELL_SETT_CMD_RACH_LENGTH_SLOTS:
+		case DECT_SHELL_SETT_CMD_RACH_MAX_LENGTH_SLOTS:
+		case DECT_SHELL_SETT_CMD_RACH_CW_MIN:
+		case DECT_SHELL_SETT_CMD_RACH_CW_MAX:
+		case DECT_SHELL_SETT_CMD_RACH_REPETITION:
+		case DECT_SHELL_SETT_CMD_RACH_FILL_PERCENTAGE: {
+			tmp_value = shell_strtoul(sys_getopt_optarg, 10, &ret);
+			if (ret) {
+				dect_l2_shell_error("Invalid RACH setting: %s", sys_getopt_optarg);
+				return;
+			}
+			switch (opt) {
+			case DECT_SHELL_SETT_CMD_RACH_START_SUBSLOT:
+				if (tmp_value >= 48 || tmp_value % 2) {
+					dect_l2_shell_error("RACH start subslot must be even "
+							    "and in 0-46");
+					return;
+				}
+				newsettings.rach.start_subslot = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_LENGTH_SLOTS:
+				if (!tmp_value || tmp_value > 24) {
+					dect_l2_shell_error("RACH length must be in 1-24 slots");
+					return;
+				}
+				newsettings.rach.length_slots = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_MAX_LENGTH_SLOTS:
+				if (!tmp_value || tmp_value > 24) {
+					dect_l2_shell_error("RACH maximum length must be in "
+							    "1-24 slots");
+					return;
+				}
+				newsettings.rach.max_transmission_length_slots = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_CW_MIN:
+				if (tmp_value > 7) {
+					dect_l2_shell_error("RACH minimum contention window "
+							    "must be in 0-7");
+					return;
+				}
+				newsettings.rach.cw_min_sig = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_CW_MAX:
+				if (tmp_value > 7) {
+					dect_l2_shell_error("RACH maximum contention window "
+							    "must be in 0-7");
+					return;
+				}
+				newsettings.rach.cw_max_sig = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_REPETITION:
+				if (!tmp_value || tmp_value > UINT8_MAX) {
+					dect_l2_shell_error("RACH repetition must be in "
+							    "1-255 frames");
+					return;
+				}
+				newsettings.rach.repetition = (uint8_t)tmp_value;
+				break;
+			case DECT_SHELL_SETT_CMD_RACH_FILL_PERCENTAGE:
+				if (!tmp_value || tmp_value > 100) {
+					dect_l2_shell_error("RACH fill percentage must be "
+							    "in 1-100");
+					return;
+				}
+				newsettings.rach.fill_percentage = (uint8_t)tmp_value;
+				break;
+			}
+			newsettings.cmd_params.write_scope_bitmap |=
+				DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION;
+			break;
+		}
 		case DECT_SHELL_SETT_CMD_MAX_MCS: {
 			tmp_value = shell_strtoul(sys_getopt_optarg, 10, &ret);
 			if (ret || tmp_value > 4) {
@@ -2603,7 +2849,8 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 		case DECT_SHELL_SETT_CMD_DLC_DISCARD_RELEASE_ASSOC_COUNT: {
 			tmp_value = shell_strtoul(sys_getopt_optarg, 10, &ret);
 			if (ret || tmp_value > DECT_DLC_DISCARD_TIMER_RELEASE_ASSOC_RUNTIME_MAX) {
-#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING)
+#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING) || \
+	defined(CONFIG_DECT_PHY_MAC_SAMPLE)
 				dect_l2_shell_error(
 					"Invalid dlc_discard_release_assoc_count value: %s "
 					"(valid: 0..%u; 0 = disabled)",
@@ -2664,12 +2911,8 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 		       sizeof(newsettings));
 	if (ret) {
 		if (newsettings.cmd_params.failure_scope_bitmap_out) {
-			dect_l2_shell_error(
-				"Cannot write new settings: %d "
-				"(failure scope bitmap: 0x%04x = %s)",
-				ret, newsettings.cmd_params.failure_scope_bitmap_out,
-				dect_common_utils_settings_write_scope_to_string(
-					newsettings.cmd_params.failure_scope_bitmap_out));
+			settings_write_failure_print(ret,
+				newsettings.cmd_params.failure_scope_bitmap_out);
 		} else {
 			dect_l2_shell_error(
 				"Cannot write new settings: %d "
@@ -2685,6 +2928,7 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 show_usage:
 	/* Split into many because of limited size of CONFIG_DESH_PRINT_BUFFER_SIZE */
 	dect_l2_shell_print("%s", dect_shell_sett_common_usage_str);
+	dect_l2_shell_print("%s", dect_shell_sett_profile_usage_str);
 	dect_l2_shell_print("%s", dect_shell_sett_auto_start_usage_str);
 	dect_l2_shell_print("%s", dect_shell_sett_rssi_scan_usage_str);
 	dect_l2_shell_print("%s", dect_shell_sett_association_usage_str);
@@ -3029,6 +3273,84 @@ static void print_cellular_info(void)
 }
 #endif /* CONFIG_MODEM_CELLULAR */
 
+static void dect_shell_mesh_status_print(const struct dect_mesh_status *mesh)
+{
+	if (!mesh->supported) {
+		return;
+	}
+	dect_l2_shell_print("  Mesh:");
+	dect_l2_shell_print("    Connection requested:       %s",
+			    mesh->connection_requested ? "yes" : "no");
+	dect_l2_shell_print("    Management:                 %s",
+			    !mesh->enabled ? "stopped" :
+			    (mesh->automatic ? "automatic" : "manual"));
+	dect_l2_shell_print("    Route Info:                 %s",
+			    mesh->route_info_enabled ? "enabled" : "disabled");
+	dect_l2_shell_print("    Local cluster:              %s",
+			    mesh->cluster_owned ? "Mesh-managed" : "not Mesh-managed");
+	dect_l2_shell_print("    Upstream:                   %s",
+			    !mesh->enabled ? "stopped" :
+			    (mesh->reachable ? (mesh->route_cost ? "reachable" : "root") :
+			     "no usable route"));
+	if (mesh->target_parent_long_rd_id) {
+		dect_l2_shell_print("    Target parent long RD ID:   %u",
+				    mesh->target_parent_long_rd_id);
+	} else {
+		dect_l2_shell_print("    Target parent:              any eligible");
+	}
+	if (mesh->enabled && mesh->attempting_parent_long_rd_id) {
+		dect_l2_shell_print("    Selected parent long RD ID: %u",
+				    mesh->attempting_parent_long_rd_id);
+	}
+	if (mesh->enabled && mesh->sink_long_rd_id) {
+		dect_l2_shell_print("    Sink long RD ID:            %u", mesh->sink_long_rd_id);
+	}
+	if (mesh->reachable) {
+		dect_l2_shell_print("    Route cost:                 %u hops", mesh->route_cost);
+	}
+	if (mesh->scan_pending) {
+		dect_l2_shell_print("    Discovery:                  channel %u (%u ms)",
+				    mesh->scan_channel, mesh->scan_duration_ms);
+	} else {
+		dect_l2_shell_print("    Discovery:                  %s",
+				    !mesh->enabled ? "stopped" :
+				    (mesh->reachable ? "idle" : "waiting"));
+	}
+	if (mesh->enabled) {
+		dect_l2_shell_print("    Discovery scope:            %s",
+				    mesh->auto_band ? "configured band" : "explicit channels");
+	}
+	dect_l2_shell_print("    Scans scheduled/completed:  %u/%u",
+			    mesh->scans_scheduled, mesh->scans_completed);
+	dect_l2_shell_print("    Last scan status:           %d", mesh->scan_status);
+	dect_l2_shell_print("    Recovery:                   %s",
+			    mesh->recovery == DECT_MESH_RECOVERY_IDLE ? "idle" :
+			    (mesh->recovery == DECT_MESH_RECOVERY_DISCOVERY ?
+			     "local cluster paused" : "restoring local cluster"));
+	if (mesh->recovery == DECT_MESH_RECOVERY_DISCOVERY) {
+		dect_l2_shell_print("    Discovery pause remaining:  %u ms",
+				    mesh->recovery_remaining_ms);
+	}
+}
+
+static void dect_shell_rd_id_status_print(const struct dect_rd_id_conflict_status *rd_id)
+{
+	if (!rd_id->supported) {
+		return;
+	}
+	dect_l2_shell_print("  RD ID conflicts:");
+	dect_l2_shell_print("    Long RD ID detections:      %u", rd_id->long_rd_id_conflicts);
+	if (rd_id->long_rd_id_conflicts) {
+		dect_l2_shell_print("    Last long RD ID conflict:   "
+				    "long RD ID %u, short RD ID %u, channel %u",
+				    rd_id->last_long_rd_id, rd_id->last_short_rd_id,
+				    rd_id->last_channel);
+	}
+	dect_l2_shell_print("    Short RD ID detections:     %u", rd_id->short_rd_id_conflicts);
+	dect_l2_shell_print("    Short RD ID regenerations:  %u",
+			    rd_id->short_rd_id_regenerations);
+}
+
 static void dect_shell_status_cmd_print(struct dect_status_info *dect_status)
 {
 	dect_l2_shell_print("DECT NR+ status:");
@@ -3044,6 +3366,8 @@ static void dect_shell_status_cmd_print(struct dect_status_info *dect_status)
 	}
 	dect_l2_shell_print("  Network beacon running:       %s",
 			    dect_status->nw_beacon_running ? "yes" : "no");
+	dect_shell_mesh_status_print(&dect_status->mesh);
+	dect_shell_rd_id_status_print(&dect_status->rd_id);
 	if (dect_status->parent_count || dect_status->child_count) {
 		dect_l2_shell_print("  Associations:");
 	}
@@ -3113,6 +3437,38 @@ static void dect_shell_status_cmd_print(struct dect_status_info *dect_status)
 	} else {
 		dect_l2_shell_print(
 				    "    Border router global IPv6 address: not set");
+	}
+#endif
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	dect_l2_shell_print(
+		"  CVG: HC enabled=%d hc_ready=%d cdd_fallback=%d cdd_dns=%u cdd_asn=%u",
+		dect_status->cvg.hc_enabled, dect_status->cvg.hc_ready,
+		dect_status->cvg.cdd_fallback, dect_status->cvg.cdd_dns_count,
+		dect_status->cvg.cdd_profile_asn);
+	if (dect_status->cvg.cdd_6lo_gua.present || dect_status->cvg.cdd_6lo_ula.present ||
+	    dect_status->cvg.cdd_6lo_ll.present) {
+		char addr[NET_IPV6_ADDR_LEN];
+
+		dect_l2_shell_print("  CDD 6Lo (last applied):");
+
+		if (dect_status->cvg.cdd_6lo_gua.present) {
+			net_addr_ntop(AF_INET6, &dect_status->cvg.cdd_6lo_gua.prefix, addr,
+				      sizeof(addr));
+			dect_l2_shell_print("    GUA cid=%u %s/64",
+					    dect_status->cvg.cdd_6lo_gua.context_id, addr);
+		}
+		if (dect_status->cvg.cdd_6lo_ula.present) {
+			net_addr_ntop(AF_INET6, &dect_status->cvg.cdd_6lo_ula.prefix, addr,
+				      sizeof(addr));
+			dect_l2_shell_print("    ULA cid=%u %s/64",
+					    dect_status->cvg.cdd_6lo_ula.context_id, addr);
+		}
+		if (dect_status->cvg.cdd_6lo_ll.present) {
+			net_addr_ntop(AF_INET6, &dect_status->cvg.cdd_6lo_ll.prefix, addr,
+				      sizeof(addr));
+			dect_l2_shell_print("    LL cid=%u %s/64",
+					    dect_status->cvg.cdd_6lo_ll.context_id, addr);
+		}
 	}
 #endif
 #if defined(CONFIG_MODEM_CELLULAR)
@@ -3569,7 +3925,7 @@ SHELL_SUBCMD_ADD(
 SHELL_SUBCMD_ADD((dect), sett, &dect_commands,
 		 "Set and read common dect settings\n"
 		 "[-h, --help] : Print out the help for the scan command.\n",
-		 dect_shell_sett_cmd, 1, 19);
+		 dect_shell_sett_cmd, 1, 32);
 
 SHELL_CMD_REGISTER(dect, &dect_commands, "DECT NR+ commands", NULL);
 
@@ -3589,14 +3945,16 @@ int dect_net_l2_shell_init(const struct dect_net_lib_shell_print_fns *print_fns)
 static int dect_shell_init(void)
 {
 	dect_shell_rx_sockfd = -1;
-	context.iface = net_if_get_by_index(net_if_get_by_name(CONFIG_DECT_MDM_DEVICE_NAME));
+	context.iface = net_if_get_by_index(net_if_get_by_name(DECT_SHELL_NET_IF_NAME));
 	if (!context.iface) {
-		printk("Interface %s not found - continue\n", CONFIG_DECT_MDM_DEVICE_NAME);
+		printk("Interface %s not found - continue\n", DECT_SHELL_NET_IF_NAME);
 	}
-	context.shell = shell_backend_uart_get_ptr();
-	if (!context.shell) {
-		printk("Failed to get shell backend - continue\n");
-	}
+	/*
+	 * Do not store the UART shell for async net_mgmt events: shell_print() from
+	 * net_mgmt erases the active prompt/input and can wedge the shell (see
+	 * z_shell_print in shell.c). Interactive commands call set_shell() locally.
+	 */
+	context.shell = NULL;
 
 	net_mgmt_init_event_callback(&dect_shell_mgmt_cb, dect_shell_net_mgmt_event_handler,
 				     DECT_SHELL_MGMT_EVENTS);
