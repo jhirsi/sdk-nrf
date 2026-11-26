@@ -39,6 +39,9 @@ struct dect_phy_rf_tool_tx_metrics {
 	uint32_t tx_op_in_mdm_lbt_failure_count;
 	uint32_t tx_total_mdm_operations;
 	int64_t tx_last_tx_scheduled_frame_time_mdm_ticks;
+
+	/* Indexed by carrier list entry */
+	uint32_t tx_carrier_mdm_failure_count[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX];
 };
 struct dect_phy_rf_tool_rx_metrics {
 	uint64_t last_pcc_stf_time;
@@ -75,7 +78,18 @@ struct dect_phy_rf_tool_rx_metrics {
 	int32_t rx_snr_avg_q3; /* Q3 fixed-point SNR average (value * 8), in 1/4 dB units */
 	bool rx_snr_avg_initialized;
 	uint8_t rx_latest_mcs;
+
+	/* Indexed by carrier list entry */
+	uint32_t rx_carrier_pkt_count[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX];
+	uint32_t rx_carrier_crc_error_count[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX];
+	uint32_t rx_carrier_mdm_failure_count[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX];
 };
+
+#define DECT_PHY_RF_TOOL_RX_HANDLE_COUNT                                                           \
+	(DECT_PHY_RF_TOOL_RX_HANDLE_END - DECT_PHY_RF_TOOL_RX_HANDLE_START + 1)
+#define DECT_PHY_RF_TOOL_TX_HANDLE_COUNT                                                           \
+	(DECT_PHY_RF_TOOL_TX_HANDLE_END - DECT_PHY_RF_TOOL_TX_HANDLE_START + 1)
+#define DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE 0xFF
 
 struct dect_phy_rf_tool_scheduler_rx_data {
 	struct nrf_modem_dect_phy_rx_params rx_op;
@@ -96,6 +110,18 @@ static struct dect_phy_rf_tool_tool_data {
 	uint32_t frame_count_for_synch_rx_restart;
 	uint16_t frame_len_subslots;
 	uint64_t frame_len_mdmticks;
+
+	/* Start of frame 0 of the timing peer: carrier list index 0.
+	 * Set again for each interval. With find_rx_sync, derived from the sync PCC.
+	 */
+	uint64_t hop_epoch_frame_time;
+	bool hop_epoch_set;
+
+	/* Carrier list entry of each RX handle sent to modem */
+	uint8_t rx_handle_carrier_index[DECT_PHY_RF_TOOL_RX_HANDLE_COUNT];
+
+	/* Carrier list entry of each TX handle sent to modem */
+	uint8_t tx_handle_carrier_index[DECT_PHY_RF_TOOL_TX_HANDLE_COUNT];
 
 	atomic_t on_going; /* Atomic: accessed from ISR and thread */
 
@@ -157,6 +183,84 @@ static inline int16_t dect_phy_rf_tool_iir_lpf_value_get(int32_t avg_q)
 }
 
 /**************************************************************************************************/
+
+/* Returns the carrier list entry for an operation starting at op_time on air,
+ * or -1 if not hopping.
+ *
+ * The entry is the index of the frame of the timing peer (the side without find_rx_sync)
+ * that op_time falls in. Both peers then use the same carrier for the same air time,
+ * even though the frames of the synced side are offset from the frames of the timing peer.
+ */
+static int dect_phy_rf_tool_carrier_index_get(uint64_t op_time)
+{
+	struct dect_phy_rf_tool_params *cmd_params = &(rf_tool_data.cmd_params);
+	int64_t frame_len = rf_tool_data.frame_len_mdmticks;
+	int64_t diff;
+	int64_t frame_index;
+	int64_t carrier_index;
+
+	if (cmd_params->carrier_count == 0 || !rf_tool_data.hop_epoch_set || frame_len <= 0) {
+		return -1;
+	}
+
+	/* Operations start on subslot boundaries. Half a subslot margin covers
+	 * the jitter of an epoch derived from a received STF.
+	 */
+	diff = (int64_t)(op_time - rf_tool_data.hop_epoch_frame_time) +
+	       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS / 2;
+	frame_index = diff / frame_len;
+	if (diff < 0 && (diff % frame_len) != 0) {
+		frame_index--;
+	}
+	carrier_index = frame_index % cmd_params->carrier_count;
+	if (carrier_index < 0) {
+		carrier_index += cmd_params->carrier_count;
+	}
+
+	return (int)carrier_index;
+}
+
+static uint16_t dect_phy_rf_tool_carrier_get(uint64_t op_start_time)
+{
+	int carrier_index = dect_phy_rf_tool_carrier_index_get(op_start_time);
+
+	if (carrier_index < 0) {
+		return rf_tool_data.cmd_params.channel;
+	}
+
+	return rf_tool_data.cmd_params.carriers[carrier_index];
+}
+
+/* Returns the carrier list entry used by the RX operation with the given handle */
+static uint8_t dect_phy_rf_tool_rx_handle_carrier_index_get(uint32_t handle)
+{
+	if (rf_tool_data.cmd_params.carrier_count == 0) {
+		return DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE;
+	}
+	if (handle == DECT_PHY_RF_TOOL_SYNCH_WAIT_RX_HANDLE) {
+		/* Sync RX is on the first carrier */
+		return 0;
+	}
+	if (DECT_PHY_RF_TOOL_RX_HANDLE_IN_RANGE(handle)) {
+		return rf_tool_data.rx_handle_carrier_index[handle -
+							    DECT_PHY_RF_TOOL_RX_HANDLE_START];
+	}
+
+	return DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE;
+}
+
+/* Returns the carrier list entry used by the TX operation with the given handle */
+static uint8_t dect_phy_rf_tool_tx_handle_carrier_index_get(uint32_t handle)
+{
+	if (rf_tool_data.cmd_params.carrier_count == 0 ||
+	    !DECT_PHY_RF_TOOL_TX_HANDLE_IN_RANGE(handle)) {
+		return DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE;
+	}
+
+	return rf_tool_data.tx_handle_carrier_index[handle - DECT_PHY_RF_TOOL_TX_HANDLE_START];
+}
+
+/**************************************************************************************************/
 static int dect_phy_rf_tool_msgq_data_op_add(uint16_t event_id, const void *data, size_t data_size);
 static int dect_phy_rf_tool_msgq_non_data_op_add(uint16_t event_id);
 
@@ -205,7 +309,14 @@ static void dect_phy_rf_tool_mdm_op_complete_cb(
 					rf_tool_data.scheduler_tx_data.tx_data_len;
 				rf_tool_data.tx_metrics.tx_total_mdm_operations++;
 			} else {
+				uint8_t carrier_index =
+					dect_phy_rf_tool_tx_handle_carrier_index_get(evt->handle);
+
 				rf_tool_data.tx_metrics.tx_op_in_mdm_failure_count++;
+				if (carrier_index < rf_tool_data.cmd_params.carrier_count) {
+					rf_tool_data.tx_metrics
+						.tx_carrier_mdm_failure_count[carrier_index]++;
+				}
 			}
 			if (evt->err == NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY) {
 				rf_tool_data.tx_metrics.tx_op_in_mdm_lbt_failure_count++;
@@ -216,7 +327,14 @@ static void dect_phy_rf_tool_mdm_op_complete_cb(
 			if (evt->err == NRF_MODEM_DECT_PHY_SUCCESS) {
 				rf_tool_data.rx_metrics.rx_total_mdm_ok_operations++;
 			} else {
+				uint8_t carrier_index =
+					dect_phy_rf_tool_rx_handle_carrier_index_get(evt->handle);
+
 				rf_tool_data.rx_metrics.rx_op_in_mdm_failure_count++;
+				if (carrier_index < rf_tool_data.cmd_params.carrier_count) {
+					rf_tool_data.rx_metrics
+						.rx_carrier_mdm_failure_count[carrier_index]++;
+				}
 			}
 		}
 
@@ -306,6 +424,21 @@ static void dect_phy_rf_tool_mdm_pcc_cb(const struct nrf_modem_dect_phy_pcc_even
 						atomic_set(
 							&rf_tool_data.rx_metrics.rx_wait_for_synch,
 							0);
+						/* Sync RX is on carrier list index 0. The PCC
+						 * is from a TX of the timing peer: on rx_tx,
+						 * the peer has the same frame structure.
+						 */
+						uint8_t peer_tx_offset =
+							(cmd_params->mode ==
+							 DECT_PHY_RF_TOOL_MODE_RX_TX)
+								? cmd_params->tx_frame_start_offset
+								: cmd_params->rx_frame_start_offset;
+
+						rf_tool_data.hop_epoch_frame_time =
+							evt->stf_start_time -
+							peer_tx_offset *
+							DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+						rf_tool_data.hop_epoch_set = true;
 						/* Queue event only for scheduling operations
 						 * (needs thread context)
 						 */
@@ -323,10 +456,12 @@ static void dect_phy_rf_tool_mdm_pcc_cb(const struct nrf_modem_dect_phy_pcc_even
 					int frame_count = 0;
 
 					if (evt->stf_start_time >= last_stf) {
-						int n = (evt->stf_start_time - last_stf) /
-							rf_tool_data.frame_len_mdmticks - 1;
+						/* Round to the nearest frame: STF times jitter */
+						uint64_t len = rf_tool_data.frame_len_mdmticks;
+						uint64_t diff = evt->stf_start_time - last_stf;
+						int64_t n = (int64_t)((diff + len / 2) / len) - 1;
 
-						frame_count = (n < 0) ? 0 : n;
+						frame_count = (n < 0) ? 0 : (int)n;
 					}
 					rf_tool_data.frame_count_for_synch_rx_restart = frame_count;
 				}
@@ -365,15 +500,25 @@ static void dect_phy_rf_tool_mdm_pcc_crc_failure_cb(
 {
 	/* Update metrics immediately in ISR context (no need to queue for this) */
 	if (atomic_get(&rf_tool_data.on_going)) {
+		uint8_t carrier_index = dect_phy_rf_tool_rx_handle_carrier_index_get(evt->handle);
+
 		rf_tool_data.rx_metrics.rx_pcc_crc_error_count++;
+		if (carrier_index < rf_tool_data.cmd_params.carrier_count) {
+			rf_tool_data.rx_metrics.rx_carrier_crc_error_count[carrier_index]++;
+		}
 	}
 }
 
 static void dect_phy_rf_tool_mdm_pdc_cb(const struct nrf_modem_dect_phy_pdc_event *evt,
 	uint64_t *time)
 {
+	uint8_t carrier_index = dect_phy_rf_tool_rx_handle_carrier_index_get(evt->handle);
+
 	rf_tool_data.rx_metrics.rx_total_data_amount += evt->len;
 	atomic_inc(&rf_tool_data.rx_metrics.rx_total_pkt_count);
+	if (carrier_index < rf_tool_data.cmd_params.carrier_count) {
+		rf_tool_data.rx_metrics.rx_carrier_pkt_count[carrier_index]++;
+	}
 }
 
 static void dect_phy_rf_tool_mdm_pdc_crc_failure_cb(
@@ -382,7 +527,12 @@ static void dect_phy_rf_tool_mdm_pdc_crc_failure_cb(
 {
 	/* Update metrics immediately in ISR context (no need to queue for this) */
 	if (atomic_get(&rf_tool_data.on_going)) {
+		uint8_t carrier_index = dect_phy_rf_tool_rx_handle_carrier_index_get(evt->handle);
+
 		rf_tool_data.rx_metrics.rx_pdc_crc_error_count++;
+		if (carrier_index < rf_tool_data.cmd_params.carrier_count) {
+			rf_tool_data.rx_metrics.rx_carrier_crc_error_count[carrier_index]++;
+		}
 	}
 }
 
@@ -494,6 +644,20 @@ void dect_phy_rf_tool_print_results(void)
 		} else {
 			desh_print("  - TX: operation count failed due to LBT BUSY:  %d",
 				rf_tool_data.tx_metrics.tx_op_in_mdm_lbt_failure_count);
+		}
+		if (cmd_params->carrier_count > 0 &&
+		    rf_tool_data.tx_metrics.tx_op_in_mdm_failure_count) {
+			desh_error("  - TX per carrier with failures "
+				   "(entry: carrier: mdm op failures):");
+			for (int i = 0; i < cmd_params->carrier_count; i++) {
+				uint32_t mdm_fails =
+					rf_tool_data.tx_metrics.tx_carrier_mdm_failure_count[i];
+
+				if (mdm_fails > 0) {
+					desh_error("      %2d: %4d: %u", i, cmd_params->carriers[i],
+						   mdm_fails);
+				}
+			}
 		}
 	}
 
@@ -613,6 +777,28 @@ void dect_phy_rf_tool_print_results(void)
 		}
 		desh_print("  - RX latest MCS:                               %d",
 			   rf_tool_data.rx_metrics.rx_latest_mcs);
+
+		if (cmd_params->carrier_count > 0) {
+			desh_print("  - RX per carrier "
+				   "(entry: carrier: packets, CRC errors, mdm op failures):");
+			for (int i = 0; i < cmd_params->carrier_count; i++) {
+				uint32_t pkts = rf_tool_data.rx_metrics.rx_carrier_pkt_count[i];
+				uint32_t crc_errs =
+					rf_tool_data.rx_metrics.rx_carrier_crc_error_count[i];
+				uint32_t mdm_fails =
+					rf_tool_data.rx_metrics.rx_carrier_mdm_failure_count[i];
+
+				if (pkts == 0 || crc_errs > 0 || mdm_fails > 0) {
+					desh_error("      %2d: %4d: %u, %u, %u", i,
+						   cmd_params->carriers[i], pkts, crc_errs,
+						   mdm_fails);
+				} else {
+					desh_print("      %2d: %4d: %u, %u, %u", i,
+						   cmd_params->carriers[i], pkts, crc_errs,
+						   mdm_fails);
+				}
+			}
+		}
 	}
 }
 
@@ -926,6 +1112,17 @@ static void dect_phy_rf_tool_phy_init(void)
 static void dect_phy_rf_tool_rx_to_mdm_cb(
 	struct dect_phy_common_op_completed_params *params, uint64_t frame_time)
 {
+	if (DECT_PHY_RF_TOOL_RX_HANDLE_IN_RANGE(params->handle)) {
+		int carrier_index = dect_phy_rf_tool_carrier_index_get(
+			frame_time + rf_tool_data.cmd_params.rx_frame_start_offset *
+					     DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+
+		rf_tool_data.rx_handle_carrier_index[params->handle -
+						     DECT_PHY_RF_TOOL_RX_HANDLE_START] =
+			(carrier_index < 0) ? DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE
+					    : (uint8_t)carrier_index;
+	}
+
 	if (params->status == NRF_MODEM_DECT_PHY_SUCCESS) {
 		if (rf_tool_data.rx_metrics.rx_op_to_mdm_ok_count == 0) {
 			rf_tool_data.rx_metrics.first_rx_mdm_op_frame_time = frame_time;
@@ -943,6 +1140,17 @@ static void dect_phy_rf_tool_rx_to_mdm_cb(
 static void dect_phy_rf_tool_tx_to_mdm_cb(
 	struct dect_phy_common_op_completed_params *params, uint64_t frame_time)
 {
+	if (DECT_PHY_RF_TOOL_TX_HANDLE_IN_RANGE(params->handle)) {
+		int carrier_index = dect_phy_rf_tool_carrier_index_get(
+			frame_time + rf_tool_data.cmd_params.tx_frame_start_offset *
+					     DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+
+		rf_tool_data.tx_handle_carrier_index[params->handle -
+						     DECT_PHY_RF_TOOL_TX_HANDLE_START] =
+			(carrier_index < 0) ? DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE
+					    : (uint8_t)carrier_index;
+	}
+
 	if (params->status == NRF_MODEM_DECT_PHY_SUCCESS) {
 		rf_tool_data.tx_metrics.tx_last_tx_scheduled_frame_time_mdm_ticks = frame_time;
 	} else {
@@ -1032,6 +1240,7 @@ static int dect_phy_rf_tool_rx_op_schedule(uint64_t frame_time, uint32_t interva
 	list_item_conf->interval_count_left = cmd_params->frame_repeat_count;
 	list_item_conf->interval_mdm_ticks = interval_mdm_ticks;
 	list_item_conf->channel = cmd_params->channel;
+	list_item_conf->cb_channel_get = dect_phy_rf_tool_carrier_get;
 	list_item_conf->frame_time = frame_time;
 	list_item_conf->frame_length_mdm_ticks = interval_mdm_ticks;
 	list_item_conf->length_slots = 0;
@@ -1122,6 +1331,7 @@ static int dect_phy_rf_tool_tx_op_schedule(uint64_t frame_time, uint32_t interva
 	list_item_conf->interval_mdm_ticks = interval_mdm_ticks;
 
 	list_item_conf->channel = cmd_params->channel;
+	list_item_conf->cb_channel_get = dect_phy_rf_tool_carrier_get;
 	list_item_conf->frame_time = frame_time;
 	list_item_conf->frame_length_mdm_ticks = interval_mdm_ticks;
 	list_item_conf->start_slot = 0;
@@ -1176,6 +1386,11 @@ static int dect_phy_rf_tool_operations_schedule(uint64_t init_frame_start_time)
 			time_now + MS_TO_MODEM_TICKS(200);
 	} else {
 		frame_start_time = init_frame_start_time;
+	}
+
+	if (!rf_tool_data.hop_epoch_set) {
+		rf_tool_data.hop_epoch_frame_time = frame_start_time;
+		rf_tool_data.hop_epoch_set = true;
 	}
 
 	if (cmd_params->mode == DECT_PHY_RF_TOOL_MODE_TX) {
@@ -1256,6 +1471,10 @@ static int dect_phy_rf_tool_start(struct dect_phy_rf_tool_params *params, bool r
 	rf_tool_data.frame_count_for_synch_rx_restart = 0;
 	memset(&rf_tool_data.tx_metrics, 0, sizeof(rf_tool_data.tx_metrics));
 	memset(&rf_tool_data.rx_metrics, 0, sizeof(rf_tool_data.rx_metrics));
+	memset(rf_tool_data.rx_handle_carrier_index, DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE,
+	       sizeof(rf_tool_data.rx_handle_carrier_index));
+	memset(rf_tool_data.tx_handle_carrier_index, DECT_PHY_RF_TOOL_CARRIER_INDEX_NONE,
+	       sizeof(rf_tool_data.tx_handle_carrier_index));
 	atomic_set(&rf_tool_data.rx_metrics.rx_total_pkt_count, 0);
 	atomic_set(&rf_tool_data.rx_metrics.rx_wait_for_synch, 0);
 	rf_tool_data.rx_metrics.rx_rssi_avg_q3 = 0;
@@ -1334,6 +1553,9 @@ static int dect_phy_rf_tool_start(struct dect_phy_rf_tool_params *params, bool r
 		int ret = 0;
 		uint64_t frame_start_time = time_now + MS_TO_MODEM_TICKS(200);
 
+		/* Carrier list index 0 is re-anchored from the next sync PCC */
+		rf_tool_data.hop_epoch_set = false;
+
 		ret = dect_phy_rf_tool_synch_wait_rx_op_schedule(frame_start_time);
 		if (ret) {
 			desh_error("(%s): dect_phy_rf_tool_synch_wait_rx_op_schedule failed: "
@@ -1349,6 +1571,11 @@ static int dect_phy_rf_tool_start(struct dect_phy_rf_tool_params *params, bool r
 		uint64_t next_possible_frame_time = 0;
 
 		if (restart) {
+			/* The restart frame is not on the frame grid of the previous interval.
+			 * Carrier list index 0 starts again from the first frame, and the synced
+			 * peer re-anchors on it from its next sync PCC.
+			 */
+			rf_tool_data.hop_epoch_set = false;
 			next_possible_frame_time = dect_phy_rf_tool_next_frame_time_get(restart);
 		} else {
 			enum nrf_modem_dect_phy_radio_mode radio_mode;
@@ -1474,6 +1701,17 @@ static void dect_phy_rf_tool_start_print(void)
 	desh_print("  Mode:                        %s",
 		   dect_phy_rf_tool_test_mode_string_get(params->mode));
 	desh_print("  Channel:                     %d", params->channel);
+	if (params->carrier_count > 0) {
+		static char carriers_str[DECT_PHY_RF_TOOL_CARRIER_LIST_MAX * 6];
+		int len = 0;
+
+		for (int i = 0; i < params->carrier_count; i++) {
+			len += snprintf(&carriers_str[len], sizeof(carriers_str) - len, "%s%d",
+					(i == 0) ? "" : ",", params->carriers[i]);
+		}
+		desh_print("  Carriers (one per frame):    %d: %s", params->carrier_count,
+			   carriers_str);
+	}
 	desh_print("  Continuous mode:             %s", params->continuous ? "true" : "false");
 	if (params->mode == DECT_PHY_RF_TOOL_MODE_RX_CONTINUOUS) {
 		desh_print("  Find RX Sync:                %s",
