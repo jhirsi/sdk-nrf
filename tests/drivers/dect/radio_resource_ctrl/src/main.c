@@ -1,0 +1,277 @@
+/*
+ * Copyright (c) 2026 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+ */
+
+#include <errno.h>
+#include <zephyr/irq_offload.h>
+#include <zephyr/ztest.h>
+#include <dect_radio_resource_ctrl.h>
+
+static dect_radio_resource_ctrl_token_t tokens[100];
+static size_t token_count;
+static int callback_count;
+static int callback_status;
+static enum dect_radio_resource_ctrl_event last_event;
+static uint32_t last_generation;
+static dect_radio_resource_ctrl_token_t bind_token;
+static int bind_mode;
+static size_t observed_capacity;
+
+static struct dect_radio_resource_ctrl_window window(uint64_t start, uint64_t duration,
+						    uint64_t period)
+{
+	return (struct dect_radio_resource_ctrl_window){
+		.owner = {
+			.role = DECT_RADIO_RESOURCE_CTRL_DRIVER,
+			.link_id = 7,
+			.generation = 9,
+		},
+		.channel = 1665,
+		.start = start,
+		.duration = duration,
+		.period = period,
+	};
+}
+
+static void track(dect_radio_resource_ctrl_token_t token)
+{
+	zassert_true(token_count < ARRAY_SIZE(tokens));
+	tokens[token_count++] = token;
+}
+
+static dect_radio_resource_ctrl_token_t reserve(struct dect_radio_resource_ctrl_window work)
+{
+	dect_radio_resource_ctrl_token_t token;
+
+	zassert_ok(dect_radio_resource_ctrl_reserve(&work, &token));
+	track(token);
+	return token;
+}
+
+static void event(dect_radio_resource_ctrl_token_t token,
+		  const struct dect_radio_resource_ctrl_owner *owner,
+		  enum dect_radio_resource_ctrl_event type, int status, void *context)
+{
+	struct dect_radio_resource_ctrl_status counts;
+
+	/* Reentry proves callbacks do not run under the admission lock. */
+	dect_radio_resource_ctrl_status_get(&counts);
+	callback_count++;
+	callback_status = status;
+	last_event = type;
+	last_generation = owner->generation;
+	zassert_equal(context, &callback_count);
+}
+
+static void after(void *fixture)
+{
+	for (size_t i = token_count; i; i--) {
+		int ret = dect_radio_resource_ctrl_cancel(tokens[i - 1]);
+
+		if (ret == -EINPROGRESS) {
+			zassert_ok(dect_radio_resource_ctrl_complete(tokens[i - 1]));
+		} else {
+			zassert_true(ret == 0 || ret == -ENOENT);
+		}
+	}
+	token_count = 0;
+	struct dect_radio_resource_ctrl_status status;
+
+	dect_radio_resource_ctrl_status_get(&status);
+	zassert_equal(status.operations, 0);
+	zassert_equal(status.reservations, 0);
+	callback_count = 0;
+}
+
+ZTEST(radio_resource_ctrl, test_gcd_conflict_and_overflow)
+{
+	dect_radio_resource_ctrl_token_t token;
+	struct dect_radio_resource_ctrl_window candidate = window(13, 1, 21);
+
+	reserve(window(10, 1, 15));
+	zassert_equal(dect_radio_resource_ctrl_reserve(&candidate, &token), -EBUSY);
+	candidate = window(11, 1, 15);
+	zassert_ok(dect_radio_resource_ctrl_reserve(&candidate, &token));
+	track(token);
+	candidate = window(UINT64_MAX - 2, 4, 0);
+	zassert_equal(dect_radio_resource_ctrl_reserve(&candidate, &token), -EINVAL);
+	candidate = window(0, 1, 0);
+	candidate.before = 1;
+	zassert_equal(dect_radio_resource_ctrl_reserve(&candidate, &token), -EINVAL);
+}
+
+ZTEST(radio_resource_ctrl, test_cancel_retains_exact_airtime_and_stale_handle)
+{
+	struct dect_radio_resource_ctrl_window operation = window(100, 20, 0);
+	dect_radio_resource_ctrl_token_t token;
+	uint32_t handle;
+
+	zassert_ok(dect_radio_resource_ctrl_admit(&operation, event, &callback_count,
+						 &token, &handle));
+	track(token);
+	zassert_ok(dect_radio_resource_ctrl_commit(token, 10, operation.channel));
+	zassert_equal(dect_radio_resource_ctrl_cancel(token), -EINPROGRESS);
+	operation = window(110, 10, 0);
+	zassert_true(dect_radio_resource_ctrl_available(&operation));
+	operation.start = 109;
+	zassert_false(dect_radio_resource_ctrl_available(&operation));
+	zassert_ok(dect_radio_resource_ctrl_complete_handle(handle, -ECANCELED));
+	zassert_equal(callback_count, 1);
+	zassert_equal(callback_status, -ECANCELED);
+	zassert_equal(last_event, DECT_RADIO_RESOURCE_CTRL_COMPLETED);
+	zassert_equal(last_generation, 9);
+	dect_radio_resource_ctrl_token_t next;
+	uint32_t next_handle;
+
+	zassert_ok(dect_radio_resource_ctrl_admit(&operation, NULL, NULL, &next, &next_handle));
+	track(next);
+	zassert_not_equal(token, next);
+	zassert_not_equal(handle, next_handle);
+	zassert_equal(dect_radio_resource_ctrl_complete_handle(handle, 0), -ENOENT);
+	zassert_false(dect_radio_resource_ctrl_available(&operation));
+}
+
+ZTEST(radio_resource_ctrl, test_displacement_only_before_protocol_commit)
+{
+	struct dect_radio_resource_ctrl_window work = window(100, 10, 0);
+	dect_radio_resource_ctrl_token_t token;
+	dect_radio_resource_ctrl_token_t replacement;
+
+	zassert_ok(dect_radio_resource_ctrl_reserve_work(&work, true, false, event, &callback_count,
+						&token));
+	track(token);
+	zassert_ok(dect_radio_resource_ctrl_reserve_work(&work, false, true, NULL, NULL,
+							&replacement));
+	track(replacement);
+	zassert_equal(callback_count, 1);
+	zassert_equal(last_event, DECT_RADIO_RESOURCE_CTRL_DISPLACED);
+	zassert_equal(dect_radio_resource_ctrl_cancel(token), -ENOENT);
+	zassert_equal(dect_radio_resource_ctrl_reserve_work(&work, false, true, NULL, NULL, &token),
+		      -EBUSY);
+	zassert_ok(dect_radio_resource_ctrl_cancel(replacement));
+	zassert_ok(dect_radio_resource_ctrl_reserve_work(&work, true, false, event, &callback_count,
+						&token));
+	track(token);
+	zassert_ok(dect_radio_resource_ctrl_acquire(token, &work, &replacement));
+	track(replacement);
+	zassert_equal(dect_radio_resource_ctrl_reserve_work(&work, false, true, NULL, NULL, &token),
+		      -EBUSY);
+	zassert_ok(dect_radio_resource_ctrl_cancel(replacement));
+	zassert_equal(dect_radio_resource_ctrl_reserve_work(&work, false, true, NULL, NULL,
+							   &replacement),
+		      -EBUSY);
+}
+
+static void fill_isr(const void *argument)
+{
+	struct dect_radio_resource_ctrl_window work = window(100, 1, 0);
+	dect_radio_resource_ctrl_token_t token;
+
+	zassert_true(k_is_in_isr());
+	for (size_t i = 0; i < 96; i++) {
+		work.start = 100 + i;
+		zassert_ok(dect_radio_resource_ctrl_reserve(&work, &token));
+		track(token);
+	}
+	work.start++;
+	zassert_equal(dect_radio_resource_ctrl_reserve(&work, &token), -ENOMEM);
+}
+
+ZTEST(radio_resource_ctrl, test_isr_bounded_capacity)
+{
+	irq_offload(fill_isr, NULL);
+}
+
+static int payload(uint8_t *buffer, size_t capacity, uint64_t start, size_t *length, void *context)
+{
+	struct dect_radio_resource_ctrl_window conflict = window(start, 1, 0);
+
+	zassert_false(dect_radio_resource_ctrl_available(&conflict));
+	observed_capacity = capacity;
+	if (bind_mode == 1) {
+		return -ENODATA;
+	}
+	if (bind_mode == 2) {
+		return -EIO;
+	}
+	if (bind_mode == 3) {
+		*length = capacity + 1;
+		return 0;
+	}
+	if (bind_mode == 4) {
+		return 0;
+	}
+	if (bind_mode == 5) {
+		zassert_equal(dect_radio_resource_ctrl_cancel(bind_token), -EINPROGRESS);
+	}
+	memset(buffer, 0x5a, capacity);
+	*length = capacity;
+	return 0;
+}
+
+ZTEST(radio_resource_ctrl, test_late_binding_order_capacity_skip_and_error)
+{
+	struct dect_radio_resource_ctrl_window work = window(100, 10, 0);
+	uint32_t handle;
+	uint8_t buffer[17];
+	size_t length;
+
+	zassert_ok(dect_radio_resource_ctrl_admit(&work, NULL, NULL, &bind_token, &handle));
+	track(bind_token);
+	bind_mode = 0;
+	zassert_ok(dect_radio_resource_ctrl_bind(bind_token, payload, NULL,
+					buffer, sizeof(buffer), &length));
+	zassert_equal(observed_capacity, sizeof(buffer));
+	zassert_equal(length, sizeof(buffer));
+	zassert_equal(buffer[16], 0x5a);
+	static const int results[] = {-ENODATA, -EIO, -EMSGSIZE, -ENODATA, -ECANCELED};
+
+	for (bind_mode = 1; bind_mode <= ARRAY_SIZE(results); bind_mode++) {
+		zassert_equal(dect_radio_resource_ctrl_bind(bind_token, payload, NULL,
+						   buffer, sizeof(buffer),
+						   &length), results[bind_mode - 1]);
+	}
+	zassert_equal(dect_radio_resource_ctrl_commit(bind_token, 10, work.channel), -EINVAL);
+}
+
+ZTEST(radio_resource_ctrl, test_submitted_descendant_survives_envelope_release)
+{
+	struct dect_radio_resource_ctrl_window work = window(100, 20, 50);
+	dect_radio_resource_ctrl_token_t reservation = reserve(work);
+	dect_radio_resource_ctrl_token_t operation;
+
+	work.period = 0;
+	work.duration = 5;
+	zassert_ok(dect_radio_resource_ctrl_acquire(reservation, &work, &operation));
+	track(operation);
+	zassert_ok(dect_radio_resource_ctrl_submitted(operation));
+	dect_radio_resource_ctrl_release(reservation);
+	zassert_false(dect_radio_resource_ctrl_available(&work));
+	work.start += 5;
+	zassert_true(dect_radio_resource_ctrl_available(&work));
+}
+
+ZTEST(radio_resource_ctrl, test_adapter_handle_claim_uses_token_not_generated_handle_routing)
+{
+	struct dect_radio_resource_ctrl_window work = window(100, 10, 0);
+	dect_radio_resource_ctrl_token_t first;
+	dect_radio_resource_ctrl_token_t second;
+
+	work.owner.role = DECT_RADIO_RESOURCE_CTRL_API;
+	zassert_ok(dect_radio_resource_ctrl_claim(&work, 1006, &first));
+	track(first);
+	zassert_ok(dect_radio_resource_ctrl_submitted(first));
+	zassert_equal(dect_radio_resource_ctrl_complete_handle(1006, 0), -ENOENT);
+	zassert_equal(dect_radio_resource_ctrl_cancel(first), -EINPROGRESS);
+	zassert_false(dect_radio_resource_ctrl_available(&work));
+	zassert_ok(dect_radio_resource_ctrl_complete(first));
+	zassert_ok(dect_radio_resource_ctrl_claim(&work, 1006, &second));
+	track(second);
+	zassert_not_equal(first, second);
+	zassert_equal(dect_radio_resource_ctrl_complete(first), -ENOENT);
+	zassert_false(dect_radio_resource_ctrl_available(&work));
+}
+
+ZTEST_SUITE(radio_resource_ctrl, NULL, NULL, NULL, after, NULL);

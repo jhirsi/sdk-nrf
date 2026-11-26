@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Nordic Semiconductor ASA
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+
+config DECT_RADIO_RESOURCE_CTRL
+	bool "Shared DECT radio resource controller"
+	help
+	  Static, ISR-safe radio admission with periodic reservations, exact operation
+	  pinning, generation-safe tokens, owner callbacks and late payload binding.
+	  Dispatch policy and modem event forwarding are supplied by each adapter.
