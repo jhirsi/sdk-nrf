@@ -299,3 +299,27 @@ void dect_tether_ipv6_fwd_deinit(void)
 	tether_teardown_locked(dect_tether_ipv6_host_eth_iface());
 	k_mutex_unlock(&tether_mu);
 }
+
+bool dect_tether_ipv6_host_dst_is_leased(const struct net_in6_addr *dst)
+{
+	bool match = false;
+
+	/* Active DHCPv6 lease ULA/GUA (set in dect_tether_ipv6_fwd_tether_update). */
+
+	if (dst == NULL) {
+		return false;
+	}
+
+	k_mutex_lock(&tether_mu, K_FOREVER);
+	if (tether_nbr_valid) {
+		if (tether_nbr_have_ula && net_ipv6_addr_cmp(dst, &tether_nbr_ula)) {
+			match = true;
+		}
+		if (tether_nbr_have_gua && net_ipv6_addr_cmp(dst, &tether_nbr_gua)) {
+			match = true;
+		}
+	}
+	k_mutex_unlock(&tether_mu);
+
+	return match;
+}

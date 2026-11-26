@@ -51,8 +51,8 @@ struct sockaddr_in6;
 #define RA_OPT_MTU			5U
 #define RA_OPT_RDNSS			25U
 
-/** Host Ethernet leg (CONFIG_DECT_TETHER_IPV6_HOST_ETH_IFACE or first Ethernet). */
-struct net_if *dect_tether_ipv6_host_eth_iface(void);
+#include <net/dect/dect_tether_ipv6.h>
+
 /** True when the host Ethernet iface is up with a preferred link-local address. */
 bool dect_tether_ipv6_host_eth_ready(struct net_if *eth);
 
@@ -86,6 +86,9 @@ bool dect_tether_ipv6_dhcpv6_srv_tether_pio_addrs(struct net_in6_addr *ula_out,
 						      bool *have_ula_out, bool *have_gua_out);
 void dect_tether_ipv6_dhcpv6_srv_uplink_lost(void);
 void dect_tether_ipv6_dhcpv6_srv_uplink_restored(void);
+#if defined(CONFIG_ZTEST)
+void dect_tether_ipv6_dhcpv6_srv_test_mark_unbound(void);
+#endif
 #endif
 
 int dect_tether_ipv6_fwd_init(void);

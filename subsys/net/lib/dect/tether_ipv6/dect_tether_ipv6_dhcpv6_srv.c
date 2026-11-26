@@ -512,6 +512,20 @@ static void dhcp_lease_save(const struct sockaddr_in6 *cli, const struct parse_o
 	dhcp_lease.bound = true;
 }
 
+static bool dhcp_lease_has_client_addrs(const struct dhcp_lease_saved *ls)
+{
+	return ls->client_duid_len > 0U && (ls->have_ula || ls->have_gua);
+}
+
+/* Server may use the cached lease for DHCP or forwarding while bound, or after
+ * uplink restore (revoke cleared bound but kept client ULA/GUA).
+ */
+static bool dhcp_lease_active_for_client(void)
+{
+	return dhcp_lease.bound ||
+	       (atomic_get(&dhcp_uplink_present) && dhcp_lease_has_client_addrs(&dhcp_lease));
+}
+
 bool dect_tether_ipv6_dhcpv6_srv_lease_bound(void)
 {
 	return dhcp_lease.bound;
@@ -737,7 +751,7 @@ static bool dhcp_resolve_addrs_for_msg(uint8_t mtype, const struct parse_out *po
 	 * the cached lease addresses instead of replying NoAddrsAvail,
 	 * which would deprecate the client's preferred addresses.
 	 */
-	if (!*have_ula && !*have_gua && dhcp_lease.bound &&
+	if (!*have_ula && !*have_gua && dhcp_lease_active_for_client() &&
 	    (mtype == DHCPV6_MSG_RENEW || mtype == DHCPV6_MSG_REBIND)) {
 		if (dhcp_lease.have_ula) {
 			*ula = dhcp_lease.ula;
@@ -801,7 +815,7 @@ static bool dhcp_classify_msg(uint8_t mtype, const uint8_t *req, ssize_t n, uint
 		 * Only reply if we have an active binding for this
 		 * client; otherwise stay silent.
 		 */
-		if (!dhcp_lease.bound) {
+		if (!dhcp_lease_active_for_client()) {
 			return true;
 		}
 		*rtype = DHCPV6_MSG_REPLY;
@@ -811,7 +825,7 @@ static bool dhcp_classify_msg(uint8_t mtype, const uint8_t *req, ssize_t n, uint
 		 * (cannot otherwise vouch the addresses fit this link).
 		 * No IA options in the Reply, only Status Code.
 		 */
-		if (!dhcp_lease.bound) {
+		if (!dhcp_lease_active_for_client()) {
 			return true;
 		}
 		*rtype = DHCPV6_MSG_REPLY;
@@ -1093,8 +1107,51 @@ void dect_tether_ipv6_dhcpv6_srv_uplink_lost(void)
 			K_SECONDS(CONFIG_DECT_TETHER_IPV6_DHCPV6_REVOKE_DEBOUNCE_SEC));
 }
 
+/* Parent release tears down Ethernet /128 routes immediately; uplink restore
+ * does not run DHCP. Reinstall forwarding from the cached lease (bound, or
+ * unbound after a debounced revoke) so return traffic reaches the tethered
+ * host without an Ethernet link flap.
+ */
+static void dhcp_fwd_restore_from_lease(void)
+{
+	struct net_if *eth;
+
+	if (!dhcp_lease_has_client_addrs(&dhcp_lease)) {
+		return;
+	}
+
+	eth = dect_tether_ipv6_host_eth_iface();
+	if (eth == NULL || !dect_tether_ipv6_host_eth_ready(eth)) {
+		LOG_WRN("DHCPv6 uplink restored: host Ethernet not ready, skip fwd restore");
+		return;
+	}
+
+	dect_tether_ipv6_fwd_tether_update(eth, &dhcp_lease.cli, dhcp_lease.client_duid,
+					   dhcp_lease.client_duid_len, &dhcp_lease.ula,
+					   &dhcp_lease.gua, dhcp_lease.have_ula,
+					   dhcp_lease.have_gua);
+	LOG_INF("DHCPv6 uplink restored: Ethernet /128 forwarding restored from %s lease",
+		dhcp_lease.bound ? "bound" : "cached");
+}
+
 void dect_tether_ipv6_dhcpv6_srv_uplink_restored(void)
 {
 	atomic_set(&dhcp_uplink_present, 1);
 	k_work_cancel_delayable(&dhcp_revoke_dwork);
+	/* Parent came back after REVOKE_DEBOUNCE: revoke clears bound but keeps
+	 * ULA/GUA/client identity for the same tether host.
+	 */
+	if (!dhcp_lease.bound && dhcp_lease_has_client_addrs(&dhcp_lease)) {
+		dhcp_lease.bound = true;
+	}
+	dhcp_fwd_restore_from_lease();
 }
+
+#if defined(CONFIG_ZTEST)
+void dect_tether_ipv6_dhcpv6_srv_test_mark_unbound(void)
+{
+	if (dhcp_lease_has_client_addrs(&dhcp_lease)) {
+		dhcp_lease.bound = false;
+	}
+}
+#endif

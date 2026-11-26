@@ -15,6 +15,8 @@
 #include "tether_net_fixture.h"
 #include "tether_test_eth.h"
 
+#include <net/dect/dect_tether_ipv6.h>
+
 #include "dect_tether_ipv6_int.h"
 
 static struct tether_net_fixture fx;
@@ -188,6 +190,62 @@ ZTEST(dect_tether_ipv6_integration, test_uplink_loss_ra_withdraw)
 	 * true, so leave the fixture as it was found rather than relying on it.
 	 */
 	zassert_ok(tether_net_fixture_parent_restore(&fx), "parent restore failed");
+}
+
+ZTEST(dect_tether_ipv6_integration, test_uplink_brief_flap_fwd_restore)
+{
+	struct net_in6_addr gua;
+	bool have_gua;
+
+	tether_ensure_lease_bound();
+	zassert_true(dect_tether_ipv6_dhcpv6_srv_tether_pio_addrs(NULL, &gua, NULL, &have_gua),
+		     "leased GUA expected");
+	zassert_true(have_gua, "lease should include GUA");
+	zassert_true(dect_tether_ipv6_host_dst_is_leased(&gua),
+		     "fwd should track leased GUA after bind");
+
+	/* tether_ipv6_test.conf sets REVOKE_DEBOUNCE_SEC=0, so a full
+	 * parent_release()/restore() revokes the lease before restore. Exercise
+	 * the brief-flap path directly: Ethernet teardown on uplink loss, then
+	 * uplink_restored() while dhcp_lease.bound remains set.
+	 */
+	dect_tether_ipv6_fwd_parent_assoc_released();
+	zassert_false(dect_tether_ipv6_host_dst_is_leased(&gua),
+		      "fwd cleared on parent release");
+
+	dect_tether_ipv6_dhcpv6_srv_uplink_restored();
+	zassert_true(dect_tether_ipv6_dhcpv6_srv_lease_bound(),
+		     "lease still bound during brief uplink flap");
+	zassert_true(dect_tether_ipv6_host_dst_is_leased(&gua),
+		     "fwd restored from bound lease on uplink restore");
+}
+
+ZTEST(dect_tether_ipv6_integration, test_uplink_revoked_then_restore_fwd)
+{
+	struct net_in6_addr gua;
+	bool have_gua;
+
+	tether_ensure_lease_bound();
+	zassert_true(dect_tether_ipv6_dhcpv6_srv_tether_pio_addrs(NULL, &gua, NULL, &have_gua),
+		     "leased GUA expected");
+	zassert_true(have_gua, "lease should include GUA");
+	zassert_true(dect_tether_ipv6_host_dst_is_leased(&gua),
+		     "fwd should track leased GUA after bind");
+
+	dect_tether_ipv6_fwd_parent_assoc_released();
+	zassert_false(dect_tether_ipv6_host_dst_is_leased(&gua),
+		      "fwd cleared on parent release");
+
+	/* After debounced revoke: bound clears but ULA/GUA/client identity remain. */
+	dect_tether_ipv6_dhcpv6_srv_test_mark_unbound();
+	zassert_false(dect_tether_ipv6_dhcpv6_srv_lease_bound(),
+		      "simulate post-revoke unbound lease");
+
+	dect_tether_ipv6_dhcpv6_srv_uplink_restored();
+	zassert_true(dect_tether_ipv6_dhcpv6_srv_lease_bound(),
+		     "uplink restored should re-bind cached lease");
+	zassert_true(dect_tether_ipv6_host_dst_is_leased(&gua),
+		     "fwd restored from cached lease after revoke");
 }
 
 ZTEST(dect_tether_ipv6_integration, test_renew_rebind_address_change_revoke)
