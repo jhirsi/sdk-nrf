@@ -40,7 +40,7 @@ static const struct dect_settings_cluster cluster_beacon_data = {
 	.channel_loaded_percent = CONFIG_DECT_MDM_DEFAULT_FT_CLUSTER_CHANNEL_LOADED_PERCENT,
 	.neighbor_inactivity_disconnect_timer_ms =
 		CONFIG_DECT_MDM_DEFAULT_FT_NEIGHBOR_INACTIVITY_DISCONNECT_TIMER_MS,
-	.rach_conf_resp_win_length = 8,
+	.rach_conf_resp_win_length = DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH,
 };
 
 static const struct dect_settings_auto_start auto_start_data = {
@@ -78,6 +78,17 @@ static const struct dect_settings common_settings_data = {
 	.power_save = false,
 	.tx.max_power_dbm = 19,
 	.tx.max_mcs = 4,
+	.rach = {
+		.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT,
+		.length_slots = DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS,
+		.max_transmission_length_slots =
+			DECT_SETTINGS_RACH_DEFAULT_MAX_LENGTH_SLOTS,
+		.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG,
+		.cw_max_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MAX_SIG,
+		.repetition = DECT_SETTINGS_RACH_DEFAULT_REPETITION,
+		.fill_percentage = DECT_SETTINGS_RACH_DEFAULT_FILL_PERCENTAGE,
+	},
+	.performance_profile = DECT_SETTINGS_PROFILE_BALANCED,
 	.rssi_scan = rssi_scan_data,
 	.cluster = cluster_beacon_data,
 	.network_join = {
@@ -189,6 +200,26 @@ static uint16_t dect_mdm_settings_write_validate(const struct dect_settings *set
 			failure_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_DLC;
 		}
 	}
+	if (((settings_in->cmd_params.write_scope_bitmap &
+	      DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE) ||
+	     settings_in->cmd_params.write_scope_bitmap == DECT_SETTINGS_WRITE_SCOPE_ALL) &&
+	    settings_in->performance_profile != DECT_SETTINGS_PROFILE_BALANCED) {
+		failure_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
+	}
+	if (((settings_in->cmd_params.write_scope_bitmap &
+	      DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION) ||
+	     settings_in->cmd_params.write_scope_bitmap == DECT_SETTINGS_WRITE_SCOPE_ALL) &&
+	    (settings_in->rach.start_subslot != DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT ||
+	     settings_in->rach.length_slots != DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS ||
+	     !settings_in->rach.max_transmission_length_slots ||
+	     settings_in->rach.max_transmission_length_slots >
+		     DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS ||
+	     settings_in->rach.cw_min_sig > settings_in->rach.cw_max_sig ||
+	     settings_in->rach.cw_max_sig > 7 ||
+	     settings_in->rach.repetition != DECT_SETTINGS_RACH_DEFAULT_REPETITION ||
+	     !settings_in->rach.fill_percentage || settings_in->rach.fill_percentage > 100)) {
+		failure_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION;
+	}
 	return failure_scope_bitmap;
 }
 
@@ -204,6 +235,13 @@ dect_mdm_settings_write(struct dect_mdm_settings *dect_sett_in)
 		dect_sett_in->net_mgmt_common.cmd_params.write_scope_bitmap;
 	struct dect_settings *current_sett = &current_sett_ptr->net_mgmt_common;
 	struct dect_settings *new_sett = &dect_sett_in->net_mgmt_common;
+
+	if (write_scope_bitmap_in != DECT_SETTINGS_WRITE_SCOPE_ALL &&
+	    (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_MESH)) {
+		return_status.status = -ENOTSUP;
+		return_status.failure_scope_bitmap = DECT_SETTINGS_WRITE_SCOPE_MESH;
+		return return_status;
+	}
 
 	/* Some validations done here */
 	return_status.failure_scope_bitmap =
@@ -241,6 +279,7 @@ dect_mdm_settings_write(struct dect_mdm_settings *dect_sett_in)
 	if (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_TX) {
 		current_sett->tx.max_power_dbm = new_sett->tx.max_power_dbm;
 		current_sett->tx.max_mcs = new_sett->tx.max_mcs;
+		current_sett->performance_profile = new_sett->performance_profile;
 		return_status.reactivate = true;
 	}
 	if (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_POWER_SAVE) {
@@ -300,6 +339,12 @@ dect_mdm_settings_write(struct dect_mdm_settings *dect_sett_in)
 		current_sett->dlc.discard_timer_release_assoc_count =
 			new_sett->dlc.discard_timer_release_assoc_count;
 		current_sett->dlc.sdu_lifetime = new_sett->dlc.sdu_lifetime;
+	}
+	if (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION) {
+		current_sett->rach = new_sett->rach;
+	}
+	if (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE) {
+		current_sett->performance_profile = new_sett->performance_profile;
 	}
 
 	return_status.status =
