@@ -1752,6 +1752,10 @@ static void handle_mdm_rssi_complete(struct dect_mdm_common_op_event_msgq_item *
 
 	CTRL_DATA_UNLOCK();
 
+	const struct dect_settings *settings = &set_ptr->net_mgmt_common;
+	uint8_t response_window_length = settings->cluster.rach_conf_resp_win_length;
+	uint8_t max_len_subslots = settings->rach.max_transmission_length_slots * 2;
+	uint8_t fill_percentage = settings->rach.fill_percentage;
 	struct nrf_modem_dect_mac_cluster_config cluster_config = {
 		.flags = {
 				.has_max_tx_power = true,
@@ -1769,15 +1773,13 @@ static void handle_mdm_rssi_complete(struct dect_mdm_common_op_event_msgq_item *
 		.network_id = network_id,
 		.rach_configuration = {.policy = NRF_MODEM_DECT_MAC_RACH_CONFIG_POLICY_FILL,
 				       .common = {
-						       .response_window_length =
-							       set_ptr->net_mgmt_common.cluster
-								       .rach_conf_resp_win_length,
-						       .max_transmission_length = 8,
-						       .cw_min_sig = 2,
-						       .cw_max_sig = 7,
+						   .response_window_length = response_window_length,
+						   .max_transmission_length = max_len_subslots,
+						   .cw_min_sig = settings->rach.cw_min_sig,
+						   .cw_max_sig = settings->rach.cw_max_sig,
 					       },
 				       .config = {.fill = {
-								  .percentage = 100,
+							  .percentage = fill_percentage,
 							  }}},
 		.triggers = {
 			.busy_threshold = 20,
@@ -2458,6 +2460,9 @@ static void handle_mdm_cluster_info(struct dect_mdm_common_op_event_msgq_item *e
 			evt_data->status, tmp_str, sizeof(tmp_str));
 		LOG_ERR("Cluster info rcv failed with err %s (%d)", tmp_str, evt_data->status);
 	} else {
+		l2_results_evt.valid_fields = DECT_CLUSTER_INFO_VALID_ASSOCIATIONS |
+					     DECT_CLUSTER_INFO_VALID_NEIGHBORS |
+					     DECT_CLUSTER_INFO_VALID_RACH;
 		cluster_info->num_association_failures = evt_data->info.num_association_failures;
 		cluster_info->num_association_requests = evt_data->info.num_association_requests;
 		cluster_info->num_neighbors = evt_data->info.num_neighbors;
@@ -2490,6 +2495,8 @@ static void handle_mdm_cluster_info(struct dect_mdm_common_op_event_msgq_item *e
 
 		if (err) {
 			LOG_ERR("Error in converting RSSI results to L2 data: %d", err);
+		} else {
+			l2_results_evt.valid_fields |= DECT_CLUSTER_INFO_VALID_RSSI;
 		}
 	}
 	/* Send L2 evt */
@@ -2514,6 +2521,12 @@ static void handle_mdm_neighbor_info(struct dect_mdm_common_op_event_msgq_item *
 			evt_data->status, tmp_str, sizeof(tmp_str));
 		LOG_ERR("Neighbor info rcv failed with err %s (%d)", tmp_str, evt_data->status);
 	} else {
+		l2_results_evt.valid_fields = DECT_NEIGHBOR_INFO_VALID_ALL;
+		if (!evt_data->ft_mode) {
+			l2_results_evt.valid_fields &=
+				~(DECT_NEIGHBOR_INFO_VALID_BEACON_AVERAGES |
+				  DECT_NEIGHBOR_INFO_VALID_BEACON_COUNTERS);
+		}
 		LOG_DBG("Neighbor status information:");
 		LOG_DBG("  Neighbor (long RD ID).......................%u (0x%08x)",
 			evt_data->long_rd_id, evt_data->long_rd_id);

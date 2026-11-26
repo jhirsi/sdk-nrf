@@ -625,7 +625,7 @@ static int dect_mdm_hal_settings_write(const struct device *dev, struct dect_set
 			/* Not connected: we have a chance to update link addr already now */
 			if ((write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_IDENTITIES) ||
 			    (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_DEVICE_TYPE) ||
-			    (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_ALL)) {
+			    write_scope_bitmap_in == DECT_SETTINGS_WRITE_SCOPE_ALL) {
 				/* Identities changed: update our link addr */
 				uint8_t *link_addr;
 				int ret;
@@ -680,6 +680,7 @@ static int dect_mdm_hal_driver_send(const struct device *dev, struct net_pkt *pk
 	LOG_DBG("dect_mdm_hal_driver_send: target_long_rd_id %u", target_long_rd_id);
 
 	k_mutex_lock(&send_buf_lock, K_FOREVER);
+	net_pkt_cursor_init(pkt);
 	data_len = net_pkt_get_len(pkt);
 
 	if (data_len > NRF91_DECT_UL_BUFFER_SIZE) {
