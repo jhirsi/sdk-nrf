@@ -11,6 +11,14 @@ zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT
 zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT_MGMT dect_net_l2_mgmt.c)
 zephyr_library_sources_ifdef(CONFIG_NET_CONNECTION_MANAGER dect_net_l2_conn_mgr.c)
 zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT_BR dect_net_l2_sink.c)
+zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT_CVG
+  dect_net_l2_cvg.c
+  dect_net_l2_cvg_path.c
+)
+zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT_CVG_EP_HANDLERS
+  dect_net_l2_cvg_ep_handler.c
+)
+zephyr_library_sources_ifdef(CONFIG_NET_L2_DECT_CDD dect_net_l2_cdd.c)
 
 # For net_private.h
 zephyr_library_include_directories(${ZEPHYR_BASE}/subsys/net/ip)
