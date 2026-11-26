@@ -41,6 +41,8 @@
 #include <net/dect/dect_net_l2_mgmt.h>
 #include <net/dect/dect_utils.h>
 
+#include "dect_net_l2_cdd.h"
+#include "dect_net_l2_internal.h"
 #include "dect_net_l2_ipv6.h"
 #include "dect_net_l2_sink.h"
 
@@ -153,12 +155,188 @@ static struct net_if *dect_net_l2_ipv6_eth_iface_first(void)
 	return net_if_get_first_by_type(&NET_L2_GET_NAME(ETHERNET));
 }
 
+/* 32-bit uptime (ms) of the last ND proxy frame sent on the Ethernet uplink. */
+static atomic_t dect_eth_nd_proxy_last_tx_ms;
+
+static void dect_eth_nd_proxy_tx_mark(void)
+{
+	(void)atomic_set(&dect_eth_nd_proxy_last_tx_ms, (atomic_val_t)k_uptime_get_32());
+}
+
+/* Time left before the next ND proxy Ethernet send is allowed (TX pacing). */
+static k_timeout_t dect_eth_nd_proxy_tx_holdoff(void)
+{
+	uint32_t elapsed = k_uptime_get_32() - (uint32_t)atomic_get(&dect_eth_nd_proxy_last_tx_ms);
+
+	if (elapsed >= CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS) {
+		return K_NO_WAIT;
+	}
+
+	return K_MSEC(CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS - elapsed);
+}
+
+/*
+ * Initial PT publish on Ethernet, one frame per work run so register() never sleeps in the
+ * caller context: RFC 4861 7.2.3 NS prime, 7.2.4 unicast NA, 7.2.6 multicast NA.
+ */
+enum dect_eth_nd_proxy_publish_step {
+	DECT_ETH_ND_PROXY_PUBLISH_NS_PRIME,
+	DECT_ETH_ND_PROXY_PUBLISH_NA_UNICAST,
+	DECT_ETH_ND_PROXY_PUBLISH_NA_UNSOLICITED,
+	DECT_ETH_ND_PROXY_PUBLISH_STEP_COUNT,
+};
+
+struct dect_eth_nd_proxy_publish {
+	bool in_use;
+	uint8_t next_step;
+	struct net_in6_addr addr;
+};
+
+static struct dect_eth_nd_proxy_publish
+	dect_eth_nd_proxy_publish_queue[CONFIG_DECT_CLUSTER_MAX_CHILD_ASSOCIATION_COUNT];
+static struct k_spinlock dect_eth_nd_proxy_publish_lock;
+
+static void dect_eth_nd_proxy_publish_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(dect_eth_nd_proxy_publish_dwork,
+			       dect_eth_nd_proxy_publish_work_handler);
+
+/* Returns false when the step is disabled in Kconfig and nothing was sent. */
+static bool dect_eth_nd_proxy_publish_step_send(const struct net_in6_addr *addr, uint8_t step)
+{
+	const struct in6_addr *pt = (const struct in6_addr *)addr;
+
+	ARG_UNUSED(pt);
+
+	switch (step) {
+#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NS_PRIME)
+	case DECT_ETH_ND_PROXY_PUBLISH_NS_PRIME:
+		dect_net_l2_sink_eth_pt_nd_proxy_ns_prime(pt, "initial");
+		return true;
+#endif
+#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NA_UNICAST_REFRESH)
+	case DECT_ETH_ND_PROXY_PUBLISH_NA_UNICAST:
+		dect_net_l2_sink_eth_pt_nd_proxy_na_unicast(pt, "initial");
+		return true;
+#endif
+#if defined(CONFIG_NET_L2_DECT_BR_UNSOLICITED_NA)
+	case DECT_ETH_ND_PROXY_PUBLISH_NA_UNSOLICITED:
+		dect_net_l2_sink_eth_unsol_na_pt_nd_proxy(pt);
+		return true;
+#endif
+	default:
+		return false;
+	}
+}
+
+/* Take the next step of the first pending address; the entry is freed after its last step. */
+static bool dect_eth_nd_proxy_publish_next(struct net_in6_addr *addr_out, uint8_t *step_out,
+					   bool *more_out)
+{
+	k_spinlock_key_t key;
+	bool found = false;
+
+	*more_out = false;
+
+	key = k_spin_lock(&dect_eth_nd_proxy_publish_lock);
+	ARRAY_FOR_EACH_PTR(dect_eth_nd_proxy_publish_queue, e) {
+		if (!e->in_use) {
+			continue;
+		}
+		if (found) {
+			*more_out = true;
+			break;
+		}
+		*addr_out = e->addr;
+		*step_out = e->next_step++;
+		e->in_use = e->next_step < DECT_ETH_ND_PROXY_PUBLISH_STEP_COUNT;
+		*more_out = e->in_use;
+		found = true;
+		if (*more_out) {
+			break;
+		}
+	}
+	k_spin_unlock(&dect_eth_nd_proxy_publish_lock, key);
+
+	return found;
+}
+
+static void dect_eth_nd_proxy_publish_work_handler(struct k_work *work)
+{
+	k_timeout_t holdoff = dect_eth_nd_proxy_tx_holdoff();
+	struct net_in6_addr addr;
+	uint8_t step = 0U;
+	bool more = false;
+
+	ARG_UNUSED(work);
+
+	if (!K_TIMEOUT_EQ(holdoff, K_NO_WAIT)) {
+		(void)k_work_reschedule(&dect_eth_nd_proxy_publish_dwork, holdoff);
+		return;
+	}
+
+	while (dect_eth_nd_proxy_publish_next(&addr, &step, &more)) {
+		if (dect_eth_nd_proxy_publish_step_send(&addr, step)) {
+			dect_eth_nd_proxy_tx_mark();
+			break;
+		}
+	}
+
+	if (more) {
+		(void)k_work_reschedule(&dect_eth_nd_proxy_publish_dwork,
+					dect_eth_nd_proxy_tx_holdoff());
+	}
+}
+
+static void dect_eth_nd_proxy_publish_queue_add(const struct net_in6_addr *addr)
+{
+	struct dect_eth_nd_proxy_publish *slot = NULL;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&dect_eth_nd_proxy_publish_lock);
+	ARRAY_FOR_EACH_PTR(dect_eth_nd_proxy_publish_queue, e) {
+		if (e->in_use && net_ipv6_addr_cmp(&e->addr, addr)) {
+			slot = e;
+			break;
+		}
+		if (!e->in_use && slot == NULL) {
+			slot = e;
+		}
+	}
+	if (slot != NULL) {
+		slot->in_use = true;
+		slot->next_step = 0U;
+		slot->addr = *addr;
+	}
+	k_spin_unlock(&dect_eth_nd_proxy_publish_lock, key);
+
+	if (slot == NULL) {
+		LOG_WRN("SINK: ND proxy publish queue full, PT %s not announced on Ethernet",
+			net_sprint_ipv6_addr(addr));
+		return;
+	}
+
+	(void)k_work_schedule(&dect_eth_nd_proxy_publish_dwork, dect_eth_nd_proxy_tx_holdoff());
+}
+
+static void dect_eth_nd_proxy_publish_queue_cancel(const struct net_in6_addr *addr)
+{
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&dect_eth_nd_proxy_publish_lock);
+	ARRAY_FOR_EACH_PTR(dect_eth_nd_proxy_publish_queue, e) {
+		if (e->in_use && net_ipv6_addr_cmp(&e->addr, addr)) {
+			e->in_use = false;
+		}
+	}
+	k_spin_unlock(&dect_eth_nd_proxy_publish_lock, key);
+}
+
 /*
  * Register a PT GUA on the Ethernet sink uplink for ND proxy (FT border router):
- * join the solicited-node multicast group (MLD) and send optional NS/NA priming
+ * join the solicited-node multicast group (MLD) and queue optional NS/NA priming
  * and unsolicited NA toward upstream LAN peers (Kconfig under NET_L2_ETHERNET).
  */
-static void dect_net_l2_ipv6_pt_eth_nd_proxy_add(const struct in6_addr *pt_global)
+static void dect_net_l2_ipv6_eth_nd_proxy_register(const struct in6_addr *pt_global)
 {
 	struct net_if *eth;
 	const struct net_in6_addr *pt = (const struct net_in6_addr *)pt_global;
@@ -187,36 +365,18 @@ static void dect_net_l2_ipv6_pt_eth_nd_proxy_add(const struct in6_addr *pt_globa
 			LOG_ERR("(%s): MLD join %s for PT %s failed (%d)", __func__,
 				net_sprint_ipv6_addr(&mcast), net_sprint_ipv6_addr(pt), ret);
 		} else {
+			dect_eth_nd_proxy_tx_mark();
 			LOG_DBG("(%s): MLD join %s on eth for PT %s", __func__,
 				net_sprint_ipv6_addr(&mcast), net_sprint_ipv6_addr(pt));
 		}
 	}
 #endif
 
-	/*
-	 * RFC 4861 7.2.3 NS prime, 7.2.4 unicast NA, 7.2.6 multicast NA (initial PT publish).
-	 */
-#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NS_PRIME)
-	dect_net_l2_sink_eth_pt_nd_proxy_ns_prime(pt_global, "initial");
-	if (CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS > 0) {
-		k_msleep(CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS);
-	}
-#endif
-
-#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NA_UNICAST_REFRESH)
-	dect_net_l2_sink_eth_pt_nd_proxy_na_unicast(pt_global, "initial");
-	if (CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS > 0) {
-		k_msleep(CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS);
-	}
-#endif
-
-#if defined(CONFIG_NET_L2_DECT_BR_UNSOLICITED_NA)
-	dect_net_l2_sink_eth_unsol_na_pt_nd_proxy(pt_global);
-#endif
+	dect_eth_nd_proxy_publish_queue_add(pt);
 }
 
 /* Leave PT GUA solicited-node group on the Ethernet uplink when PT is removed. */
-static void dect_net_l2_ipv6_pt_eth_nd_proxy_remove(const struct in6_addr *pt_global)
+static void dect_net_l2_ipv6_eth_nd_proxy_unregister(const struct in6_addr *pt_global)
 {
 	struct net_if *eth;
 	const struct net_in6_addr *pt = (const struct net_in6_addr *)pt_global;
@@ -224,6 +384,8 @@ static void dect_net_l2_ipv6_pt_eth_nd_proxy_remove(const struct in6_addr *pt_gl
 	if (!net_ipv6_is_global_addr(pt)) {
 		return;
 	}
+
+	dect_eth_nd_proxy_publish_queue_cancel(pt);
 
 	eth = dect_net_l2_ipv6_eth_iface_first();
 	if (eth == NULL) {
@@ -243,6 +405,240 @@ static void dect_net_l2_ipv6_pt_eth_nd_proxy_remove(const struct in6_addr *pt_gl
 		}
 	}
 #endif
+}
+
+#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS)
+/*
+ * Project-specific: a multi-hop descendant (below a PT-FT relay) is not a child of the sink, so
+ * the child association hooks never publish its GUA on Ethernet. Learn such GUAs from uplink
+ * traffic leaving the DECT prefix and proxy them like children. RFC 4861 7.2.8: a proxy MUST
+ * join the solicited-node multicast group of every address it proxies for.
+ */
+#define DECT_ND_PROXY_DESC_CHECK_PERIOD K_SECONDS(30)
+
+struct dect_nd_proxy_desc {
+	bool in_use;
+	bool registered;
+	struct net_in6_addr addr;
+	int64_t last_seen_ms;
+	/* Published address replaced by a new descendant; work removes it from Ethernet. */
+	bool evict_pending;
+	struct net_in6_addr evicted_addr;
+};
+
+static struct dect_nd_proxy_desc
+	dect_nd_proxy_descs[CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANT_COUNT];
+static struct k_spinlock dect_nd_proxy_desc_lock;
+
+static void dect_nd_proxy_desc_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(dect_nd_proxy_desc_work, dect_nd_proxy_desc_work_handler);
+
+/* Caller holds dect_nd_proxy_desc_lock. */
+static struct dect_nd_proxy_desc *dect_nd_proxy_desc_find(const struct net_in6_addr *addr)
+{
+	ARRAY_FOR_EACH_PTR(dect_nd_proxy_descs, d) {
+		if (d->in_use && net_ipv6_addr_cmp(&d->addr, addr)) {
+			return d;
+		}
+	}
+	return NULL;
+}
+
+/* Spinlock only: also safe from net_pkt_filter rule callbacks. */
+static __maybe_unused bool dect_nd_proxy_desc_match(const struct net_in6_addr *addr)
+{
+	k_spinlock_key_t key;
+	bool found;
+
+	key = k_spin_lock(&dect_nd_proxy_desc_lock);
+	found = dect_nd_proxy_desc_find(addr) != NULL;
+	k_spin_unlock(&dect_nd_proxy_desc_lock, key);
+
+	return found;
+}
+
+/* Drop a learned entry without leaving its group: a direct child entry now owns it. */
+static void dect_nd_proxy_desc_forget(const struct in6_addr *addr)
+{
+	struct dect_nd_proxy_desc *d;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&dect_nd_proxy_desc_lock);
+	d = dect_nd_proxy_desc_find((const struct net_in6_addr *)addr);
+	if (d != NULL) {
+		d->in_use = false;
+	}
+	k_spin_unlock(&dect_nd_proxy_desc_lock, key);
+
+	if (d != NULL) {
+		LOG_DBG("SINK: ND proxy descendant %s forgotten (direct child update)",
+			net_sprint_ipv6_addr(addr));
+	}
+}
+
+static void dect_nd_proxy_desc_work_handler(struct k_work *work)
+{
+	const int64_t idle_ms =
+		(int64_t)CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANT_IDLE_TIMEOUT *
+		MSEC_PER_SEC;
+	bool active = false;
+
+	ARG_UNUSED(work);
+
+	ARRAY_FOR_EACH_PTR(dect_nd_proxy_descs, d) {
+		struct net_in6_addr addr;
+		struct net_in6_addr evicted;
+		bool do_register = false;
+		bool do_evict = false;
+		bool expired = false;
+		k_spinlock_key_t key;
+
+		key = k_spin_lock(&dect_nd_proxy_desc_lock);
+		if (d->evict_pending) {
+			evicted = d->evicted_addr;
+			d->evict_pending = false;
+			do_evict = true;
+		}
+		if (d->in_use) {
+			addr = d->addr;
+			if (!d->registered) {
+				d->registered = true;
+				do_register = true;
+			} else if (k_uptime_get() - d->last_seen_ms >= idle_ms) {
+				d->in_use = false;
+				expired = true;
+			}
+		}
+		active |= d->in_use;
+		k_spin_unlock(&dect_nd_proxy_desc_lock, key);
+
+		/* Leave before joining so the slot never holds two Ethernet groups. Skip the
+		 * leave if the address was learned again or became a direct child meanwhile.
+		 */
+		if (do_evict && !dect_nd_proxy_desc_match(&evicted) &&
+		    !dect_net_l2_child_global_ipv6_match((const struct in6_addr *)&evicted)) {
+			dect_net_l2_ipv6_eth_nd_proxy_unregister((const struct in6_addr *)&evicted);
+			LOG_INF("SINK: ND proxy descendant %s evicted (table full, least recently "
+				"seen), removed from Ethernet",
+				net_sprint_ipv6_addr(&evicted));
+		}
+
+		if (do_register) {
+			LOG_INF("SINK: ND proxy learned descendant %s, publishing on Ethernet",
+				net_sprint_ipv6_addr(&addr));
+			dect_net_l2_ipv6_eth_nd_proxy_register((const struct in6_addr *)&addr);
+		} else if (expired) {
+			if (!dect_net_l2_child_global_ipv6_match((const struct in6_addr *)&addr)) {
+				dect_net_l2_ipv6_eth_nd_proxy_unregister(
+					(const struct in6_addr *)&addr);
+			}
+			LOG_INF("SINK: ND proxy descendant %s idle, removed from Ethernet",
+				net_sprint_ipv6_addr(&addr));
+		}
+	}
+
+	if (active) {
+		(void)k_work_reschedule(&dect_nd_proxy_desc_work, DECT_ND_PROXY_DESC_CHECK_PERIOD);
+	}
+}
+
+void dect_net_l2_ipv6_nd_proxy_descendant_learn(struct net_if *iface, struct net_pkt *pkt)
+{
+	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	const struct net_ipv6_hdr *hdr = NET_IPV6_HDR(pkt);
+	struct dect_nd_proxy_desc *d;
+	struct net_in6_addr src;
+	struct net_in6_addr dst;
+	k_spinlock_key_t key;
+	uint8_t plen_bits;
+	bool learned = false;
+
+	if ((ctx->device_type & DECT_DEVICE_TYPE_FT) == 0 ||
+	    ctx->ipv6_prefix_cfg.prefix_len == 0) {
+		return;
+	}
+
+	net_ipv6_addr_copy_raw(src.s6_addr, hdr->src);
+	net_ipv6_addr_copy_raw(dst.s6_addr, hdr->dst);
+	plen_bits = ctx->ipv6_prefix_cfg.prefix_len * 8;
+
+	/* Uplink only: from another RD inside the DECT prefix to a global address outside it. */
+	if (!net_ipv6_is_global_addr(&src) || !net_ipv6_is_global_addr(&dst) ||
+	    !net_ipv6_is_prefix(src.s6_addr, ctx->ipv6_prefix_cfg.prefix.s6_addr, plen_bits) ||
+	    net_ipv6_is_prefix(dst.s6_addr, ctx->ipv6_prefix_cfg.prefix.s6_addr, plen_bits) ||
+	    (ctx->global_ipv6_addr_set &&
+	     net_ipv6_addr_cmp_raw(src.s6_addr, ctx->global_ipv6_addr.s6_addr))) {
+		return;
+	}
+
+	key = k_spin_lock(&dect_nd_proxy_desc_lock);
+	d = dect_nd_proxy_desc_find(&src);
+	if (d != NULL) {
+		d->last_seen_ms = k_uptime_get();
+	}
+	k_spin_unlock(&dect_nd_proxy_desc_lock, key);
+
+	if (d != NULL || dect_net_l2_child_global_ipv6_match((const struct in6_addr *)&src) ||
+	    dect_net_l2_ipv6_eth_iface_first() == NULL) {
+		return;
+	}
+
+	key = k_spin_lock(&dect_nd_proxy_desc_lock);
+	if (dect_nd_proxy_desc_find(&src) == NULL) {
+		struct dect_nd_proxy_desc *slot = NULL;
+
+		/* Free slot first; when full, replace the least recently seen descendant. */
+		ARRAY_FOR_EACH_PTR(dect_nd_proxy_descs, cand) {
+			if (!cand->in_use) {
+				slot = cand;
+				break;
+			}
+			if (slot == NULL || cand->last_seen_ms < slot->last_seen_ms) {
+				slot = cand;
+			}
+		}
+
+		if (slot->in_use && slot->registered) {
+			slot->evicted_addr = slot->addr;
+			slot->evict_pending = true;
+		}
+		slot->in_use = true;
+		slot->registered = false;
+		slot->addr = src;
+		slot->last_seen_ms = k_uptime_get();
+		learned = true;
+	}
+	k_spin_unlock(&dect_nd_proxy_desc_lock, key);
+
+	if (learned) {
+		(void)k_work_reschedule(&dect_nd_proxy_desc_work, K_NO_WAIT);
+	}
+}
+#else
+static __maybe_unused bool dect_nd_proxy_desc_match(const struct net_in6_addr *addr)
+{
+	ARG_UNUSED(addr);
+
+	return false;
+}
+
+static void dect_nd_proxy_desc_forget(const struct in6_addr *addr)
+{
+	ARG_UNUSED(addr);
+}
+#endif /* CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS */
+
+/* A direct child owns its own Ethernet registration; drop any learned descendant entry. */
+static void dect_net_l2_ipv6_pt_eth_nd_proxy_add(const struct in6_addr *pt_global)
+{
+	dect_nd_proxy_desc_forget(pt_global);
+	dect_net_l2_ipv6_eth_nd_proxy_register(pt_global);
+}
+
+static void dect_net_l2_ipv6_pt_eth_nd_proxy_remove(const struct in6_addr *pt_global)
+{
+	dect_nd_proxy_desc_forget(pt_global);
+	dect_net_l2_ipv6_eth_nd_proxy_unregister(pt_global);
 }
 
 #endif /* CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT */
@@ -269,7 +665,7 @@ static struct dect_pt_nd_proxy_na_req dect_pt_nd_proxy_na_queue[DECT_PT_ND_PROXY
 static struct k_spinlock dect_pt_nd_proxy_na_lock;
 
 static void dect_pt_nd_proxy_na_work_handler(struct k_work *work);
-static K_WORK_DEFINE(dect_pt_nd_proxy_na_work, dect_pt_nd_proxy_na_work_handler);
+static K_WORK_DELAYABLE_DEFINE(dect_pt_nd_proxy_na_dwork, dect_pt_nd_proxy_na_work_handler);
 
 static int dect_pt_nd_proxy_na_enqueue(struct net_if *iface,
 				    const struct net_in6_addr *src,
@@ -294,48 +690,72 @@ static int dect_pt_nd_proxy_na_enqueue(struct net_if *iface,
 	return -ENOSPC;
 }
 
-static void dect_pt_nd_proxy_na_work_handler(struct k_work *work)
+/* Take one queued request; @p more_out tells whether others are still pending. */
+static bool dect_pt_nd_proxy_na_dequeue_one(struct net_if **iface_out,
+					    struct net_in6_addr *src_out,
+					    struct net_in6_addr *na_dst_out, bool *more_out)
 {
-	ARG_UNUSED(work);
+	k_spinlock_key_t key;
+	bool valid = false;
 
-	for (int i = 0; i < ARRAY_SIZE(dect_pt_nd_proxy_na_queue); i++) {
-		struct net_if *iface = NULL;
-		struct net_in6_addr src;
-		struct net_in6_addr na_dst;
-		k_spinlock_key_t key;
-		bool valid = false;
-		int ret;
+	*more_out = false;
 
-		key = k_spin_lock(&dect_pt_nd_proxy_na_lock);
-		if (dect_pt_nd_proxy_na_queue[i].in_use) {
-			iface = dect_pt_nd_proxy_na_queue[i].iface;
-			src = dect_pt_nd_proxy_na_queue[i].src;
-			na_dst = dect_pt_nd_proxy_na_queue[i].na_dst;
-			dect_pt_nd_proxy_na_queue[i].in_use = false;
-			valid = true;
-		}
-		k_spin_unlock(&dect_pt_nd_proxy_na_lock, key);
-
-		if (!valid) {
+	key = k_spin_lock(&dect_pt_nd_proxy_na_lock);
+	ARRAY_FOR_EACH_PTR(dect_pt_nd_proxy_na_queue, r) {
+		if (!r->in_use) {
 			continue;
 		}
-
-		if (CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS > 0) {
-			k_msleep(CONFIG_NET_L2_DECT_BR_IPV6_ETH_TX_PACING_MS);
+		if (valid) {
+			*more_out = true;
+			break;
 		}
+		*iface_out = r->iface;
+		*src_out = r->src;
+		*na_dst_out = r->na_dst;
+		r->in_use = false;
+		valid = true;
+	}
+	k_spin_unlock(&dect_pt_nd_proxy_na_lock, key);
 
-		/* RFC 4861 7.2.4 solicited NA: source and target = PT GUA, TLLAO = Ethernet MAC. */
-		ret = net_ipv6_send_na(iface, &src, &na_dst, &src,
-				       NET_ICMPV6_NA_FLAG_SOLICITED |
-				       NET_ICMPV6_NA_FLAG_OVERRIDE);
-		if (ret < 0) {
-			LOG_WRN("SINK: ND proxy solicited NA failed for PT %s (ret=%d)",
-				net_sprint_ipv6_addr(&src), ret);
-		} else {
-			LOG_INF("SINK: ND proxy solicited NA sent for PT %s -> %s",
-				net_sprint_ipv6_addr(&src),
-				net_sprint_ipv6_addr(&na_dst));
-		}
+	return valid;
+}
+
+/* One NA per run, paced with the other ND proxy sends instead of sleeping on sysworkq. */
+static void dect_pt_nd_proxy_na_work_handler(struct k_work *work)
+{
+	k_timeout_t holdoff = dect_eth_nd_proxy_tx_holdoff();
+	struct net_if *iface = NULL;
+	struct net_in6_addr src;
+	struct net_in6_addr na_dst;
+	bool more;
+	int ret;
+
+	ARG_UNUSED(work);
+
+	if (!K_TIMEOUT_EQ(holdoff, K_NO_WAIT)) {
+		(void)k_work_reschedule(&dect_pt_nd_proxy_na_dwork, holdoff);
+		return;
+	}
+
+	if (!dect_pt_nd_proxy_na_dequeue_one(&iface, &src, &na_dst, &more)) {
+		return;
+	}
+
+	/* RFC 4861 7.2.4 solicited NA: source and target = PT GUA, TLLAO = Ethernet MAC. */
+	ret = net_ipv6_send_na(iface, &src, &na_dst, &src,
+			       NET_ICMPV6_NA_FLAG_SOLICITED | NET_ICMPV6_NA_FLAG_OVERRIDE);
+	dect_eth_nd_proxy_tx_mark();
+	if (ret < 0) {
+		LOG_WRN("SINK: ND proxy solicited NA failed for PT %s (ret=%d)",
+			net_sprint_ipv6_addr(&src), ret);
+	} else {
+		LOG_INF("SINK: ND proxy solicited NA sent for PT %s -> %s",
+			net_sprint_ipv6_addr(&src), net_sprint_ipv6_addr(&na_dst));
+	}
+
+	if (more) {
+		(void)k_work_reschedule(&dect_pt_nd_proxy_na_dwork,
+					dect_eth_nd_proxy_tx_holdoff());
 	}
 }
 
@@ -367,7 +787,7 @@ static bool dect_pt_nd_proxy_ns_schedule(struct net_if *rx, const struct net_in6
 		return false;
 	}
 
-	(void)k_work_submit(&dect_pt_nd_proxy_na_work);
+	(void)k_work_schedule(&dect_pt_nd_proxy_na_dwork, dect_eth_nd_proxy_tx_holdoff());
 	return true;
 }
 
@@ -437,8 +857,9 @@ static bool dect_pt_nd_proxy_unicast_ns_npf_test(struct npf_test *test, struct n
 		return false;
 	}
 
-	/* npf rule callback context: lock-free, best-effort match. */
-	if (!dect_net_l2_npf_child_global_ipv6_match((const struct in6_addr *)&tgt)) {
+	/* npf rule callback context: lock-free child match, spinlock-only descendant match. */
+	if (!dect_net_l2_npf_child_global_ipv6_match((const struct in6_addr *)&tgt) &&
+	    !dect_nd_proxy_desc_match(&tgt)) {
 		return false;
 	}
 
@@ -504,7 +925,8 @@ static enum net_verdict dect_net_l2_ipv6_pt_nd_proxy_ns_handler(struct net_icmp_
 	/* ICMP handler runs in regular thread context: take the mutex-guarded
 	 * variant so the membership decision is exact.
 	 */
-	if (!dect_net_l2_child_global_ipv6_match((const struct in6_addr *)&tgt)) {
+	if (!dect_net_l2_child_global_ipv6_match((const struct in6_addr *)&tgt) &&
+	    !dect_nd_proxy_desc_match(&tgt)) {
 		return NET_CONTINUE;
 	}
 
@@ -671,23 +1093,57 @@ static bool dect_net_l2_ipv6_ula_parse_base_prefix(struct net_in6_addr *base_pfx
 	memset(base_pfx->s6_addr + 8, 0, 8);
 	return true;
 }
+
+bool dect_net_l2_ipv6_ula_base_prefix_get(struct net_in6_addr *base_pfx)
+{
+	if (base_pfx == NULL) {
+		return false;
+	}
+
+	return dect_net_l2_ipv6_ula_parse_base_prefix(base_pfx);
+}
+#else
+bool dect_net_l2_ipv6_ula_base_prefix_get(struct net_in6_addr *base_pfx)
+{
+	ARG_UNUSED(base_pfx);
+
+	return false;
+}
 #endif
+
+/*
+ * ETSI TS 103 874-3 V1.2.1, clause 5.4.2: the IPv6 IID is the 32-bit Sink Long RD ID followed
+ * by the device's own Long RD ID. Drivers encode the same pair in the 8-byte link address, so a
+ * relay below another relay still uses the sink, not its parent. @p fallback covers a link
+ * address without a sink part yet.
+ */
+static __maybe_unused uint32_t dect_net_l2_ipv6_sink_long_rd_id_get(struct net_if *iface,
+								  uint32_t fallback)
+{
+	const struct net_linkaddr *lladdr = net_if_get_link_addr(iface);
+	uint32_t sink = 0;
+
+	if (lladdr != NULL && lladdr->len == 2 * sizeof(uint32_t)) {
+		sink = sys_get_be32(lladdr->addr);
+	}
+	return sink ? sink : fallback;
+}
 
 void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 					const struct in6_addr *link_local_addr,
-					uint32_t peer_long_rd_id)
+					uint32_t sink_long_rd_id)
 {
 #if !defined(CONFIG_NET_L2_DECT_ULA)
 	ARG_UNUSED(iface);
 	ARG_UNUSED(link_local_addr);
-	ARG_UNUSED(peer_long_rd_id);
+	ARG_UNUSED(sink_long_rd_id);
 #else /* CONFIG_NET_L2_DECT_ULA */
 	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
 	struct net_in6_addr base_pfx;
 	struct net_in6_addr pfx;
 	struct in6_addr ula;
 	struct net_if_addr *ifaddr;
-	uint32_t id = peer_long_rd_id;
+	uint32_t id = sink_long_rd_id;
 
 	if (id == DECT_NET_L2_LONG_RD_ID_NOT_SET) {
 		dect_net_l2_ipv6_ula_remove(iface, ctx);
@@ -703,8 +1159,8 @@ void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 		return;
 	}
 
-	/* 96-bit ULA prefix: full common 64-bit prefix from Kconfig + BE32(peer)
-	 * in bytes 8–11 (e.g. fdde:ad00:0000:0000:0000:0001::/96 when peer long RD id is 1).
+	/* 96-bit ULA prefix: full common 64-bit prefix from Kconfig + BE32(sink)
+	 * in bytes 8–11 (e.g. fdde:ad00:0000:0000:0000:0001::/96 when sink long RD id is 1).
 	 */
 	memcpy(pfx.s6_addr, base_pfx.s6_addr, DECT_IPV6_PREFIX_LEN_64_BYTES);
 	sys_put_be32(id, pfx.s6_addr + DECT_IPV6_PREFIX_LEN_64_BYTES);
@@ -715,7 +1171,7 @@ void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 	       link_local_addr->s6_addr + DECT_IPV6_PREFIX_LEN_96_BYTES, DECT_IPV6_IID_TAIL_BYTES);
 
 	/* Same prefix + host already configured (e.g. FT gaining another child, or a sink
-	 * prefix replace that did not change the peer id): skip the remove/add flap.
+	 * prefix replace that did not change the sink id): skip the remove/add flap.
 	 */
 	if (ctx->ula_ipv6_configured &&
 	    ctx->ula_iface_plen_bits == DECT_L2_ULA_DECT_ONLINK_PLEN_BITS &&
@@ -731,8 +1187,8 @@ void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 		ctx->ula_ipv6_addr = ula;
 		ctx->ula_iface_plen_bits = DECT_L2_ULA_DECT_ONLINK_PLEN_BITS;
 		net_ipv6_addr_copy_raw(ctx->ula_iface_prefix.s6_addr, pfx.s6_addr);
-		LOG_INF("DECT ULA %s (off iface, peer RD id %u)", net_sprint_ipv6_addr(&ula),
-			peer_long_rd_id);
+		LOG_INF("DECT ULA %s (off iface, sink RD id %u)", net_sprint_ipv6_addr(&ula),
+			sink_long_rd_id);
 		return;
 	}
 
@@ -765,8 +1221,8 @@ void dect_net_l2_ipv6_ula_sync_for_peer(struct net_if *iface,
 	ctx->ula_ipv6_addr = ula;
 	ctx->ula_iface_plen_bits = DECT_L2_ULA_DECT_ONLINK_PLEN_BITS;
 	net_ipv6_addr_copy_raw(ctx->ula_iface_prefix.s6_addr, pfx.s6_addr);
-	LOG_INF("DECT ULA %s (on-link /%u on iface, peer RD id %u)", net_sprint_ipv6_addr(&ula),
-		(unsigned int)DECT_L2_ULA_DECT_ONLINK_PLEN_BITS, peer_long_rd_id);
+	LOG_INF("DECT ULA %s (on-link /%u on iface, sink RD id %u)", net_sprint_ipv6_addr(&ula),
+		(unsigned int)DECT_L2_ULA_DECT_ONLINK_PLEN_BITS, sink_long_rd_id);
 #endif
 }
 
@@ -899,6 +1355,14 @@ void dect_net_l2_ipv6_addressing_parent_changed_handle(
 	struct net_if *iface, uint32_t parent_long_rd_id,
 	struct dect_net_ipv6_prefix_config *ipv6_prefix_config)
 {
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE)
+	ARG_UNUSED(list_item);
+	ARG_UNUSED(iface);
+	ARG_UNUSED(parent_long_rd_id);
+	ARG_UNUSED(ipv6_prefix_config);
+
+	return;
+#else
 	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
 
 	/* Check what has changed in parent IPv6 addressing */
@@ -970,6 +1434,7 @@ void dect_net_l2_ipv6_addressing_parent_changed_handle(
 		LOG_WRN("No change in parent IPv6 prefix - ignore");
 		return;
 	}
+#endif /* !CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE */
 }
 
 void dect_net_l2_ipv6_addressing_parent_added_handle(
@@ -977,8 +1442,17 @@ void dect_net_l2_ipv6_addressing_parent_added_handle(
 	struct net_if *iface, uint32_t parent_long_rd_id,
 	struct dect_net_ipv6_prefix_config *ipv6_prefix_config)
 {
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE)
+	ARG_UNUSED(list_item);
+	ARG_UNUSED(iface);
+	ARG_UNUSED(parent_long_rd_id);
+	ARG_UNUSED(ipv6_prefix_config);
+
+	return;
+#else
 	bool removed = false;
 	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	__maybe_unused uint32_t sink_long_rd_id;
 
 	/* Store prefix config */
 	ctx->ipv6_prefix_cfg = *ipv6_prefix_config;
@@ -991,11 +1465,12 @@ void dect_net_l2_ipv6_addressing_parent_added_handle(
 	}
 
 	/* Link level addr has been set by the driver according
-	 * to parent/sink long rd id + our long rd id.
+	 * to sink long rd id + our long rd id.
 	 * Let's continue from that on IPv6 level.
 	 * Let's add our link local addr and possible global address to net iface
 	 * and also add parent as a neighbor.
 	 */
+	sink_long_rd_id = dect_net_l2_ipv6_sink_long_rd_id_get(iface, parent_long_rd_id);
 	if (!dect_net_l2_ipv6_util_link_local_addr_create_add(iface, &ctx->local_ipv6_addr)) {
 		LOG_WRN("%s: cannot add our link local address to interface %p",
 			(__func__), iface);
@@ -1006,18 +1481,211 @@ void dect_net_l2_ipv6_addressing_parent_added_handle(
 		&ctx->global_ipv6_addr);
 
 #if defined(CONFIG_NET_L2_DECT_ULA)
-	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, parent_long_rd_id);
+	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, sink_long_rd_id);
 #endif
 
 	/* Add parent as a neighbor and also in association list as nbr */
 #if defined(CONFIG_NET_IPV6_NBR_CACHE)
 	dect_net_l2_ipv6_util_nbr_add(iface, ipv6_prefix_config,
-					  parent_long_rd_id,
+					  sink_long_rd_id,
 					  parent_long_rd_id,
 					  &list_item->local_ipv6_addr_set,
 					  &list_item->local_ipv6_addr,
 					  &list_item->global_ipv6_addr_set,
 					  &list_item->global_ipv6_addr);
+#endif
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT) &&                                                      \
+	defined(CONFIG_NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER)
+	dect_net_l2_cdd_client_parent_default_router_refresh(iface);
+#endif
+#endif /* !CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE */
+}
+
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE)
+
+struct cdd_pt_addr_apply_arg {
+	const struct dect_cdd_ipv6_profile *profile;
+};
+
+static bool cdd_pt_delegated_prefix_from_profile(const struct dect_cdd_ipv6_profile *profile,
+						 struct dect_net_ipv6_prefix_config *out)
+{
+	if (profile->gua.present) {
+		memcpy(out->prefix.s6_addr, profile->gua.prefix.s6_addr,
+		       DECT_IPV6_PREFIX_LEN_64_BYTES);
+		out->prefix_len = DECT_IPV6_PREFIX_LEN_64_BYTES;
+		return true;
+	}
+
+#if defined(CONFIG_NET_L2_DECT_ULA)
+	if (profile->ula.present) {
+		memcpy(out->prefix.s6_addr, profile->ula.prefix.s6_addr,
+		       DECT_IPV6_PREFIX_LEN_64_BYTES);
+		out->prefix_len = DECT_IPV6_PREFIX_LEN_64_BYTES;
+		return true;
+	}
+#endif
+
+	return false;
+}
+
+static int cdd_pt_addressing_apply_parent(struct dect_net_l2_association_data *parent,
+					  struct net_if *iface, void *arg)
+{
+	const struct cdd_pt_addr_apply_arg *apply_arg = arg;
+	const struct dect_cdd_ipv6_profile *profile = apply_arg->profile;
+	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	struct dect_net_ipv6_prefix_config pfx_cfg = {};
+	struct in6_addr ll_prefix = {};
+	struct in6_addr ll_addr = {};
+	struct in6_addr gua_addr = {};
+	uint32_t sink_rd;
+	uint32_t own_rd;
+	uint32_t parent_rd = parent->target_long_rd_id;
+
+	if (profile == NULL || ctx == NULL || !profile->sink_long_rd_present) {
+		return -EINVAL;
+	}
+
+	if (!cdd_pt_delegated_prefix_from_profile(profile, &pfx_cfg)) {
+		return -EINVAL;
+	}
+
+	sink_rd = profile->sink_long_rd_id;
+	own_rd = ctx->transmitter_long_rd_id;
+	if (own_rd == 0U) {
+		own_rd = dect_utils_lib_long_rd_id_from_ipv6_addr(&ctx->local_ipv6_addr);
+	}
+	if (own_rd == 0U) {
+		return -EINVAL;
+	}
+
+	ctx->ipv6_prefix_cfg = pfx_cfg;
+
+	(void)net_if_ipv6_addr_rm(iface, &ctx->local_ipv6_addr);
+	if (ctx->global_ipv6_addr_set) {
+		bool is_ula = false;
+
+#if defined(CONFIG_NET_L2_DECT_ULA)
+		/* Without a GUA the address comes from the ULA prefix and is the ULA itself. */
+		is_ula = ctx->ula_ipv6_configured &&
+			 net_ipv6_addr_cmp(&ctx->global_ipv6_addr, &ctx->ula_ipv6_addr);
+#endif
+		if (!is_ula) {
+			(void)net_if_ipv6_addr_rm(iface, &ctx->global_ipv6_addr);
+		}
+		ctx->global_ipv6_addr_set = false;
+	}
+
+	UNALIGNED_PUT(htonl(IPV6_LINK_LOCAL_PREFIX_BE32), &ll_prefix.s6_addr32[0]);
+	ll_prefix.s6_addr32[1] = 0;
+
+	if (!dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
+		    ll_prefix, sink_rd, own_rd, &ll_addr)) {
+		return -EINVAL;
+	}
+
+	if (net_if_ipv6_addr_add(iface, &ll_addr, NET_ADDR_AUTOCONF, 0) == NULL) {
+		return -EIO;
+	}
+	ctx->local_ipv6_addr = ll_addr;
+
+	if (!dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
+		    pfx_cfg.prefix, sink_rd, own_rd, &gua_addr)) {
+		return -EINVAL;
+	}
+	ctx->global_ipv6_addr = gua_addr;
+	ctx->global_ipv6_addr_set = true;
+	if (IS_ENABLED(CONFIG_NET_L2_DECT_IPV6_IFACE_UNICAST_INSTALL)) {
+		if (net_if_ipv6_addr_add(iface, &gua_addr, NET_ADDR_AUTOCONF, 0) == NULL) {
+			ctx->global_ipv6_addr_set = false;
+			return -EIO;
+		}
+	}
+
+#if defined(CONFIG_NET_L2_DECT_ULA)
+	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, sink_rd);
+#endif
+
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+	dect_net_l2_ipv6_util_nbr_add(iface, &pfx_cfg, sink_rd, parent_rd,
+				      &parent->local_ipv6_addr_set, &parent->local_ipv6_addr,
+				      &parent->global_ipv6_addr_set, &parent->global_ipv6_addr);
+#endif
+
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER)
+	dect_net_l2_cdd_client_parent_default_router_refresh(iface);
+#endif
+
+	LOG_INF("PT IPv6 from CDD: sink RD 0x%08x parent RD 0x%08x prefix %s/%d",
+		sink_rd, parent_rd, net_sprint_ipv6_addr(&pfx_cfg.prefix),
+		pfx_cfg.prefix_len * 8);
+
+	return 0;
+}
+
+int dect_net_l2_cdd_client_apply_addressing_from_profile(
+	struct net_if *dect_iface, const struct dect_cdd_ipv6_profile *profile)
+{
+	struct cdd_pt_addr_apply_arg arg = { .profile = profile };
+
+	if (dect_iface == NULL || profile == NULL) {
+		return -EINVAL;
+	}
+
+	return dect_net_l2_parent_association_locked(dect_iface, cdd_pt_addressing_apply_parent,
+						     &arg);
+}
+
+#endif /* CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE */
+
+/* Rebuild the own link-local address when the link address IID has changed. */
+static bool dect_net_l2_ipv6_link_local_refresh(struct net_if *iface)
+{
+	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	struct in6_addr iid;
+
+	dect_utils_lib_net_ipv6_addr_create_iid(&iid, net_if_get_link_addr(iface));
+	if (net_ipv6_addr_cmp(&iid, &ctx->local_ipv6_addr) &&
+	    net_if_ipv6_addr_lookup_by_iface(iface, &iid) != NULL) {
+		return false;
+	}
+	if (!net_if_ipv6_addr_rm(iface, &ctx->local_ipv6_addr)) {
+		LOG_WRN("%s: cannot remove our local address %s from interface %p", (__func__),
+			net_sprint_ipv6_addr(&ctx->local_ipv6_addr), iface);
+	}
+	if (!dect_net_l2_ipv6_util_link_local_addr_create_add(iface, &ctx->local_ipv6_addr)) {
+		LOG_WRN("%s: cannot add our link local address to interface %p", (__func__),
+			iface);
+	}
+	return true;
+}
+
+void dect_net_l2_ipv6_own_addressing_update(struct net_if *iface)
+{
+	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	/* A relay FT advertises the sink of its own parent route. */
+	uint32_t sink_long_rd_id __maybe_unused =
+		dect_net_l2_ipv6_sink_long_rd_id_get(iface, ctx->transmitter_long_rd_id);
+
+	(void)dect_net_l2_ipv6_link_local_refresh(iface);
+#if defined(CONFIG_NET_L2_DECT_ULA)
+	/* DECT ULA /96 uses common base + sink long RD id (not the child's). */
+	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, sink_long_rd_id);
+#endif
+	dect_net_l2_ipv6_global_addressing_replace(iface);
+}
+
+void dect_net_l2_ipv6_addressing_settings_changed_handle(struct net_if *iface)
+{
+	if (!dect_net_l2_ipv6_link_local_refresh(iface)) {
+		return;
+	}
+#if defined(CONFIG_NET_L2_DECT_ULA)
+	/* The ULA host part follows the old link address. A cluster or an association
+	 * rebuilds it.
+	 */
+	dect_net_l2_ipv6_ula_remove(iface, net_if_l2_data(iface));
 #endif
 }
 
@@ -1026,38 +1694,21 @@ void dect_net_l2_ipv6_addressing_child_added_handle(
 	uint32_t child_long_rd_id, bool first_child)
 {
 	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
+	/* A relay FT advertises the sink of its own parent route. */
+	uint32_t sink_long_rd_id __maybe_unused =
+		dect_net_l2_ipv6_sink_long_rd_id_get(iface, ctx->transmitter_long_rd_id);
 
-	/* Add child as a neighbor, both local and global */
+	/* Settings could have changed since the cluster was created: refresh own addressing
+	 * when the first association is created.
+	 */
 	if (first_child) {
-		/* But 1st,
-		 * update ipv6 prefix info, and in case if there was related settings changes,
-		 * so update also ipv6 addressing also for this device
-		 * when 1st association is created.
-		 */
-		bool done = net_if_ipv6_addr_rm(iface, &ctx->local_ipv6_addr);
-
-		if (!done) {
-			LOG_WRN("%s: cannot remove our local address %s from interface %p",
-				(__func__), net_sprint_ipv6_addr(&ctx->local_ipv6_addr), iface);
-		}
-		if (!dect_net_l2_ipv6_util_link_local_addr_create_add(iface,
-								      &ctx->local_ipv6_addr)) {
-			LOG_WRN("%s: cannot add our link local address to interface %p", (__func__),
-				iface);
-		}
-#if defined(CONFIG_NET_L2_DECT_ULA)
-		/* FT: DECT ULA /64 uses common base + our long RD id (not the child's). */
-		dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr,
-						   ctx->transmitter_long_rd_id);
-#endif
-		/* Update also our global address */
-		dect_net_l2_ipv6_global_addressing_replace(iface);
+		dect_net_l2_ipv6_own_addressing_update(iface);
 	}
 
 	/* Add child as a neighbor and also in association list */
 #if defined(CONFIG_NET_IPV6_NBR_CACHE)
 	dect_net_l2_ipv6_util_nbr_add(
-		iface, &ctx->ipv6_prefix_cfg, ctx->transmitter_long_rd_id, child_long_rd_id,
+		iface, &ctx->ipv6_prefix_cfg, sink_long_rd_id, child_long_rd_id,
 		&ass_list_item->local_ipv6_addr_set, &ass_list_item->local_ipv6_addr,
 		&ass_list_item->global_ipv6_addr_set, &ass_list_item->global_ipv6_addr);
 #endif
@@ -1115,7 +1766,8 @@ void dect_net_l2_ipv6_global_addressing_child_changed_handle(struct dect_net_l2_
 
 #if defined(CONFIG_NET_IPV6_NBR_CACHE)
 	dect_net_l2_ipv6_util_global_nbr_add(
-		iface, &ctx->ipv6_prefix_cfg, ctx->transmitter_long_rd_id,
+		iface, &ctx->ipv6_prefix_cfg,
+		dect_net_l2_ipv6_sink_long_rd_id_get(iface, ctx->transmitter_long_rd_id),
 		ass_list_item->target_long_rd_id,
 		&ass_list_item->global_ipv6_addr_set, &ass_list_item->global_ipv6_addr);
 #endif
@@ -1205,6 +1857,10 @@ void dect_net_l2_addr_util_prefix_replace(struct dect_net_l2_context *ctx,
 
 	ctx->ipv6_prefix_cfg = *new_ipv6_prefix_config;
 
+#if defined(CONFIG_NET_L2_DECT_ULA)
+	/* Removing the ULA prefixes below drops the autoconf ULA too; resync re-adds it. */
+	dect_net_l2_ipv6_ula_remove(dect_iface, ctx);
+#endif
 	/* Remove all prefixes*/
 	ARRAY_FOR_EACH(dect_ipv6s->prefix, i)
 	{
@@ -1235,8 +1891,9 @@ void dect_net_l2_addr_util_prefix_replace(struct dect_net_l2_context *ctx,
 	}
 #if defined(CONFIG_NET_L2_DECT_ULA)
 	/* Replacing sink prefixes removes every on-net prefix, including the ULA /64. */
-	dect_net_l2_ipv6_ula_sync_for_peer(dect_iface, &ctx->local_ipv6_addr,
-					   ctx->transmitter_long_rd_id);
+	dect_net_l2_ipv6_ula_sync_for_peer(
+		dect_iface, &ctx->local_ipv6_addr,
+		dect_net_l2_ipv6_sink_long_rd_id_get(dect_iface, ctx->transmitter_long_rd_id));
 #endif
 }
 
