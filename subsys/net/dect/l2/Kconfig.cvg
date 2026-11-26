@@ -1,0 +1,280 @@
+# Copyright (c) 2026 Nordic Semiconductor ASA
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+
+menuconfig NET_L2_DECT_CVG
+	bool "DECT NR+ L2 Convergence Layer (CVG) [EXPERIMENTAL]"
+	depends on NET_IPV6
+	select EXPERIMENTAL
+	default n
+	help
+	  EXPERIMENTAL: ETSI TS 103 874-3 profile on ETSI TS 103 636-5 CVG PDUs
+	  in the DLC SDU (Release 1, no DLC routing header). Host L2 builds and
+	  parses CVG; modem adds MAC/DLC framing only.
+
+	  Documentation: nrf/doc/nrf/protocols/dect/l2_cvg_cdd.rst (behavior, tests,
+	  release gaps).
+
+	  RX always bounds SDUs to CONFIG_NET_L2_DECT_MTU, drops malformed CVG
+	  headers, validates IPv6 after unwrap, and ties CDD to associated peers.
+	  See the protocol doc for remaining trust assumptions (CDD profile, DNS).
+
+	  Opaque application data: AF_PACKET SOCK_DGRAM with sockaddr_ll.sll_protocol set to
+	  htons(ep) for any application opaque EP (see dect_cvg_ep_is_opaque_application in
+	  dect_cvg_ep.h); leave sll_protocol zero for unframed DLC SDUs. See
+	  doc/nrf/protocols/dect/l2_cvg_cdd.rst (dect_l2_cvg_opaque_raw). Without this option,
+	  behavior is unchanged (no CVG; dect_mdm and legacy raw).
+
+if NET_L2_DECT_CVG
+
+config NET_L2_DECT_CVG_EP_HANDLERS
+	bool "CVG End Point handler registration"
+	default y
+	help
+	  Allow modules to register exclusive RX callbacks for CVG End Points and
+	  to send CVG SDUs with dect_cvg_ep_send(). Stack-managed EPs 0x8002–0x8005
+	  cannot be registered. See doc/nrf/protocols/dect/l2_cvg_cdd.rst.
+
+if NET_L2_DECT_CVG_EP_HANDLERS
+
+config NET_L2_DECT_CVG_EP_HANDLER_COUNT
+	int "Maximum registered CVG EP handlers"
+	default 4
+	range 1 16
+	help
+	  Slot count for dect_cvg_ep_handler_register().
+
+config NET_L2_DECT_CVG_EP_HANDLER_ALLOW_PUBLIC
+	bool "Allow handlers on public-spec EP space (0x8000–0x8FFF)"
+	default n
+	help
+	  When disabled (default), only application opaque EPs outside 0x8000–0x8FFF
+	  and not 0x8002–0x8005 may be registered (company-specific and free-use values).
+	  When enabled, any non-stack EP in 0x8000–0x8FFF may be registered (for example
+	  0x8006 test mode) at your interop risk.
+
+endif # NET_L2_DECT_CVG_EP_HANDLERS
+
+config NET_L2_DECT_CVG_LEGACY_RAW_IPV6
+	bool "Accept legacy raw IPv6 SDUs (no CVG EP header)"
+	default y
+	help
+	  When enabled, RX SDUs starting with an IPv6 header (version 6) are
+	  treated as EP 0x8002 full datagrams. TX may still use CVG when HC
+	  is enabled.
+
+	  For strictest RX policy, disable this so only valid CVG EP frames
+	  reach IPv6 (no version-6 bypass).
+
+config NET_L2_DECT_CVG_HC
+	bool "RFC 6282 header compression over CVG EP 0x8003"
+	select NET_6LO
+	default y
+	help
+	  Compress IPv6 user traffic with Zephyr 6LoWPAN before DLC TX (EP 0x8003).
+	  Disable to keep user traffic on EP 0x8002 (full IPv6) while CDD (0x8004/0x8005)
+	  remains enabled for profile exchange and 6Lo context install on PT.
+
+config NET_L2_DECT_CVG_HC_REQUIRE_CDD
+	bool "Do not TX 0x8003 until CDD contexts are applied (PT)"
+	depends on NET_L2_DECT_CVG_HC && NET_L2_DECT_CDD
+	default y
+	help
+	  Portable Terminal waits for CDD Response and installs 6Lo contexts
+	  before sending header-compressed SDUs. Ignored when
+	  NET_L2_DECT_CVG_HC is disabled.
+
+config NET_L2_DECT_CVG_TX_FULL_IPV6_LL_ICMP
+	bool "TX EP 0x8002 for link-local IPv6 (skip HC on DECT)"
+	depends on NET_L2_DECT_CVG
+	default n
+	help
+	  When enabled, user traffic with link-local source or destination is
+	  sent as EP 0x8002 (full IPv6) even when HC is ready. ULA, GUA, and
+	  Internet traffic, including ICMPv6, still use EP 0x8003 after CDD
+	  contexts. When disabled (default), link-local traffic also uses EP
+	  0x8003 after CDD 6Lo contexts (including optional link-local context)
+	  are installed.
+
+config NET_L2_DECT_CVG_TX_FULL_IPV6_UDP
+	bool "TX EP 0x8002 for UDP (skip HC on DECT)"
+	depends on NET_L2_DECT_CVG
+	default n
+	help
+	  When enabled, IPv6 packets with next header UDP (including DNS) use
+	  EP 0x8002 on DLC even when HC is ready. Use with
+	  NET_L2_DECT_CVG_TX_FULL_IPV6_LL_ICMP on both PT and FT while
+	  validating on-air 0x8003 for other traffic.
+
+menuconfig NET_L2_DECT_CDD
+	bool "Configuration Data Distribution (CDD)"
+	default y
+	help
+	  Annex C request/response over CVG (EP 0x8004 / 0x8005) with the IPv6
+	  profile elements of ETSI TS 103 874-3 Annex A in an EP 0x8003 data item.
+	  Stack-internal; applications are unaware.
+
+if NET_L2_DECT_CDD
+
+config NET_L2_DECT_CDD_CLIENT
+	bool "CDD client (Portable Terminal)"
+	default y
+	select NET_6LO_CONTEXT if NET_L2_DECT_CVG_HC
+	help
+	  Send CDD Request after parent association; parse Response.
+	  Requests always address the associated parent. A parent that has a
+	  parent of its own answers from the CDC it received, and sends a new
+	  or changed CDC to its children (ETSI TS 103 636-5 V2.2.1, Annex C.2).
+	  The client requests the CDC again when its parent advertises a
+	  different sink or Application Sequence Number in its Route Info IE.
+
+config NET_L2_DECT_CDD_CLIENT_APPLY_DNS
+	bool "Apply DNS servers from CDD Response on PT"
+	depends on NET_L2_DECT_CDD_CLIENT && DNS_RESOLVER
+	default n
+	help
+	  When enabled, IPv6 DNS Address IEs (service 0x01) from a CDD Response are
+	  applied using dns_resolve_reconfigure() (same binding as Kconfig DNS_SERVER*
+	  entries, not per-interface). With CONFIG_DNS_RECONFIGURE_CLEANUP, re-apply
+	  may replace other manual DNS entries when CDD is refreshed.
+
+	  Default is off: a malicious or buggy parent can redirect DNS. Enable only
+	  when the parent is trusted to publish resolver addresses.
+
+config NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER
+	bool "Install parent as IPv6 default router on PT DECT interface"
+	depends on NET_L2_DECT_CDD_CLIENT && NET_IPV6
+	default y
+	help
+	  After parent association (and when CDD updates parent addressing), add the
+	  parent's global or link-local address as the default IPv6 router on the
+	  DECT net_if so off-prefix traffic (DNS, Internet) uses the FT border router.
+	  Only compiled when CONFIG_NET_L2_DECT_CDD is enabled.
+
+config NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE
+	bool "PT IPv6 addressing from CDD profile (not MAC association prefix)"
+	depends on NET_L2_DECT_CDD_CLIENT && NET_IPV6
+	default n
+	help
+	  When enabled, the PT does not install link-local/global addresses or parent
+	  neighbor entries from modem ipv6_config / association prefix updates. After
+	  each CDD Response, addresses are derived from the CDD prefix elements plus
+	  the sink Long RD ID of the Configuration Data Content.
+	  Parent default router uses the derived parent global when available.
+
+config NET_L2_DECT_CDD_INCLUDE_PROPRIETARY_SINK_LONG_RD
+	bool "Include Nordic sink Long RD ID data item in CDD Response"
+	depends on NET_L2_DECT_CDD_SERVER && NET_L2_DECT_BR
+	default n
+	help
+	  Appends a Nordic company-specific CDC data item (EP 0xA010) with the sink
+	  Long RD ID to the CDD Response. The IPv6 profile in the EP 0x8003 data item
+	  stays as defined in ETSI TS 103 874-3 Annex A. Peers that do not know the
+	  EP skip the data item. It is for peers that do not get the sink from the
+	  Route Info IE.
+
+config NET_L2_DECT_CDD_INCLUDE_LL_CONTEXT
+	bool "Include link-local /64 as 6Lo context in CDD profile"
+	depends on NET_L2_DECT_CDD_SERVER && NET_L2_DECT_CVG_HC
+	default y
+	help
+	  Adds fe80::/64 with a dedicated context ID to the CDD profile so HC (EP
+	  0x8003) can compress link-local and ICMPv6 consistently on PT and FT.
+
+config NET_L2_DECT_CDD_PROFILE_MAX_LEN
+	int "Maximum CDD inner profile length (bytes)"
+	default 128
+	range 32 512
+	depends on NET_L2_DECT_CDD
+	help
+	  Rejects CDD Response IPv6 profile data items larger than this limit before
+	  decode or 6Lo context install.
+
+config NET_L2_DECT_CDD_SERVER
+	bool "CDD server (Fixed Terminal / border router)"
+	default y if NET_L2_DECT_BR
+	help
+	  Answer CDD Request with GUA/ULA prefixes and DNS from the sink.
+
+config NET_L2_DECT_CDD_SERVER_BROADCAST_INTERVAL
+	int "CDD server broadcast interval (seconds)"
+	depends on NET_L2_DECT_CDD_SERVER
+	default 0
+	range 0 86400
+	help
+	  When greater than zero, the FT periodically sends an unsolicited CDD
+	  Response (EP 0x8005) to each associated child at this interval.
+	  With routed application-core PHY MAC, the root sends mesh-wide broadcast
+	  instead. Relays do not use this interval; they answer requests and
+	  forward a new or changed CDC from their parent to their children.
+	  Zero disables periodic broadcast (unicast-on-request only).
+
+config NET_L2_DECT_CDD_CLIENT_RESPONSE_TIMEOUT
+	int "CDD client response timeout before legacy fallback (seconds)"
+	depends on NET_L2_DECT_CDD_CLIENT
+	default 30
+	range 1 3600
+	help
+	  After parent association the PT sends a CDD Request, retrying failed
+	  transmissions up to five attempts total, then waits this long for a CDD Response
+	  (unicast or server broadcast). If none is received, user traffic falls
+	  back to pre-CDD behavior (raw IPv6 on DLC, no mandatory HC contexts).
+
+config NET_L2_DECT_CDD_INCLUDE_GUA_PREFIX
+	bool "Include delegated GUA /64 in CDD"
+	default y
+	depends on NET_L2_DECT_CDD_SERVER
+
+config NET_L2_DECT_CDD_INCLUDE_ULA_PREFIX
+	bool "Include ULA /64 from NET_L2_DECT_ULA_PREFIX in CDD"
+	default y
+	depends on NET_L2_DECT_CDD_SERVER && NET_L2_DECT_ULA
+
+config NET_L2_DECT_CDD_INCLUDE_DNS
+	bool "Include IPv6 DNS servers in CDD"
+	default y
+	depends on NET_L2_DECT_CDD_SERVER && DNS_RESOLVER
+
+config NET_L2_DECT_CDD_MAX_DNS_SERVERS
+	int "Maximum DNS addresses in one CDD Response"
+	default 2
+	range 1 4
+	depends on NET_L2_DECT_CDD_INCLUDE_DNS
+
+config NET_L2_DECT_CDD_CTX_GUA
+	int "6Lo context ID for GUA prefix in CDD"
+	default 1
+	range 0 15
+
+config NET_L2_DECT_CDD_CTX_ULA
+	int "6Lo context ID for ULA prefix in CDD"
+	default 2
+	range 0 15
+
+config NET_L2_DECT_CDD_CTX_LL
+	int "6Lo context ID for link-local /64 in CDD"
+	default 3
+	range 0 15
+	depends on NET_L2_DECT_CDD && NET_L2_DECT_CVG_HC
+	help
+	  Context ID for fe80::/64 in PREFIX IEs. The FT includes this IE when
+	  NET_L2_DECT_CDD_INCLUDE_LL_CONTEXT is enabled; the PT always accepts
+	  and applies it when HC is enabled (same CID on both sides).
+
+config NET_L2_DECT_CDD_6CO_LIFETIME
+	int "6Lo context lifetime (seconds) when applying CDD prefixes"
+	default 3600
+	range 60 86400
+	depends on NET_L2_DECT_CDD && NET_6LO_CONTEXT
+
+module=NET_L2_DECT_CVG
+module-str=DECT NR+ L2 CVG
+source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
+
+module=NET_L2_DECT_CDD
+module-str=DECT NR+ L2 CDD
+source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
+
+endif # NET_L2_DECT_CDD
+
+endif # NET_L2_DECT_CVG
