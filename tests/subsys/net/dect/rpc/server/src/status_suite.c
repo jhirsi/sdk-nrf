@@ -19,7 +19,11 @@
 #include "dect_mdm_mock_test_seam.h"
 #include "server_dect_fixture.h"
 
+#include <net/dect/dect_net_l2.h>
+#include <net/dect/dect_net_l2_mgmt.h>
+
 #include <zephyr/kernel.h>
+#include <zephyr/net/net_mgmt.h>
 #include <zephyr/ztest.h>
 
 static void nrf_rpc_err_handler(const struct nrf_rpc_err_report *report)
@@ -80,11 +84,18 @@ ZTEST(dect_rpc_server_status, test_status_booted_unassociated)
 ZTEST(dect_rpc_server_status, test_status_full_from_modem_mock)
 {
 	struct dect_status_info sample;
+	struct dect_status_info status;
+	struct net_if *iface;
 
 	dect_rpc_test_status_fill_sample(&sample);
 	dect_mdm_mock_status_info_set(&sample);
 
-	mock_dect_rpc_tr_expect_add(dect_rpc_test_status_rpc_rsp_from(&sample), NO_RSP);
+	/* RPC path uses net_mgmt status; L2 rebuilds association lists from host tables. */
+	iface = server_dect_fixture_ensure_booted();
+	zassert_not_null(iface);
+	zassert_ok(net_mgmt(NET_REQUEST_DECT_STATUS_INFO_GET, iface, &status, sizeof(status)));
+
+	mock_dect_rpc_tr_expect_add(dect_rpc_test_status_rpc_rsp_from(&status), NO_RSP);
 	mock_dect_rpc_tr_receive(RPC_CMD(DECT_RPC_CMD_IF_STATUS, CBOR_UINT_SMALL(0)));
 	mock_dect_rpc_tr_expect_done();
 }
