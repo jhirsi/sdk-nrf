@@ -172,3 +172,27 @@ A capture from a build that predates the Annex A encoding shows the profile as m
 The same script also decodes the TAP entries 10 to 12 (modem time and direction) that Wireshark builds without those entries show as ``Unknown TLV``.
 They appear in a ``DECT NR+ TAP extension`` tree, with the fields ``dect_tap_ext.dir`` (``TX`` or ``RX``), ``dect_tap_ext.tx``, ``dect_tap_ext.modem_ticks`` and ``dect_tap_ext.modem_time`` (seconds).
 To show them as columns, right-click a field and select :guilabel:`Apply as Column`.
+
+Decoding the sink source routing downlink data
+**********************************************
+
+The sink sends downlink data, for example a ping reply, as a DLC PDU of IE type 6 (service type 1 followed by DLC extension headers).
+Large replies are segmented over several MAC PDUs.
+Wireshark does not reassemble these segments and shows the payload bytes of the last segment as DLC extension headers.
+
+The same ``dect_nr_cdd.lua`` script reassembles the segments and decodes the extension headers (Next Hop, Route and CVG).
+It passes the CVG payload to the Wireshark 6LoWPAN, IPv6 and ICMPv6 dissectors.
+The last segment then shows, for example, ``Echo (ping) reply`` in the :guilabel:`Info` column, followed by ``[SSR to <destination>, DLC SN <n>, <bytes> bytes]``.
+The first segments show ``continues in a later frame``.
+
+Use the following display filters:
+
+* ``icmpv6.type == 129`` finds the ping replies, and ``icmpv6.type == 128`` finds the requests.
+  The ``icmpv6.resptime`` field gives the time between a request and its reply.
+* ``dect_ssr`` finds all frames that the script reassembled.
+
+A ``Bad checksum`` warning on a decompressed ICMPv6 packet means that Wireshark does not know the 6LoWPAN context of the destination prefix.
+Set the prefix in :guilabel:`Edit` > :guilabel:`Preferences` > :guilabel:`Protocols` > :guilabel:`6LoWPAN`, or add ``-o 6lowpan.context1:<prefix>/64`` to the command line.
+
+If the capture lacks an earlier segment, the script shows ``Earlier segments of this SDU are not in the capture`` on the last segment.
+A frame that the capture device dropped causes this, so check for ``device dropped`` messages in the output of ``dect_mac_capture.py``.

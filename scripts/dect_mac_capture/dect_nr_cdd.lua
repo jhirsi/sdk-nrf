@@ -22,6 +22,9 @@
 -- Annex A.2 states element lengths of 9 and 18 octets, but its field table gives a 2-octet
 -- header, so a prefix element is decoded as 10 octets and an address element as 18 octets.
 --
+-- The script also decodes the TAP entries 10 to 12 and the segmented SSR downlink data that
+-- Wireshark does not reassemble, see the post-dissectors at the end of this file.
+--
 -- Usage: wireshark -X lua_script:dect_nr_cdd.lua capture.pcap
 --   or copy this file to the Wireshark personal Lua plugins folder
 --   (Help > About Wireshark > Folders > Personal Lua Plugins).
@@ -329,3 +332,321 @@ function tap.dissector(tvb, pinfo, tree)
 end
 
 register_postdissector(tap)
+
+-- Post-dissector for the Nordic Sink Source Routing (SSR) downlink frames.
+--
+-- The sink sends downlink data, for example a ping reply, as a DLC PDU of IE type 6 (service
+-- type 1 followed by DLC extension headers), segmented over several MAC PDUs. Wireshark does
+-- not reassemble these segments and decodes the payload bytes of the last segment as DLC
+-- extension headers. This script reassembles the segments itself and decodes the chain that
+-- the sink writes (dect_phy_mac_ssr.c):
+--
+--   Next Hop extension  (type 2, fixed length)  one per remaining hop
+--   Route extension     (type 0, 8-bit length)  routing header, TS 103 636-5 Table 5.3.4-1
+--   CVG extension       (type 1, no length)     the CVG PDU that fills the rest of the SDU
+--
+-- The CVG PDU is handed to the "dect_nr.ep_mux" table, so that Wireshark decodes the 6LoWPAN,
+-- IPv6 and ICMPv6 layers. The Info column of the last segment then shows, for example, the
+-- Echo (ping) reply, and the filter "icmpv6.type == 129" finds it.
+
+local ssr_route_type_vals = {
+	[0] = "Uplink to backend",
+	[3] = "Downlink from backend",
+	[4] = "Source routed downlink",
+	[5] = "RD to RD",
+}
+
+local ssr_si_vals = {
+	[0] = "complete SDU",
+	[1] = "first segment",
+	[2] = "last segment",
+	[3] = "middle segment",
+}
+
+local ssr = Proto("dect_ssr", "DECT NR+ SSR downlink (reassembled)")
+
+local f_ssr_sn = ProtoField.uint16("dect_ssr.sn", "DLC sequence number", base.DEC)
+local f_ssr_si = ProtoField.uint8("dect_ssr.si", "Segmentation indication", base.DEC,
+			       ssr_si_vals)
+local f_ssr_frames = ProtoField.string("dect_ssr.frames", "Segment frames")
+local f_ssr_len = ProtoField.uint32("dect_ssr.reassembled_len", "Reassembled DLC SDU length",
+				  base.DEC)
+local f_ssr_next = ProtoField.uint32("dect_ssr.next_hop", "Next hop address", base.HEX)
+local f_ssr_rtype = ProtoField.uint8("dect_ssr.route.type", "Routing type", base.DEC,
+				   ssr_route_type_vals, 0x07)
+local f_ssr_rsrc = ProtoField.uint32("dect_ssr.route.src", "Source address", base.HEX)
+local f_ssr_rdst = ProtoField.uint32("dect_ssr.route.dst", "Destination address", base.HEX)
+local f_ssr_ep = ProtoField.uint16("dect_ssr.cvg.endpoint", "CVG endpoint mux", base.HEX,
+			       ep_names)
+local f_ssr_cvg_sn = ProtoField.uint16("dect_ssr.cvg.sn", "CVG sequence number", base.DEC,
+				   nil, 0x0FFF)
+
+ssr.fields = { f_ssr_sn, f_ssr_si, f_ssr_frames, f_ssr_len, f_ssr_next, f_ssr_rtype,
+	       f_ssr_rsrc, f_ssr_rdst, f_ssr_ep, f_ssr_cvg_sn }
+
+local ex_ssr_part = ProtoExpert.new("dect_ssr.incomplete", "DLC SDU is not complete yet",
+				  expert.group.REASSEMBLE, expert.severity.COMMENT)
+local ex_ssr_bad = ProtoExpert.new("dect_ssr.malformed", "SSR DLC SDU cannot be decoded",
+			       expert.group.MALFORMED, expert.severity.WARN)
+
+ssr.experts = { ex_ssr_part, ex_ssr_bad }
+
+local f_mac_sdu = Field.new("dect_nr.mac.mux_hdr.mac_sdu")
+
+-- Segments waiting for the rest of their SDU, by DLC sequence number, and the result of each
+-- SDU that was handled, by frame number and SDU index. The second table lets Wireshark
+-- dissect a frame again without adding its segment twice.
+local ssr_pending = {}
+local ssr_done = {}
+
+local function ssr_collect(pinfo, index, sdu)
+	local key = pinfo.number .. ":" .. index
+
+	if ssr_done[key] then
+		return ssr_done[key]
+	end
+	local b0 = sdu:get_index(0)
+	local b1 = sdu:get_index(1)
+	local si = math.floor(b0 / 4) % 4
+	local sn = (b0 % 4) * 256 + b1
+	local res = { sn = sn, si = si }
+	local hdr = 2
+
+	if si == 2 or si == 3 then
+		if sdu:len() < 4 then
+			res.error = "Segmentation offset cut short"
+			ssr_done[key] = res
+			return res
+		end
+		res.offset = sdu:get_index(2) * 256 + sdu:get_index(3)
+		hdr = 4
+	end
+	local body = sdu:subset(hdr, sdu:len() - hdr)
+
+	if si == 0 then
+		res.data = body
+		res.frames = { pinfo.number }
+	elseif si == 1 then
+		local p = { data = ByteArray.new(), frames = { pinfo.number } }
+
+		p.data:append(body)
+		ssr_pending[sn] = p
+	else
+		local p = ssr_pending[sn]
+
+		if not p or p.data:len() ~= res.offset then
+			res.error = "Earlier segments of this SDU are not in the capture"
+		else
+			p.data:append(body)
+			p.frames[#p.frames + 1] = pinfo.number
+			if si == 2 then
+				res.data = p.data
+				res.frames = p.frames
+				ssr_pending[sn] = nil
+			end
+		end
+	end
+	ssr_done[key] = res
+
+	return res
+end
+
+local function ssr_id_text(id)
+	if id == 0xFFFFFFFE then
+		return "backend"
+	elseif id == 0xFFFFFFFF then
+		return "broadcast"
+	end
+	return string.format("0x%08x", id)
+end
+
+-- Decode the routing header of TS 103 636-5 Table 5.3.4-1 and return its length, or nil.
+local function ssr_route(full, pos, avail, tree)
+	if avail < 2 then
+		return nil
+	end
+	local b0 = full(pos, 1):uint()
+	local b1 = full(pos + 1, 1):uint()
+	local hops = math.floor(b1 / 64)
+	local dest_add = math.floor(b1 / 8) % 8
+	local rtype = b1 % 8
+	local src = dest_add == 0 or dest_add == 1 or dest_add == 2
+	local dst = dest_add == 0 or dest_add == 3
+	local len = 2 + (src and 4 or 0) + (dst and 4 or 0) + (hops > 0 and 1 or 0) +
+		    (hops > 1 and 1 or 0) + (b0 % 2 == 1 and 4 or 0) + (rtype == 5 and 1 or 0)
+
+	if len > avail then
+		return nil
+	end
+	local rt = tree:add(full(pos, len), "Routing header")
+	local ptr = pos + 2
+
+	rt:add(f_ssr_rtype, full(pos + 1, 1))
+	if src then
+		rt:add(f_ssr_rsrc, full(ptr, 4))
+		ptr = ptr + 4
+	end
+	if dst then
+		rt:add(f_ssr_rdst, full(ptr, 4))
+	end
+	rt:append_text(string.format(": %s",
+		ssr_route_type_vals[rtype] or ("type " .. rtype)))
+
+	return len
+end
+
+-- The CVG Data EP IE of TS 103 636-5 clause 6, with the endpoint and the sequence number.
+local function ssr_cvg(full, pos, tree, pinfo)
+	local avail = full:len() - pos
+
+	if avail < 5 then
+		return false
+	end
+	local b0 = full(pos, 1):uint()
+	local ext = math.floor(b0 / 64)
+	local ietype = b0 % 32
+	local off = pos + 1 + (ext == 1 and 1 or ext == 2 and 2 or 0)
+
+	if ietype ~= 2 or ext == 3 or off + 4 > full:len() then
+		return false
+	end
+	local ep = full(off, 2):uint()
+	local flags = full(off + 2, 1):uint()
+	local si = math.floor(flags / 64)
+	local sli = math.floor(flags / 32) % 2
+	local data = off + 4 + (sli == 1 and 2 or 0)
+
+	local ct = tree:add(full(pos, data - pos), "CVG Data EP IE")
+
+	ct:add(f_ssr_ep, full(off, 2))
+	ct:add(f_ssr_cvg_sn, full(off + 2, 2))
+	if si ~= 0 or data > full:len() then
+		return false
+	end
+
+	local ep_table = DissectorTable.get("dect_nr.ep_mux")
+	local payload = full(data, full:len() - data):tvb()
+
+	return ep_table and ep_table:try(ep, payload, pinfo, tree) ~= 0
+end
+
+local function ssr_decode(full, pinfo, item, tree, res)
+	local pos = 0
+	local n = full:len()
+	local dest
+
+	while pos < n do
+		local tag = full(pos, 1):uint()
+		local ext = math.floor(tag / 64)
+		local etype = tag % 64
+		local size
+
+		if ext == 3 or etype > 4 then
+			item:add_proto_expert_info(ex_ssr_bad,
+				string.format("Unknown extension octet 0x%02x", tag))
+			return
+		end
+		if etype == 1 then
+			-- The CVG extension has no length and fills the rest of the SDU.
+			if not ssr_cvg(full, pos + 1, item, pinfo) then
+				item:add_proto_expert_info(ex_ssr_bad, "CVG PDU cannot be decoded")
+			end
+			return dest
+		end
+		local start = pos
+		pos = pos + 1
+		if ext == 1 and pos < n then
+			size = full(pos, 1):uint()
+		elseif ext == 2 and pos + 1 < n then
+			size = full(pos, 2):uint()
+		end
+		pos = pos + ext
+		if etype == 2 then
+			if pos + 4 > n then
+				item:add_proto_expert_info(ex_ssr_bad, "Next Hop extension cut short")
+				return
+			end
+			local nh = item:add(full(start, pos + 4 - start), "Next Hop extension")
+
+			nh:add(f_ssr_next, full(pos, 4))
+			pos = pos + 4
+		elseif etype == 0 then
+			local len = ssr_route(full, pos, n - pos, item)
+
+			if not len or (size and size ~= len) then
+				item:add_proto_expert_info(ex_ssr_bad, "Route extension cannot be decoded")
+				return
+			end
+			if (full(pos + 1, 1):uint() % 8) ~= 5 then
+				local b1 = full(pos + 1, 1):uint()
+				local dest_add = math.floor(b1 / 8) % 8
+
+				if dest_add == 0 or dest_add == 3 then
+					dest = full(pos + 2 + (dest_add == 0 and 4 or 0), 4):uint()
+				end
+			end
+			pos = pos + len
+		else
+			-- Register and Error extensions fill the rest of the SDU.
+			item:add(full(start, n - start), "Control extension, type " .. etype)
+			return dest
+		end
+	end
+
+	return dest
+end
+
+function ssr.dissector(tvb, pinfo, tree)
+	local sdus = { f_mac_sdu() }
+
+	for index, fi in ipairs(sdus) do
+		local sdu = fi.value
+
+		if sdu and sdu:len() >= 2 and math.floor(sdu:get_index(0) / 16) == 6 then
+			local res = ssr_collect(pinfo, index, sdu)
+			local range = fi.range or tvb(0, 0)
+			local item = tree:add(ssr, range)
+			local before = tostring(pinfo.cols.info)
+
+			item:add(f_ssr_sn, res.sn):set_generated()
+			item:add(f_ssr_si, res.si):set_generated()
+			if res.error then
+				item:add_proto_expert_info(ex_ssr_bad, res.error)
+				pinfo.cols.info = string.format("[SSR DLC SN %d: %s] | %s", res.sn,
+								res.error, before)
+			elseif not res.data then
+				item:add_proto_expert_info(ex_ssr_part)
+				pinfo.cols.info = string.format(
+					"[SSR DLC SN %d, %s, continues in a later frame] | %s",
+					res.sn, ssr_si_vals[res.si], before)
+			else
+				local full = res.data:tvb("Reassembled DLC SDU")
+				local frames = {}
+
+				for _, f in ipairs(res.frames) do
+					frames[#frames + 1] = tostring(f)
+				end
+				item:add(f_ssr_frames, table.concat(frames, ", ")):set_generated()
+				item:add(f_ssr_len, full:len()):set_generated()
+				item:set_text(string.format(
+					"DECT NR+ SSR downlink, DLC SN %d, %d bytes from frame(s) %s",
+					res.sn, full:len(), table.concat(frames, ", ")))
+
+				local dest = ssr_decode(full, pinfo, item, tree, res)
+				local after = tostring(pinfo.cols.info)
+				local inner = ""
+
+				if after ~= before then
+					inner = string.sub(after, 1, #before) == before and
+						string.sub(after, #before + 1) or after
+					inner = string.gsub(inner, "^%s+", "") .. " "
+				end
+				pinfo.cols.info = string.format("%s[SSR%s, DLC SN %d, %d bytes] | %s",
+					inner, dest and (" to " .. ssr_id_text(dest)) or "",
+					res.sn, full:len(), before)
+			end
+		end
+	end
+end
+
+register_postdissector(ssr)
