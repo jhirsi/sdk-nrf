@@ -73,6 +73,7 @@ extern void test_dect_cvg_pkt_recv_and_build_tx_sdu(void);
 extern void test_dect_cvg_ft_cdd_server_tx_on_request(void);
 extern void test_dect_cvg_ft_cdd_wrong_child_peer(void);
 extern void test_dect_cvg_pt_cdd_request_after_parent_connect(void);
+extern void test_dect_cvg_pt_cdd_request_repeated_without_response(void);
 extern void test_dect_cvg_pt_cdd_wrong_parent_peer(void);
 extern void test_dect_cvg_pt_ipv6_udp_tx_cvg_framed(void);
 extern void test_dect_cvg_pt_cdd_refresh_on_route_info(void);
@@ -294,6 +295,7 @@ int main(void)
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_connect, 57);
 #if defined(CONFIG_NET_L2_DECT_CVG)
 	RUN_TEST(test_dect_cvg_pt_cdd_request_after_parent_connect);
+	RUN_TEST(test_dect_cvg_pt_cdd_request_repeated_without_response);
 	RUN_TEST(test_dect_cvg_pt_cdd_wrong_parent_peer);
 	RUN_TEST(test_dect_cvg_pt_fallback_raw_ipv6_tx);
 	RUN_TEST(test_dect_cvg_pt_ipv6_udp_tx_cvg_framed);
@@ -311,6 +313,7 @@ int main(void)
 	RUN_TEST_AND_TRACK(test_dect_pt_conn_mgr_connect, 48);
 #if defined(CONFIG_NET_L2_DECT_CVG)
 	RUN_TEST(test_dect_cvg_pt_cdd_request_after_parent_connect);
+	RUN_TEST(test_dect_cvg_pt_cdd_request_repeated_without_response);
 	RUN_TEST(test_dect_cvg_pt_cdd_wrong_parent_peer);
 	RUN_TEST(test_dect_cvg_pt_fallback_raw_ipv6_tx);
 	RUN_TEST(test_dect_cvg_pt_ipv6_udp_tx_cvg_framed);

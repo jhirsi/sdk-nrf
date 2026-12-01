@@ -216,9 +216,11 @@ config NET_L2_DECT_CDD_CLIENT_RESPONSE_TIMEOUT
 	range 1 3600
 	help
 	  After parent association the PT sends a CDD Request, retrying failed
-	  transmissions up to five attempts total, then waits this long for a CDD Response
-	  (unicast or server broadcast). If none is received, user traffic falls
-	  back to pre-CDD behavior (raw IPv6 on DLC, no mandatory HC contexts).
+	  transmissions up to five attempts total. It repeats the request at one
+	  sixth of this time (at least every 500 ms), up to five requests, while no
+	  CDD Response has arrived. The PT waits this long for a CDD Response (unicast
+	  or server broadcast). If none is received, user traffic falls back to
+	  pre-CDD behavior (raw IPv6 on DLC, no mandatory HC contexts).
 
 config NET_L2_DECT_CDD_INCLUDE_GUA_PREFIX
 	bool "Include delegated GUA /64 in CDD"

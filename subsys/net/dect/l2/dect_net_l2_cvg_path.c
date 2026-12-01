@@ -268,7 +268,13 @@ int dect_net_l2_cvg_dlc_send(struct net_if *iface, uint32_t dst_long_rd_id,
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT)
 #define CDD_CLIENT_REQUEST_TX_RETRY_DELAY_MS 250
 #define CDD_CLIENT_REQUEST_TX_MAX_ATTEMPTS 5
-#define CDD_CLIENT_REFRESH_MAX_ATTEMPTS 3
+/* A request or its response can be lost, for example when the parent has not registered this
+ * device yet, so repeat the request while no response has arrived. The attempts end before the
+ * response timeout of the legacy fallback.
+ */
+#define CDD_CLIENT_RESPONSE_RETRY_MS \
+	MAX(500, CONFIG_NET_L2_DECT_CDD_CLIENT_RESPONSE_TIMEOUT * 1000 / 6)
+#define CDD_CLIENT_REQUEST_MAX_ATTEMPTS 5
 
 struct cdd_client_req_work {
 	struct k_work_delayable dwork;
@@ -372,15 +378,11 @@ static void cdd_client_work_handler(struct k_work *work)
 	}
 	cw->request_tx_attempts = 0;
 
-	if (cw->refresh) {
-		cw->refresh_attempts++;
-		if (cw->refresh_attempts < CDD_CLIENT_REFRESH_MAX_ATTEMPTS) {
-			(void)k_work_reschedule(
-				&cw->dwork,
-				K_SECONDS(CONFIG_NET_L2_DECT_CDD_CLIENT_RESPONSE_TIMEOUT));
-		} else {
-			cw->refresh = false;
-		}
+	cw->refresh_attempts++;
+	if (cw->refresh_attempts < CDD_CLIENT_REQUEST_MAX_ATTEMPTS) {
+		(void)k_work_reschedule(&cw->dwork, K_MSEC(CDD_CLIENT_RESPONSE_RETRY_MS));
+	} else {
+		cw->refresh = false;
 	}
 }
 

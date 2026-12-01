@@ -1384,6 +1384,41 @@ void test_dect_cvg_pt_cdd_request_after_parent_connect(void)
 }
 
 /**
+ * PT: a CDD Request that gets no response is sent again before the legacy fallback, as the
+ * parent may not have registered the PT yet when the first request arrives.
+ */
+void test_dect_cvg_pt_cdd_request_repeated_without_response(void)
+{
+	uint32_t parent_long_rd_id;
+	struct dect_status_info status;
+	int64_t deadline = k_uptime_get() + 1200;
+	int requests = 0;
+
+	TEST_ASSERT_NOT_NULL_MESSAGE(test_iface, "test_iface");
+	TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status), "status get");
+	TEST_ASSERT_TRUE_MESSAGE(status.parent_count >= 1, "PT needs parent");
+	parent_long_rd_id = status.parent_associations[0].long_rd_id;
+
+	mock_dlc_data_tx_history_reset();
+	while (requests < 2 && k_uptime_get() < deadline) {
+		requests = 0;
+		for (int i = 0; i < mock_dlc_data_tx_history_count; i++) {
+			uint16_t ep;
+
+			if (mock_dlc_data_tx_history[i].long_rd_id == parent_long_rd_id &&
+			    test_cvg_sdu_ep_id(mock_dlc_data_tx_history[i].data,
+					       mock_dlc_data_tx_history[i].len, &ep) &&
+			    ep == DECT_CVG_EP_CDD_REQ) {
+				requests++;
+			}
+		}
+		k_sleep(K_MSEC(50));
+	}
+	TEST_ASSERT_GREATER_OR_EQUAL_MESSAGE(2, requests,
+					     "CDD request should be repeated without a response");
+}
+
+/**
  * PT: inject CDD Response from parent, then IPv6 UDP sendto parent — DLC TX must use CVG
  * (0x8002 full IPv6 or 0x8003 HC), not bare IPv6 at byte 0.
  */
@@ -1846,6 +1881,11 @@ void test_dect_cvg_ft_cdd_server_tx_on_request(void)
 }
 
 void test_dect_cvg_pt_cdd_request_after_parent_connect(void)
+{
+	TEST_IGNORE_MESSAGE("CONFIG_NET_L2_DECT_CVG not enabled");
+}
+
+void test_dect_cvg_pt_cdd_request_repeated_without_response(void)
 {
 	TEST_IGNORE_MESSAGE("CONFIG_NET_L2_DECT_CVG not enabled");
 }
