@@ -41,6 +41,7 @@
 #include "dect_phy_mac_dlc_rx.h"
 #include "dect_phy_mac.h"
 #include "dect_phy_mac_link.h"
+#include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_security.h"
 
 /**************************************************************************************************/
@@ -963,6 +964,29 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 		if (type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON &&
 		    (beacon_msg != NULL || nw_beacon != NULL)) {
 			beacon_report(rcv_params, &common_header, nw_beacon, route_info);
+		}
+		/* Only a Network Beacon of the configured network tells where to find the cluster
+		 * of this network, see dect_phy_mac_nwb.h.
+		 */
+		if (nw_beacon != NULL && type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON &&
+		    ((common_header.nw_id << 8) | rcv_params->last_received_pcc_short_nw_id) ==
+			    dect_common_settings_ref_get()->common.network_id) {
+			struct dect_phy_mac_nwb_beacon observed = {
+				.long_rd_id = common_header.transmitter_id,
+				.network_id = dect_common_settings_ref_get()->common.network_id,
+				.channel = rcv_params->rx_channel,
+				.next_channel = nw_beacon->next_channel,
+				.current_channel = nw_beacon->current_channel_present ?
+					nw_beacon->current_channel : 0,
+				.rx_time = rcv_params->time,
+				.time_to_next_us = nw_beacon->time_to_next,
+				.cluster_period_ms = MAX(0,
+					dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+						nw_beacon->cluster_period)),
+				.rssi_dbm = rcv_params->rx_pwr_dbm,
+			};
+
+			dect_phy_mac_nwb_observe(&observed, k_uptime_get());
 		}
 		/* If received cluster beacon with RA IE, store as a neighbor */
 		if (beacon_msg != NULL && ra_ie != NULL &&

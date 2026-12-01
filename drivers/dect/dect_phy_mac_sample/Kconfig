@@ -14,6 +14,31 @@ config DECT_PHY_MAC_SAMPLE_CTRL_QUEUE_LEN
 	range 32 1000
 	default 128
 
+config DECT_PHY_MAC_SAMPLE_PHY_CTRL_STACK_SIZE
+	int "PHY control worker thread stack size"
+	range 2048 16384
+	default 4096
+	help
+	  Stack size in bytes of the dect_phy_ctrl_worker_th thread. The
+	  kernel thread list command shows the unused part of it.
+
+config DECT_PHY_MAC_SAMPLE_PHY_CTRL_MSGQ_STACK_SIZE
+	int "PHY control event thread stack size"
+	range 2048 16384
+	default 5120
+	help
+	  Stack size in bytes of the dect_phy_ctrl_msgq_th thread, which
+	  handles the PHY control event queue. The kernel thread list
+	  command shows the unused part of it.
+
+config DECT_PHY_MAC_SAMPLE_SCHEDULER_STACK_SIZE
+	int "PHY API scheduler thread stack size"
+	range 1024 16384
+	default 3072
+	help
+	  Stack size in bytes of the dect_phy_api_scheduler_th thread. The
+	  kernel thread list command shows the unused part of it.
+
 config DECT_PHY_MAC_SAMPLE_HEAP_SIZE
 	int "MAC heap size"
 	range 2048 65536
@@ -160,6 +185,17 @@ config DECT_PHY_MAC_SAMPLE_CLUSTER_MIGRATION_BUSY_LIMIT
 	  count as one. A free Last Minute Scan resets the count. A successful cluster
 	  transmission resets it when no busy Last Minute Scan is part of the count.
 
+config DECT_PHY_MAC_SAMPLE_CLUSTER_MIGRATION_FALLBACK_SURVEYS
+	int "Surveys without a usable channel before the least busy channel is taken"
+	range 0 255
+	default 3
+	help
+	  The FT moves its cluster only to a channel where every sample was free. When the
+	  reselection surveys find no such channel this many times in a row, the FT moves to
+	  the least busy channel instead, if that channel was less busy than the current
+	  channel in the same survey. A free channel or a move resets the count.
+	  Zero keeps the cluster on its channel when no usable channel exists.
+
 config DECT_PHY_MAC_SAMPLE_PT_PARENT_SEARCH_MAX_CHANNELS
 	int "Parent search channel limit"
 	range 0 512
@@ -244,13 +280,63 @@ config DECT_PHY_MAC_SAMPLE_ASSOCIATION_REQUEST_ATTEMPTS
 	  attempt. The attempt also ends when the timer expires. Use 1 to send the request
 	  only once.
 
+config DECT_PHY_MAC_SAMPLE_NETWORK_BEACON
+	bool "Network Beacon transmission of an FT"
+	default y
+	help
+	  An FT sends the Network Beacon message of ETSI TS 103 636-4 V2.2.1, clause 6.4.2.2,
+	  in the frame before a Cluster Beacon, on the cluster channel. The message gives the
+	  channel and the start time of the next Cluster Beacon, so that a PT finds the
+	  cluster faster. Annex A.2.1 requires an FT to support both beacons.
+	  The option sets the state at a cluster start. The L2 network beacon start and stop
+	  requests change it for the running cluster. Disable the option to send only the
+	  Cluster Beacon by default.
+
+config DECT_PHY_MAC_SAMPLE_NETWORK_BEACON_PERIOD_MS
+	int "Default Network Beacon period in milliseconds"
+	range 50 4000
+	default 2000
+	help
+	  Default of the Network Beacon period setting, the requested period. Because the
+	  Network Beacon goes before a Cluster Beacon, the FT sends it with the shortest period
+	  of Table 6.4.2.2-1 that is a multiple of the Cluster Beacon period and not shorter
+	  than this value. If no such period exists, the longest multiple is used. The Cluster
+	  Beacon and the Association Request advertise the period that is used.
+
+config DECT_PHY_MAC_SAMPLE_NETWORK_BEACON_CHANNEL
+	int "Network Beacon channel"
+	range -1 8191
+	default -1
+	help
+	  Default channel of the Network Beacon, which the nw_beacon.channel setting overrides.
+	  A fixed channel limits the search of a PT to one channel (ETSI TS 103 636-4 V2.2.1,
+	  clause 5.1.5): an FT sends the Network Beacon there, with the channel and the time of
+	  the next Cluster Beacon, and a PT scans that channel first.
+	  -1 selects the first channel of the band, 0 sends the Network Beacon on the cluster
+	  channel in the frame before the Cluster Beacon, and any other value is the channel.
+	  A PT scans this channel first and an FT listens there before it selects a cluster channel.
+	  When no Network Beacon is heard there, they continue with the sweep and the survey of the
+	  band, so a different value on another RD only costs search time.
+
+config DECT_PHY_MAC_SAMPLE_NETWORK_BEACON_TABLE_SIZE
+	int "Network Beacons of other RDs to remember"
+	range 1 16
+	default 4
+	help
+	  Number of other RDs whose latest Network Beacon is kept, one entry for each RD of the
+	  network. The entries give the channels of the clusters that a starting cluster leaves
+	  out of its channel survey, and the Cluster Beacons that a searching PT scans. When
+	  the table is full, a new RD replaces the RD with the weakest Network Beacon when it is
+	  stronger than that. Each entry needs about 60 bytes.
+
 config DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN
 	bool "Access Token IE in plain-text beacons"
 	default y
 	select CSPRNG_NEEDED
 	help
 	  An FT without MAC security adds the Access Token IE of ETSI TS 103 636-4 V2.2.1,
-	  clause 6.4.3.19, after the Cluster Beacon message, as required by clause 5.8.2.
+	  clause 6.4.3.19, after the Cluster Beacon and Network Beacon messages, as required by
+	  clause 5.8.2.
 	  The Beacon Nonce starts from a true random value after a reboot and increases for
 	  every encoded beacon. A PT without keys copies the nonce into its Association
 	  Request, and the FT rejects a request with a nonce that it has not sent recently.

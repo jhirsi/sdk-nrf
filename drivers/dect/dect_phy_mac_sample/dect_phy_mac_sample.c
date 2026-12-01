@@ -1033,6 +1033,58 @@ static int cluster_stop(const struct device *dev, struct dect_cluster_stop_req_p
 	return ret;
 }
 
+/* The channel of the request is the Network Beacon channel, and 0 takes the channel of the
+ * configuration (Kconfig and the nw_beacon.channel setting), see dect_phy_mac_nwb.h. A modem MAC
+ * can also send the Network Beacon on additional channels, which this MAC does not.
+ */
+static int nw_beacon_start(const struct device *dev, struct dect_nw_beacon_start_req_params *params)
+{
+	int ret;
+
+	ARG_UNUSED(dev);
+	if (!params) {
+		return -EINVAL;
+	}
+	k_mutex_lock(&driver_lock, K_FOREVER);
+	ret = manual_check();
+	if (!ret && !dect_phy_mac_cluster_beacon_channel_get()) {
+		ret = -EINVAL;
+	}
+	if (!ret && (params->additional_ch_count ||
+		     (params->channel &&
+		      !dect_common_utils_channel_is_supported(
+			      dect_common_settings_ref_get()->common.band_nbr, params->channel,
+			      true)))) {
+		ret = -ENOTSUP;
+	}
+	if (!ret) {
+		ret = dect_phy_mac_cluster_beacon_nw_start(params->channel);
+	}
+	k_mutex_unlock(&driver_lock);
+	if (!ret) {
+		dect_mgmt_nw_beacon_start_evt(driver.iface, DECT_STATUS_OK);
+	}
+	return ret;
+}
+
+static int nw_beacon_stop(const struct device *dev, struct dect_nw_beacon_stop_req_params *params)
+{
+	int ret;
+
+	ARG_UNUSED(dev);
+	ARG_UNUSED(params);
+	k_mutex_lock(&driver_lock, K_FOREVER);
+	ret = manual_check();
+	if (!ret) {
+		ret = dect_phy_mac_cluster_beacon_nw_stop();
+	}
+	k_mutex_unlock(&driver_lock);
+	if (!ret) {
+		dect_mgmt_nw_beacon_stop_evt(driver.iface, DECT_STATUS_OK);
+	}
+	return ret;
+}
+
 static int neighbor_list(const struct device *dev)
 {
 	struct dect_neighbor_list_evt event = {.status = DECT_STATUS_OK};
@@ -1366,6 +1418,7 @@ static int status(const struct device *dev, struct dect_status_info *out)
 	out->mdm_activated = driver.activated;
 	out->cluster_channel = dect_phy_mac_cluster_beacon_channel_get();
 	out->cluster_running = out->cluster_channel != 0;
+	out->nw_beacon_running = dect_phy_mac_cluster_beacon_nw_running();
 	out->parent_count = driver.parent ? 1 : 0;
 	out->parent_associations[0].long_rd_id = driver.parent;
 	out->child_count = MIN(driver.child_count, ARRAY_SIZE(out->child_associations));
@@ -1434,6 +1487,8 @@ static const struct dect_nr_hal_api api = {
 	.associate_release = association_release,
 	.cluster_start_req = cluster_start,
 	.cluster_stop_req = cluster_stop,
+	.nw_beacon_start_req = nw_beacon_start,
+	.nw_beacon_stop_req = nw_beacon_stop,
 	.neighbor_list_req = neighbor_list,
 	.network_create_req = connect,
 	.network_join_req = connect,

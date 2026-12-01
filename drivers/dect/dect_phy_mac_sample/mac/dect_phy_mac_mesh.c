@@ -17,6 +17,7 @@
 #include "dect_phy_api_scheduler.h"
 #include "dect_phy_ctrl.h"
 #include "dect_phy_mac_mesh.h"
+#include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_client.h"
 #include "dect_phy_mac_cluster_beacon.h"
 #include "dect_phy_mac_ctrl.h"
@@ -26,8 +27,6 @@
 
 extern struct k_work_q dect_phy_ctrl_work_q;
 
-#define MESH_SCAN_HANDLE_FIRST 700000
-#define MESH_SCAN_HANDLE_LAST 799999
 #define MESH_CANDIDATE_LIFETIME_MS (3 * DECT_PHY_MAC_CLUSTER_BEACON_MAX_INTERVAL_MS)
 #define MESH_RETRY_MS 30000
 #define MESH_SCAN_MS 480
@@ -36,6 +35,13 @@ extern struct k_work_q dect_phy_ctrl_work_q;
 #define MESH_SCAN_PERIOD_MS DECT_PHY_MAC_CLUSTER_BEACON_MAX_INTERVAL_MS
 #define MESH_SCAN_FULL_MS (MESH_SCAN_PERIOD_MS + 2 * DECT_RADIO_FRAME_DURATION_MS)
 #define MESH_SCAN_SETTLE_MS 50
+/* A scan of the Network Beacon channel is repeated this often while the sweep goes on. */
+#define MESH_NWB_RESCAN_MS 30000
+/* A scan for an announced Cluster Beacon starts two frames before it and ends three frames after
+ * it, which covers the clock error between the RDs over the time to next.
+ */
+#define MESH_NWB_LEAD_FRAMES 2
+#define MESH_NWB_SCAN_MS (5 * DECT_RADIO_FRAME_DURATION_MS)
 #define MESH_GAP_SWEEP_SCANS DIV_ROUND_UP(MESH_SCAN_PERIOD_MS, MESH_SCAN_MS / 2)
 #define MESH_RECOVERY_PAUSE_MS 30000
 #define MESH_RECOVERY_DRAIN_WARN_MS 5000
@@ -98,6 +104,9 @@ static struct {
 	uint32_t scans_scheduled;
 	uint32_t scans_completed;
 	uint32_t scan_beacons;
+	/* The FT whose announced Cluster Beacon the scan in progress waits for, or 0 */
+	uint32_t scan_nwb_peer;
+	int64_t nwb_scan_after;
 	enum mesh_recovery_state recovery;
 	uint32_t gap_scans;
 	int64_t recovery_deadline;
@@ -120,7 +129,7 @@ static struct {
 		uint8_t min_quality;
 	} candidates[DECT_PHY_MAC_MAX_NEIGBORS];
 } mesh;
-static uint32_t next_mesh_handle = MESH_SCAN_HANDLE_FIRST;
+static uint32_t next_mesh_handle = DECT_PHY_MAC_MESH_SCAN_HANDLE_START;
 static atomic_t mesh_trace_pending;
 /* ASN of the CDC served to children, kept across Mesh restarts; protected by mesh_lock. */
 static uint8_t mesh_application_sequence;
@@ -393,7 +402,12 @@ static void mesh_scan_cancel(uint32_t handle)
 	}
 }
 
-static int mesh_scan_schedule(uint16_t channel)
+/* Schedules a scan. A target_time is the start of an announced Cluster Beacon of target_peer, and
+ * the scan then covers only that Cluster Beacon, at the exact time. A force_full scan covers the
+ * longest cluster period, for the Network Beacon channel.
+ */
+static int mesh_scan_schedule(uint16_t channel, uint64_t target_time, uint32_t target_peer,
+			      bool force_full)
 {
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	bool trace = IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_CONNECT_TRACE) &&
@@ -427,6 +441,10 @@ static int mesh_scan_schedule(uint16_t channel)
 	struct dect_phy_api_scheduler_list_item_config *conf;
 	uint32_t parents[DECT_PHY_MAC_MAX_NEIGBORS];
 	int channel_slot = -1;
+	uint16_t duration_ms = MESH_SCAN_MS;
+	uint64_t requested_start;
+	uint64_t period = MS_TO_MODEM_TICKS(MESH_SCAN_PERIOD_MS);
+	k_spinlock_key_t key;
 	int ret;
 
 	if (margin > UINT32_MAX || window.start < now) {
@@ -441,6 +459,22 @@ static int mesh_scan_schedule(uint16_t channel)
 		!dect_phy_mac_cluster_beacon_direct_active() &&
 		dect_phy_mac_client_parent_ids_get(parents) == 0;
 
+	if (target_time) {
+		/* The exact time: another time would miss the Cluster Beacon. */
+		uint64_t lead = MESH_NWB_LEAD_FRAMES * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+
+		/* The random delay of the sweep is not needed for an exact time. */
+		if (target_time < window.start - MS_TO_MODEM_TICKS(jitter_ms) + lead) {
+			return -ETIME;
+		}
+		window.start = target_time - lead;
+		duration_ms = MESH_NWB_SCAN_MS;
+		window.duration = MS_TO_MODEM_TICKS(duration_ms);
+		requested_start = window.start;
+		full_scan = false;
+		goto reserve;
+	}
+	full_scan = full_scan || force_full;
 	if (full_scan || mesh.recovery == MESH_RECOVERY_DISCOVERY) {
 		window.duration = MS_TO_MODEM_TICKS(MESH_SCAN_FULL_MS);
 		full_scan = mesh.recovery == MESH_RECOVERY_DISCOVERY ||
@@ -452,7 +486,7 @@ static int mesh_scan_schedule(uint16_t channel)
 	if (trace) {
 		dect_mac_connect_trace("discovery: radio availability complete; phase lock begin");
 	}
-	k_spinlock_key_t key = k_spin_lock(&mesh_lock);
+	key = k_spin_lock(&mesh_lock);
 
 	for (int i = 0; i < mesh.channel_count; i++) {
 		if (mesh.channels[i] == channel) {
@@ -460,7 +494,6 @@ static int mesh_scan_schedule(uint16_t channel)
 			break;
 		}
 	}
-	uint64_t period = MS_TO_MODEM_TICKS(MESH_SCAN_PERIOD_MS);
 
 	if (window.start > UINT64_MAX - 2 * period) {
 		k_spin_unlock(&mesh_lock, key);
@@ -476,8 +509,8 @@ static int mesh_scan_schedule(uint16_t channel)
 	if (trace) {
 		dect_mac_connect_trace("discovery: phase lock released");
 	}
-	uint64_t requested_start = window.start;
-	uint16_t duration_ms = full_scan ? MESH_SCAN_FULL_MS : MESH_SCAN_MS;
+	requested_start = window.start;
+	duration_ms = full_scan ? MESH_SCAN_FULL_MS : MESH_SCAN_MS;
 
 	/* Keep the requested phase when a shorter RX fits the remaining gap. */
 	while (!full_scan && !dect_phy_mac_radio_available(&window) &&
@@ -503,13 +536,18 @@ static int mesh_scan_schedule(uint16_t channel)
 		}
 	}
 
+reserve:
 	/* Availability is advisory; atomic admission still protects accepted airtime. */
 	if (trace) {
 		dect_mac_connect_trace("discovery: radio reservation begin");
 	}
-	ret = dect_phy_mac_radio_reserve_next(&window,
-		window.start + period, DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
-		&token);
+	if (target_time) {
+		ret = dect_phy_mac_radio_reserve(&window, &token);
+	} else {
+		ret = dect_phy_mac_radio_reserve_next(&window,
+			window.start + period, DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
+			&token);
+	}
 	if (trace) {
 		dect_mac_connect_trace("discovery: radio reservation returned %d", ret);
 	}
@@ -531,8 +569,9 @@ static int mesh_scan_schedule(uint16_t channel)
 		return -ENOMEM;
 	}
 	/* Same value as the radio owner generation: next_mesh_handle stays in range */
-	item->phy_op_handle = dect_phy_ops_handle_next(&next_mesh_handle, MESH_SCAN_HANDLE_FIRST,
-						       MESH_SCAN_HANDLE_LAST);
+	item->phy_op_handle = dect_phy_ops_handle_next(&next_mesh_handle,
+						       DECT_PHY_MAC_MESH_SCAN_HANDLE_START,
+						       DECT_PHY_MAC_MESH_SCAN_HANDLE_END);
 	uint32_t handle = item->phy_op_handle;
 
 	conf->frame_time = window.start;
@@ -563,6 +602,7 @@ static int mesh_scan_schedule(uint16_t channel)
 	mesh.scan_start = window.start;
 	mesh.scan_duration_ms = duration_ms;
 	mesh.scan_beacons = 0;
+	mesh.scan_nwb_peer = target_peer;
 	mesh.scan_deadline = k_uptime_get() +
 		MODEM_TICKS_TO_MS(window.start - now) + duration_ms + 2000;
 	k_spin_unlock(&mesh_lock, key);
@@ -589,9 +629,10 @@ static int mesh_scan_schedule(uint16_t channel)
 	mesh.scans_scheduled++;
 	k_spin_unlock(&mesh_lock, key);
 	dect_mac_print("Mesh scan %u: channel %u, start %llu, duration %u ms, "
-		   "admission shift %llu ms",
+		   "admission shift %llu ms%s",
 		   handle, channel, window.start, duration_ms,
-		   (uint64_t)MODEM_TICKS_TO_MS(window.start - requested_start));
+		   (uint64_t)MODEM_TICKS_TO_MS(window.start - requested_start),
+		   target_time ? ", announced Cluster Beacon" : "");
 	return 0;
 }
 
@@ -980,7 +1021,9 @@ static void mesh_run(void)
 		int status = mesh.scan_status;
 		uint32_t handle = mesh.scan_handle;
 		uint32_t beacons = mesh.scan_beacons;
+		uint32_t nwb_peer = mesh.scan_nwb_peer;
 
+		mesh.scan_nwb_peer = 0;
 		mesh.scan_pending = false;
 		mesh.scans_completed++;
 		if (!status && mesh.recovery == MESH_RECOVERY_IDLE &&
@@ -990,6 +1033,14 @@ static void mesh_run(void)
 		k_spin_unlock(&mesh_lock, key);
 		dect_mac_print("Mesh scan %u completed: status %d, cluster beacons %u",
 			   handle, status, beacons);
+		if (nwb_peer && !status && !beacons) {
+			/* The announced Cluster Beacon was not there. */
+			dect_mac_warn("Mesh did not find the Cluster Beacon of %u that its Network "
+				      "Beacon announced", nwb_peer);
+			dect_phy_mac_nwb_target_failed(nwb_peer);
+		} else if (nwb_peer && !status) {
+			dect_phy_mac_nwb_target_scanned(nwb_peer);
+		}
 		if (status) {
 			if (mesh.auto_band) {
 				if (mesh.scan_channel == mesh.last_parent_channel) {
@@ -1230,6 +1281,8 @@ static void mesh_run(void)
 		dect_mac_connect_trace("Mesh worker: discovery channel selection begin, band %u",
 				       dect_common_settings_ref_get()->common.band_nbr);
 	}
+	uint64_t modem_now = dect_app_modem_time_now();
+
 	key = k_spin_lock(&mesh_lock);
 	uint16_t previous_cursor = mesh.band_cursor;
 	uint16_t previous_recovery_cursor = mesh.recovery_band_cursor;
@@ -1251,6 +1304,36 @@ static void mesh_run(void)
 			}
 		}
 	}
+	/* A fixed Network Beacon channel: the network tells where its clusters are. A Network
+	 * Beacon that was heard gives the channel and the time of a Cluster Beacon, and otherwise
+	 * the Network Beacon channel is scanned for the longest Network Beacon period, now and
+	 * then.
+	 */
+	uint16_t nwb_channel = dect_phy_mac_nwb_channel_get();
+	uint64_t nwb_time = 0;
+	uint32_t nwb_peer = 0;
+	bool nwb_full = false;
+
+	if (!channel && mesh.auto_band && mesh.recovery == MESH_RECOVERY_IDLE && nwb_channel) {
+		uint16_t announced;
+
+		/* A configured target parent is the only cluster to go to: another cluster is no
+		 * use, and a scan of it would be repeated every time, since it comes first.
+		 * TODO R2-12: Without a target, the cluster is the Cluster Beacon that comes first.
+		 * Select the cluster by the RSSI of its Network Beacon, which the table has, and
+		 * skip a cluster below the minimum RX sensitivity (association.min_sensitivity_dbm,
+		 * see mesh_radio_quality_is_sufficient()). See DESIGN_mac.rst.
+		 */
+		if (dect_phy_mac_nwb_target_get(modem_now +
+				MS_TO_MODEM_TICKS(DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS + 300),
+				now, target, &announced, &nwb_time, &nwb_peer)) {
+			channel = announced;
+		} else if (now >= mesh.nwb_scan_after) {
+			channel = nwb_channel;
+			nwb_full = true;
+			mesh.nwb_scan_after = now + MESH_NWB_RESCAN_MS;
+		}
+	}
 	if (!channel) {
 		channel = mesh.auto_band ? mesh_band_channel_next() :
 			mesh.channels[mesh.next_channel++ % mesh.channel_count];
@@ -1270,7 +1353,7 @@ static void mesh_run(void)
 		dect_mac_connect_trace("Mesh worker: callbacks returned %d", ret);
 	}
 	if (!ret) {
-		ret = mesh_scan_schedule(channel);
+		ret = mesh_scan_schedule(channel, nwb_time, nwb_peer, nwb_full);
 	}
 	if (ret) {
 		key = k_spin_lock(&mesh_lock);
@@ -1282,6 +1365,10 @@ static void mesh_run(void)
 			mesh.band_phase = previous_phase;
 		}
 		dect_mac_warn("Mesh discovery on channel %u deferred: %d", channel, ret);
+		if (nwb_peer) {
+			/* Do not try the same announced Cluster Beacon again and again. */
+			dect_phy_mac_nwb_target_failed(nwb_peer);
+		}
 	} else {
 		if (parent_probe) {
 			mesh.last_parent_probe = false;

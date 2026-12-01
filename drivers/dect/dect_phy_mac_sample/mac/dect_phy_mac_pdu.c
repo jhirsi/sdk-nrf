@@ -1293,6 +1293,38 @@ bool dect_phy_mac_pdu_network_beacon_decode(const uint8_t *data, uint16_t length
 	return true;
 }
 
+uint16_t dect_phy_mac_pdu_network_beacon_length_get(const dect_phy_mac_network_beacon_t *beacon)
+{
+	return DECT_PHY_MAC_NETWORK_BEACON_MIN_LEN + beacon->max_power_present +
+	       2 * beacon->current_channel_present + 2 * beacon->channel_count;
+}
+
+uint8_t *dect_phy_mac_pdu_network_beacon_encode(const dect_phy_mac_network_beacon_t *beacon,
+						uint8_t *target_ptr)
+{
+	/* TS 103 636-4 V2.2.1, Figure 6.4.2.2-1 and Table 6.4.2.2-1 */
+	*target_ptr++ = (beacon->max_power_present << 4) | (beacon->power_constraint << 3) |
+			(beacon->current_channel_present << 2) | (beacon->channel_count & 3);
+	*target_ptr++ = ((beacon->network_period & DECT_COMMON_UTILS_BIT_MASK_4BIT) << 4) |
+			(beacon->cluster_period & DECT_COMMON_UTILS_BIT_MASK_4BIT);
+	sys_put_be16(beacon->next_channel & 0x1fff, target_ptr);
+	target_ptr += 2;
+	sys_put_be32(beacon->time_to_next, target_ptr);
+	target_ptr += 4;
+	if (beacon->max_power_present) {
+		*target_ptr++ = beacon->max_power & DECT_COMMON_UTILS_BIT_MASK_4BIT;
+	}
+	if (beacon->current_channel_present) {
+		sys_put_be16(beacon->current_channel & 0x1fff, target_ptr);
+		target_ptr += 2;
+	}
+	for (int i = 0; i < beacon->channel_count; i++) {
+		sys_put_be16(beacon->channels[i] & 0x1fff, target_ptr);
+		target_ptr += 2;
+	}
+	return target_ptr;
+}
+
 dect_phy_mac_sdu_t *dect_phy_mac_sdu_alloc(uint16_t data_length)
 {
 	size_t message_size;
@@ -1411,6 +1443,10 @@ uint8_t *dect_phy_mac_pdu_sdus_encode(uint8_t *target_ptr, sys_dlist_t *sdu_inpu
 				/* Encode the Cluster Beacon */
 				target_ptr = dect_phy_mac_pdu_sdu_cluster_beacon_encode(
 					&sdu_list_item->message.cluster_beacon, target_ptr);
+				break;
+			case DECT_PHY_MAC_MESSAGE_NETWORK_BEACON:
+				target_ptr = dect_phy_mac_pdu_network_beacon_encode(
+					&sdu_list_item->message.network_beacon, target_ptr);
 				break;
 			case DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_REQ:
 				target_ptr = dect_phy_mac_pdu_sdu_association_req_encode(

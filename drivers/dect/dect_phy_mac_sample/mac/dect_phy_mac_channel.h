@@ -20,7 +20,9 @@ int dect_phy_mac_channel_start(uint16_t band, const uint16_t *parents, int paren
 			      uint32_t min_dwell_ms,
 			      void (*completed)(int status, uint16_t channel));
 
-/* Maximum number of candidate channels sampled by a reselection survey. */
+/* Maximum number of candidate channels sampled by a reselection survey, not counting the
+ * current channel, which is sampled as well.
+ */
 #define DECT_PHY_MAC_CHANNEL_RESELECT_MAX 32
 
 /* Start a background reselection survey for a running cluster on the current channel.
@@ -33,6 +35,11 @@ int dect_phy_mac_channel_reselect_start(uint16_t band, uint16_t current,
 					const uint16_t *excluded, int excluded_count);
 /* Best sampled candidate that was usable in every sample, or zero when none. */
 uint16_t dect_phy_mac_channel_reselect_best(void);
+/* Least busy sampled candidate, ranked like the best one but without the usable condition,
+ * when it is less busy than the current channel. Zero when no candidate is, or when the
+ * current channel has no valid sample.
+ */
+uint16_t dect_phy_mac_channel_reselect_least_busy(void);
 /* Stop after the outstanding bounded measurement drains; do not cancel parent work. */
 void dect_phy_mac_channel_stop(void);
 bool dect_phy_mac_channel_active(void);

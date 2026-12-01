@@ -29,6 +29,7 @@
 #include "dect_phy_mac_common.h"
 #include "dect_phy_mac_cluster_beacon.h"
 #include "dect_phy_mac_nbr.h"
+#include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_client.h"
 #include "dect_phy_mac_radio.h"
 #include "dect_phy_mac_ctrl.h"
@@ -1104,6 +1105,7 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 	dect_phy_mac_rd_id_status_print(status_print, shell);
 	dect_phy_mac_security_status_print(status_print, shell);
 	dect_phy_mac_cluster_beacon_status_print(status_print, shell);
+	dect_phy_mac_nwb_status_print(status_print, shell, k_uptime_get());
 	dect_phy_mac_client_status_print(status_print, shell);
 	dect_phy_mac_ft_assoc_status_print(status_print, shell);
 	dect_phy_mac_dlc_rx_status_print(status_print, shell);

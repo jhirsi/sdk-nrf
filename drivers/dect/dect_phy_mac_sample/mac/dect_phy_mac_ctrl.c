@@ -38,6 +38,7 @@
 #include "dect_phy_mac_radio.h"
 #include "dect_phy_mac_channel.h"
 #include "dect_phy_mac_mesh.h"
+#include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_security.h"
 
 extern struct k_work_q dect_phy_ctrl_work_q;
@@ -57,6 +58,8 @@ struct dect_phy_mac_ctrl_beacon_starter_data {
 	uint16_t parent_channels[DECT_PHY_MAC_MAX_NEIGBORS];
 	int parent_count;
 	uint16_t band;
+	/* The Network Beacon listen of this start is done */
+	bool nwb_listened;
 };
 static struct dect_phy_mac_ctrl_beacon_starter_data beacon_starter_work_data;
 
@@ -104,6 +107,105 @@ static int dect_phy_mac_ctrl_role_require(enum dect_phy_mac_device_type role)
 		return -EACCES;
 	}
 	return 0;
+}
+
+/* The longest Network Beacon period of Table 6.4.2.2-1 (TS 103 636-4 V2.2.1) and two frames,
+ * so that a Network Beacon of any network period is heard.
+ */
+#define NWB_LISTEN_MS (4000 + 2 * DECT_RADIO_FRAME_DURATION_MS)
+
+static uint32_t nwb_listen_handle_next = DECT_PHY_MAC_NWB_LISTEN_HANDLE_START;
+static atomic_t nwb_listen_handle;
+
+static void nwb_listen_complete(struct dect_phy_common_op_completed_params *params,
+				uint64_t frame_time)
+{
+	ARG_UNUSED(frame_time);
+	if (atomic_cas(&nwb_listen_handle, params->handle, 0)) {
+		beacon_starter_work_data.nwb_listened = true;
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_starter_work_data.work);
+	}
+}
+
+/* A new cluster starts by listening on the Network Beacon channel for the longest Network Beacon
+ * period, to learn the cluster channels of this network before the channel survey. The scan
+ * is a radio reservation, so that it does not meet the work of a parent. The received Network
+ * Beacons go through the common MAC receive path to dect_phy_mac_nwb_observe().
+ */
+static int nwb_listen_start(uint16_t channel)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint64_t now = dect_app_modem_time_now();
+	uint64_t margin = MAX(dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
+			      dect_phy_ctrl_modem_latency_tx_to_rx_idle_get());
+	struct dect_phy_mac_radio_window window = {
+		.owner = {.role = DECT_PHY_MAC_RADIO_DISCOVERY,
+			  .generation = nwb_listen_handle_next},
+		.start = now + MS_TO_MODEM_TICKS(DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS) +
+			dect_phy_ctrl_modem_latency_for_next_op_get(false) +
+			US_TO_MODEM_TICKS(settings->scheduler.scheduling_delay_us),
+		.duration = MS_TO_MODEM_TICKS(NWB_LISTEN_MS),
+		.channel = channel,
+	};
+	struct dect_phy_api_scheduler_list_item_config *conf;
+	dect_phy_mac_radio_token_t token;
+	int ret;
+
+	if (margin > UINT32_MAX) {
+		return -ERANGE;
+	}
+	window.before = margin;
+	window.after = margin;
+	ret = dect_phy_mac_radio_reserve_next(&window, window.start + window.duration,
+					      DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS, &token);
+	if (ret) {
+		return ret;
+	}
+	struct dect_phy_api_scheduler_list_item *item =
+		dect_phy_api_scheduler_list_item_alloc_rx_element(&conf);
+
+	if (!item) {
+		dect_phy_mac_radio_release(token);
+		return -ENOMEM;
+	}
+	item->phy_op_handle = dect_phy_ops_handle_next(&nwb_listen_handle_next,
+						       DECT_PHY_MAC_NWB_LISTEN_HANDLE_START,
+						       DECT_PHY_MAC_NWB_LISTEN_HANDLE_END);
+	conf->frame_time = window.start;
+	conf->channel = channel;
+	conf->subslot_used = true;
+	conf->length_subslots = NWB_LISTEN_MS / DECT_RADIO_FRAME_DURATION_MS *
+				DECT_RADIO_FRAME_SUBSLOT_COUNT;
+	conf->rx.mode = NRF_MODEM_DECT_PHY_RX_MODE_CONTINUOUS;
+	/* Only the network that is configured: the receive filter has its short network ID */
+	conf->rx.network_id = settings->common.network_id;
+	conf->rx.filter.is_short_network_id_used = true;
+	conf->rx.filter.short_network_id = settings->common.network_id & 0xff;
+	conf->rx.filter.receiver_identity = settings->common.short_rd_id;
+	conf->rx.expected_rssi_level = settings->rx.expected_rssi_level;
+	conf->duration = window.duration;
+	conf->cb_op_completed = nwb_listen_complete;
+	conf->radio_reservation = token;
+	conf->cb_radio_prepare = dect_phy_mac_radio_prepare;
+	conf->cb_radio_retire = dect_phy_mac_radio_retire;
+	conf->cb_radio_release = dect_phy_mac_radio_release;
+	atomic_set(&nwb_listen_handle, item->phy_op_handle);
+	if (!dect_phy_api_scheduler_list_item_add(item)) {
+		atomic_set(&nwb_listen_handle, 0);
+		dect_phy_api_scheduler_list_item_dealloc(item);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static void nwb_listen_cancel(void)
+{
+	uint32_t handle = atomic_set(&nwb_listen_handle, 0);
+
+	if (handle) {
+		dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle(handle);
+		(void)nrf_modem_dect_phy_cancel(handle);
+	}
 }
 
 static void dect_phy_mac_ctrl_channel_selected(int status, uint16_t channel)
@@ -200,9 +302,48 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 			dect_phy_mac_ctrl_channel_selected(ret, 0);
 			return;
 		}
+		/* With a fixed Network Beacon channel, listen there first. The Network Beacons of
+		 * the network tell which channels its clusters use.
+		 */
+		uint16_t nwb_channel = dect_phy_mac_nwb_channel_get();
+		uint16_t parent_channels[DECT_PHY_MAC_MAX_NEIGBORS];
+
+		if (nwb_channel && !data->nwb_listened &&
+		    dect_phy_mac_client_parent_channels_get(parent_channels) > 0) {
+			/* The parent tracking repeats every Cluster Beacon period, so a listen of
+			 * the longest Network Beacon period never fits. The Network Beacons that
+			 * were heard during the discovery of the parent stay in the table.
+			 */
+			dect_mac_print("Parent tracking leaves no time to listen for Network "
+				       "Beacons.");
+		} else if (nwb_channel && !data->nwb_listened) {
+			dect_phy_mac_nwb_clear();
+			ret = nwb_listen_start(nwb_channel);
+			if (!ret) {
+				dect_mac_print("Listening for Network Beacons on channel %u for "
+					       "%u ms.", nwb_channel, NWB_LISTEN_MS);
+				return;
+			}
+			dect_mac_warn("Cannot listen for Network Beacons: %d", ret);
+		}
+		data->nwb_listened = false;
 		data->band = current_settings->common.band_nbr;
 		data->parent_count =
 			dect_phy_mac_client_parent_channels_get(data->parent_channels);
+		/* The survey leaves out the channels of the other clusters of this network and
+		 * of the parents. The parent list alone is checked for a change.
+		 */
+		uint16_t excluded[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX];
+		int excluded_count = data->parent_count;
+
+		memcpy(excluded, data->parent_channels,
+		       data->parent_count * sizeof(*excluded));
+		excluded_count += dect_phy_mac_nwb_cluster_channels_get(
+			excluded + excluded_count, DECT_PHY_MAC_NWB_CHANNELS_MAX, k_uptime_get());
+		if (excluded_count > data->parent_count) {
+			dect_mac_print("Channels of the clusters of this network are left out: %d",
+				       excluded_count - data->parent_count);
+		}
 
 		/* A beacon period plus one frame always covers a beacon of a nearby cluster
 		 * that uses the same period; a shorter window can miss it and pick its channel.
@@ -211,8 +352,7 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 			data->cmd_params.beacon_interval_ms :
 			DECT_PHY_MAC_CLUSTER_BEACON_INTERVAL_MS;
 
-		ret = dect_phy_mac_channel_start(data->band,
-						data->parent_channels, data->parent_count,
+		ret = dect_phy_mac_channel_start(data->band, excluded, excluded_count,
 						beacon_interval_ms + DECT_RADIO_FRAME_DURATION_MS,
 						dect_phy_mac_ctrl_channel_selected);
 		if (ret) {
@@ -346,6 +486,7 @@ int dect_phy_mac_ctrl_cluster_beacon_start(struct dect_phy_mac_beacon_start_para
 	}
 
 	beacon_starter_work_data.cmd_params = *params;
+	beacon_starter_work_data.nwb_listened = false;
 	if (!beacon_starter_work_data.cmd_params.beacon_interval_ms) {
 		beacon_starter_work_data.cmd_params.beacon_interval_ms =
 			dect_common_settings_mac_cluster_beacon_period_get();
@@ -379,6 +520,7 @@ static void dect_phy_mac_ctrl_beacon_stop_work_handler(struct k_work *work_item)
 	char tmp_str[128] = {0};
 
 	dect_phy_mac_channel_stop();
+	nwb_listen_cancel();
 	k_work_cancel_delayable(&beacon_start_retry_work);
 	mac_data.beacon_start_pending = false;
 	dect_phy_mac_cluster_beacon_tx_stop();
@@ -951,6 +1093,8 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 							  tmp_str);
 		if (params->handle == DECT_PHY_MAC_BEACON_TX_HANDLE) {
 			dect_mac_error("%s: cannot TX beacon: %s", __func__, tmp_str);
+		} else if (params->handle == DECT_PHY_MAC_BEACON_NW_TX_HANDLE) {
+			dect_mac_warn("%s: cannot TX Network Beacon: %s", __func__, tmp_str);
 		} else if (dect_phy_mac_client_harq_phy_op_is_tx(params->handle) ||
 			   params->handle == DECT_PHY_MAC_CLIENT_RA_TX_HANDLE ||
 			   params->handle == DECT_PHY_MAC_CLIENT_RA_TX_CONTINUOUS_HANDLE) {

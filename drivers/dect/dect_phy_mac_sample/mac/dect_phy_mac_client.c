@@ -52,8 +52,6 @@ extern struct k_work_q dect_phy_ctrl_work_q;
 K_MUTEX_DEFINE(client_lock);
 static struct k_spinlock dlc_completion_lock;
 
-#define CLIENT_DLC_TX_HANDLE_START 0x5E000001U
-#define CLIENT_DLC_TX_HANDLE_END 0x5EFFFFFFU
 #define CLIENT_DLC_TX_QUEUE_WAIT_COUNT 40U
 #define CLIENT_DLC_TX_QUEUE_WAIT_MS 5U
 
@@ -240,7 +238,7 @@ static struct dect_phy_mac_client_data {
 };
 
 static uint32_t next_association_handle = DECT_PHY_MAC_CLIENT_ASSOCIATION_OP_HANDLE_START;
-static uint32_t next_dlc_handle = CLIENT_DLC_TX_HANDLE_START;
+static uint32_t next_dlc_handle = DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START;
 
 static void client_association_handles_set(
 	struct dect_phy_mac_client_association_data *association)
@@ -3619,8 +3617,8 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 
 	if (!harq_used && association_data && params == association_data->dlc_pending) {
 		phy_op_handle = dect_phy_ops_handle_next(&next_dlc_handle,
-							 CLIENT_DLC_TX_HANDLE_START,
-							 CLIENT_DLC_TX_HANDLE_END);
+							 DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START,
+							 DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END);
 		sched_list_item->phy_op_handle = phy_op_handle;
 		sched_list_item_conf->cb_op_completed = client_dlc_tx_completed;
 		uint64_t now = dect_app_modem_time_now();

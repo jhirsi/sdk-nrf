@@ -35,6 +35,7 @@ zephyr_library_sources(
   mac/dect_phy_mac_mesh.c
   mac/dect_phy_mac_nbr.c
   mac/dect_phy_mac_nbr_bg_scan.c
+  mac/dect_phy_mac_nwb.c
   mac/dect_phy_mac_pdu.c
   mac/dect_phy_mac_radio.c
   mac/dect_phy_mac_rd_id.c

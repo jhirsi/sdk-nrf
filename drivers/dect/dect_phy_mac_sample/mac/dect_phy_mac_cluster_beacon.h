@@ -230,6 +230,18 @@ void dect_phy_mac_cluster_beacon_ra_pdc_timing_set(uint64_t received, uint64_t d
 
 bool dect_phy_mac_cluster_beacon_is_running(void);
 uint16_t dect_phy_mac_cluster_beacon_channel_get(void);
+
+/* Network Beacon of the running cluster. A cluster start enables the Network Beacon when
+ * CONFIG_DECT_PHY_MAC_SAMPLE_NETWORK_BEACON is set. The start request returns -EINVAL when no
+ * cluster runs, -EBUSY when it is paused and -EALREADY when the Network Beacon is sent. The
+ * stop request returns -EALREADY when it is not sent. The channel is the Network Beacon channel
+ * of the request, and 0 takes the channel of the configuration, see dect_phy_mac_nwb.h.
+ */
+int dect_phy_mac_cluster_beacon_nw_start(uint16_t channel);
+int dect_phy_mac_cluster_beacon_nw_stop(void);
+bool dect_phy_mac_cluster_beacon_nw_running(void);
+/* Requested Network Beacon period, used at the next start of the Network Beacon */
+void dect_phy_mac_cluster_beacon_nw_period_set(uint16_t period_ms);
 bool dect_phy_mac_cluster_beacon_direct_active(void);
 
 uint64_t dect_phy_mac_cluster_beacon_last_tx_frame_time_get(void);

@@ -17,6 +17,7 @@
 #include "mac/dect_phy_mac_ft_assoc.h"
 #include "mac/dect_phy_mac_liveness.h"
 #include "mac/dect_phy_mac_mesh.h"
+#include "mac/dect_phy_mac_nwb.h"
 #include "mac/dect_phy_mac_security.h"
 
 #define STORAGE_TREE "dect_phy_mac_sample_l2"
@@ -75,6 +76,26 @@ static int settings_set(const char *name, size_t len, settings_read_cb read_cb, 
 SETTINGS_STATIC_HANDLER_DEFINE(dect_phy_mac_sample_l2, STORAGE_TREE, NULL, settings_set, NULL,
 			       NULL);
 
+/* TS 103 636-4 V2.2.1, Table 6.4.2.2-1: the Network Beacon periods in the order of the enum */
+static const uint16_t nw_beacon_periods_ms[] = {50, 100, 500, 1000, 1500, 2000, 4000};
+
+static uint16_t nw_period_ms(enum dect_nw_beacon_period period)
+{
+	return period < ARRAY_SIZE(nw_beacon_periods_ms) ? nw_beacon_periods_ms[period] : 0;
+}
+
+/* The shortest period that is not shorter than the Kconfig default */
+static enum dect_nw_beacon_period nw_period_default(void)
+{
+	for (int i = 0; i < ARRAY_SIZE(nw_beacon_periods_ms); i++) {
+		if (nw_beacon_periods_ms[i] >=
+		    CONFIG_DECT_PHY_MAC_SAMPLE_NETWORK_BEACON_PERIOD_MS) {
+			return i;
+		}
+	}
+	return DECT_NW_BEACON_PERIOD_4000MS;
+}
+
 static void defaults(struct dect_settings *s)
 {
 	*s = (struct dect_settings){
@@ -111,7 +132,10 @@ static void defaults(struct dect_settings *s)
 			.fill_percentage = DECT_SETTINGS_RACH_DEFAULT_FILL_PERCENTAGE,
 		},
 		.performance_profile = DECT_SETTINGS_PROFILE_BALANCED,
-		.nw_beacon.channel = DECT_NW_BEACON_CHANNEL_NOT_USED,
+		.nw_beacon = {
+			.channel = DECT_NW_BEACON_CHANNEL_NOT_USED,
+			.beacon_period = nw_period_default(),
+		},
 		.association = {
 			.max_beacon_rx_failures =
 				CONFIG_DECT_PHY_MAC_SAMPLE_PT_MAX_BEACON_RX_FAILURES,
@@ -256,7 +280,8 @@ static uint16_t validate(const struct dect_settings *s)
 	if (s->performance_profile > DECT_SETTINGS_PROFILE_THROUGHPUT) {
 		bad |= DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
 	}
-	if (s->nw_beacon.channel != DECT_NW_BEACON_CHANNEL_NOT_USED) {
+	if (!dect_phy_mac_nwb_channel_setting_valid(s->band_nbr, s->nw_beacon.channel) ||
+	    !nw_period_ms(s->nw_beacon.beacon_period)) {
 		bad |= DECT_SETTINGS_WRITE_SCOPE_NW_BEACON;
 	}
 	if (s->association.min_sensitivity_dbm > 0) {
@@ -318,6 +343,8 @@ static void apply(const struct dect_settings *s)
 		period_ms(s->cluster.beacon_period), s->network_join.target_ft_long_rd_id,
 		s->cluster.max_beacon_tx_power_dbm, s->cluster.max_cluster_power_dbm,
 		s->cluster.max_num_neighbors, s->association.min_sensitivity_dbm);
+	dect_phy_mac_cluster_beacon_nw_period_set(nw_period_ms(s->nw_beacon.beacon_period));
+	dect_phy_mac_nwb_channel_set(s->nw_beacon.channel);
 	dect_common_settings_mac_pt_ul_period_apply(s->performance_profile ==
 						    DECT_SETTINGS_PROFILE_POWER);
 	dect_common_settings_mac_neighbor_inactivity_apply(

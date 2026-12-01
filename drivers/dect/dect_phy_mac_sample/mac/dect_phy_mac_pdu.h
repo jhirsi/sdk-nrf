@@ -285,6 +285,18 @@ bool dect_phy_mac_pdu_access_token_decode(const uint8_t *data, uint16_t length,
 bool dect_phy_mac_pdu_network_beacon_decode(const uint8_t *data, uint16_t length,
 					   dect_phy_mac_network_beacon_t *beacon);
 
+/* TS 103 636-4 V2.2.1, Figure 6.4.2.2-1: octets of the Network Beacon IE without the optional
+ * Clusters Max TX Power, Current cluster channel and Additional Network Beacon Channels fields.
+ */
+#define DECT_PHY_MAC_NETWORK_BEACON_MIN_LEN 8
+
+/* Length of the encoded Network Beacon IE without the MUX header */
+uint16_t dect_phy_mac_pdu_network_beacon_length_get(const dect_phy_mac_network_beacon_t *beacon);
+
+/* Writes the Network Beacon IE, Table 6.4.2.2-1, and returns the end of it */
+uint8_t *dect_phy_mac_pdu_network_beacon_encode(const dect_phy_mac_network_beacon_t *beacon,
+						uint8_t *target_ptr);
+
 /**************************************************************************************************/
 
 /* MAC spec: Table 6.4.2.4-2: Association Setup Cause IE */

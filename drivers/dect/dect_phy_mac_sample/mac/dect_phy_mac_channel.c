@@ -17,13 +17,11 @@
 #include "dect_phy_scan.h"
 #include "dect_phy_api_scheduler.h"
 #include "dect_phy_mac_nbr.h"
+#include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_channel.h"
 #include "dect_phy_mac_radio.h"
 
 extern struct k_work_q dect_phy_ctrl_work_q;
-
-#define CHANNEL_HANDLE_FIRST 600000
-#define CHANNEL_HANDLE_LAST 699999
 
 /* Below a quarter of the scheduler window, so scheduler flow control does not defer it. */
 #define CHANNEL_LEAD_MS 50
@@ -37,6 +35,8 @@ struct channel_candidate {
 	uint16_t channel;
 	uint16_t samples;
 	bool usable;
+	/* The channel of the running cluster, sampled to rank the others against it */
+	bool current;
 	int possible;
 	int8_t peak;
 };
@@ -51,7 +51,7 @@ static struct {
 	bool reselect;
 	uint8_t candidate_count;
 	uint8_t candidate_index;
-	struct channel_candidate candidates[DECT_PHY_MAC_CHANNEL_RESELECT_MAX];
+	struct channel_candidate candidates[DECT_PHY_MAC_CHANNEL_RESELECT_MAX + 1];
 	int status;
 	uint32_t handle;
 	uint16_t band;
@@ -63,7 +63,10 @@ static struct {
 	uint16_t best_channel;
 	int best_possible;
 	int8_t best_rssi;
-	uint16_t parents[DECT_PHY_MAC_MAX_NEIGBORS];
+	uint16_t window_count;
+	bool window_has_free;
+	/* The channels that the survey leaves out: the parents and the clusters of the network */
+	uint16_t parents[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX];
 	int parent_count;
 	uint16_t previous_channel;
 	/* The channel dwell can span several frame-aligned measurement windows. */
@@ -92,7 +95,7 @@ static struct {
 	} diagnostics;
 	void (*callback)(int status, uint16_t channel);
 } survey;
-static uint32_t next_channel_handle = CHANNEL_HANDLE_FIRST;
+static uint32_t next_channel_handle = DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START;
 
 static uint16_t channel_next(void)
 {
@@ -168,7 +171,8 @@ static void channel_complete(struct dect_phy_common_op_completed_params *params,
 
 bool dect_phy_mac_channel_rssi(const struct nrf_modem_dect_phy_rssi_event *event)
 {
-	if (event->handle < CHANNEL_HANDLE_FIRST || event->handle > CHANNEL_HANDLE_LAST) {
+	if (event->handle < DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START ||
+	    event->handle > DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_END) {
 		return false;
 	}
 	k_spinlock_key_t key = k_spin_lock(&survey.lock);
@@ -473,8 +477,9 @@ static void channel_reselect_next(void)
 {
 	survey.candidate_index = (survey.candidate_index + 1) % survey.candidate_count;
 	survey.channel = survey.candidates[survey.candidate_index].channel;
-	survey.handle = dect_phy_ops_handle_next(&next_channel_handle, CHANNEL_HANDLE_FIRST,
-						 CHANNEL_HANDLE_LAST);
+	survey.handle = dect_phy_ops_handle_next(&next_channel_handle,
+						 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START,
+						 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_END);
 	if (channel_schedule(false)) {
 		/* A busy radio only delays the next sample; the survey runs until stopped. */
 		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &channel_retry_work,
@@ -522,7 +527,8 @@ static void channel_worker(struct k_work *work)
 	}
 	if (completed && next_window) {
 		survey.handle = dect_phy_ops_handle_next(&next_channel_handle,
-							 CHANNEL_HANDLE_FIRST, CHANNEL_HANDLE_LAST);
+							 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START,
+							 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_END);
 		status = channel_schedule(true);
 		if (status) {
 			channel_finish(status, 0);
@@ -552,8 +558,9 @@ static void channel_worker(struct k_work *work)
 		channel_finish(survey.best_channel ? 0 : -ENODATA, survey.best_channel);
 		return;
 	}
-	survey.handle = dect_phy_ops_handle_next(&next_channel_handle, CHANNEL_HANDLE_FIRST,
-						 CHANNEL_HANDLE_LAST);
+	survey.handle = dect_phy_ops_handle_next(&next_channel_handle,
+						 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START,
+						 DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_END);
 	status = channel_schedule(false);
 	if (status) {
 		channel_finish(status, 0);
@@ -632,7 +639,7 @@ int dect_phy_mac_channel_reselect_start(uint16_t band, uint16_t current,
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	uint16_t minimum = dect_common_utils_channel_min_on_band(band);
 	uint16_t maximum = dect_common_utils_channel_max_on_band(band);
-	struct channel_candidate candidates[DECT_PHY_MAC_CHANNEL_RESELECT_MAX];
+	struct channel_candidate candidates[DECT_PHY_MAC_CHANNEL_RESELECT_MAX + 1];
 	int count = 0;
 
 	if (excluded_count < 0 || (excluded_count && !excluded) || !minimum ||
@@ -640,7 +647,8 @@ int dect_phy_mac_channel_reselect_start(uint16_t band, uint16_t current,
 		return -EINVAL;
 	}
 	/* Candidates follow the current channel in band order, which bounds wide bands. */
-	for (uint32_t ch = current + 1; ch != current && count < ARRAY_SIZE(candidates); ch++) {
+	for (uint32_t ch = current + 1; ch != current && count < DECT_PHY_MAC_CHANNEL_RESELECT_MAX;
+	     ch++) {
 		if (ch > maximum) {
 			ch = minimum;
 			if (ch == current) {
@@ -659,6 +667,14 @@ int dect_phy_mac_channel_reselect_start(uint16_t band, uint16_t current,
 	if (!count) {
 		return -ENODATA;
 	}
+	/* The current channel is the last sample of a round. It is only a reference for
+	 * dect_phy_mac_channel_reselect_least_busy(), and is never chosen.
+	 */
+	candidates[count++] = (struct channel_candidate) {
+		.channel = current,
+		.usable = true,
+		.current = true,
+	};
 	k_spinlock_key_t key = k_spin_lock(&survey.lock);
 
 	if (survey.active) {
@@ -693,13 +709,44 @@ uint16_t dect_phy_mac_channel_reselect_best(void)
 		const struct channel_candidate *candidate = &survey.candidates[i];
 
 		/* Same ranking as the start survey: fewer possible subslots, then lower peak. */
-		if (!candidate->samples || !candidate->usable) {
+		if (!candidate->samples || !candidate->usable || candidate->current) {
 			continue;
 		}
 		if (!best || candidate->possible < best->possible ||
 		    (candidate->possible == best->possible && candidate->peak < best->peak)) {
 			best = candidate;
 		}
+	}
+	uint16_t channel = best ? best->channel : 0;
+
+	k_spin_unlock(&survey.lock, key);
+	return channel;
+}
+
+uint16_t dect_phy_mac_channel_reselect_least_busy(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&survey.lock);
+	const struct channel_candidate *current = NULL;
+	const struct channel_candidate *best = NULL;
+
+	for (int i = 0; survey.active && survey.reselect && i < survey.candidate_count; i++) {
+		const struct channel_candidate *candidate = &survey.candidates[i];
+
+		if (!candidate->samples) {
+			continue;
+		}
+		if (candidate->current) {
+			current = candidate;
+		} else if (!best || candidate->possible < best->possible ||
+			   (candidate->possible == best->possible &&
+			    candidate->peak < best->peak)) {
+			best = candidate;
+		}
+	}
+	/* Without a measurement of the current channel there is nothing to compare with. */
+	if (!current || !best || best->possible > current->possible ||
+	    (best->possible == current->possible && best->peak >= current->peak)) {
+		best = NULL;
 	}
 	uint16_t channel = best ? best->channel : 0;
 

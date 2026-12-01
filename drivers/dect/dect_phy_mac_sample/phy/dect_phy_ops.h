@@ -72,6 +72,7 @@ struct dect_phy_common_op_event_msgq_item {
 
 #define DECT_PHY_RADIO_MODE_CONFIG_HANDLE 70
 
+#define DECT_PHY_MAC_BEACON_NW_TX_HANDLE	 98
 #define DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE 99
 
 #define DECT_PHY_MAC_BEACON_TX_HANDLE		 100
@@ -102,7 +103,9 @@ struct dect_phy_common_op_event_msgq_item {
 #define DECT_PHY_MAC_CLIENT_HARQ_RX_HANDLE		1034
 #define DECT_PHY_MAC_CLIENT_HARQ_RETX_TX_HANDLE	1035
 
-/* Dynamic attempt identities, separate from the scheduler's incrementing handle ranges. */
+/* Dynamic attempt identities, separate from the scheduler's incrementing handle ranges.
+ * Keep every range of this block free of overlap: add a new range after the last one.
+ */
 #define DECT_PHY_MAC_CLIENT_HARQ_OP_HANDLE_START 100000U
 #define DECT_PHY_MAC_CLIENT_HARQ_OP_HANDLE_END   199999U
 #define DECT_PHY_MAC_BEACON_HARQ_TX_HANDLE_START 200000U
@@ -131,6 +134,22 @@ struct dect_phy_common_op_event_msgq_item {
 #define DECT_PHY_MAC_CHILD_RELEASE_HANDLE_IN_RANGE(x) \
 	((x) >= DECT_PHY_MAC_CHILD_RELEASE_HANDLE_START && \
 	 (x) <= DECT_PHY_MAC_CHILD_RELEASE_HANDLE_END)
+
+/* Survey of the cluster channel selection */
+#define DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_START 600000U
+#define DECT_PHY_MAC_CHANNEL_SURVEY_HANDLE_END   699999U
+
+/* Scans of the PT mesh discovery */
+#define DECT_PHY_MAC_MESH_SCAN_HANDLE_START 700000U
+#define DECT_PHY_MAC_MESH_SCAN_HANDLE_END   799999U
+
+/* Listen on the Network Beacon channel before the cluster channel is selected */
+#define DECT_PHY_MAC_NWB_LISTEN_HANDLE_START 800000U
+#define DECT_PHY_MAC_NWB_LISTEN_HANDLE_END   899999U
+
+/* DLC TX attempts of the PT */
+#define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START 0x5E000001U
+#define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END   0x5EFFFFFFU
 
 /* Returns the next handle of the [first, last] range and advances *next, wrapping to first
  * after last as the scheduler does for its handle ranges. A handle is reused only after the
