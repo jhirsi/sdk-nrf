@@ -27,6 +27,8 @@ struct dect_phy_mac_ft_assoc_tx_info {
 	uint16_t short_rd_id;
 	uint8_t mcs;
 	int8_t tx_power_dbm;
+	/* Cause of a Release (enum dect_phy_mac_association_rel_cause) */
+	uint8_t release_cause;
 
 	/* No more queued data for the PT after this TX occasion */
 	bool queue_empty;
@@ -61,6 +63,14 @@ void dect_phy_mac_ft_assoc_pt_remove(uint32_t long_rd_id);
 void dect_phy_mac_ft_assoc_pt_remove_reason(uint32_t long_rd_id, uint8_t cause,
 					   bool neighbor_initiated);
 void dect_phy_mac_ft_assoc_clear_all(void);
+
+/* The PT was heard: an uplink transmission from it restarts the inactivity time. */
+void dect_phy_mac_ft_assoc_pt_heard(uint32_t long_rd_id);
+/* ULPeriod of the PT in milliseconds from its association request, 0 when it gave none.
+ * An FT that does not hear the PT for this period and the retransmission allowance releases it
+ * with the long inactivity cause.
+ */
+void dect_phy_mac_ft_assoc_pt_ul_period_set(uint32_t long_rd_id, uint32_t ul_period_ms);
 
 bool dect_phy_mac_ft_assoc_pt_is_associated(uint32_t long_rd_id);
 bool dect_phy_mac_ft_assoc_peer_matches(uint32_t id, uint16_t short_id);

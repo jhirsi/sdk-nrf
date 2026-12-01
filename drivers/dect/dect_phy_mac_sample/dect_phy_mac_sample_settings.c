@@ -98,6 +98,8 @@ static void defaults(struct dect_settings *s)
 			.beacon_period = DECT_CLUSTER_BEACON_PERIOD_2000MS,
 			.max_num_neighbors = DECT_PHY_MAC_FT_ASSOC_MAX_PTS,
 			.rach_conf_resp_win_length = DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN,
+			.neighbor_inactivity_disconnect_timer_ms =
+				CONFIG_DECT_PHY_MAC_SAMPLE_FT_NEIGHBOR_INACTIVITY_TIMER_MS,
 		},
 		.rach = {
 			.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT,
@@ -238,7 +240,6 @@ static uint16_t validate(const struct dect_settings *s)
 	    !power_valid(s->cluster.max_cluster_power_dbm) ||
 	    !s->cluster.max_num_neighbors ||
 	    s->cluster.max_num_neighbors > DECT_PHY_MAC_FT_ASSOC_MAX_PTS ||
-	    s->cluster.neighbor_inactivity_disconnect_timer_ms ||
 	    s->cluster.channel_loaded_percent || s->cluster.rach_conf_resp_win_length > 15) {
 		bad |= DECT_SETTINGS_WRITE_SCOPE_CLUSTER;
 	}
@@ -317,6 +318,10 @@ static void apply(const struct dect_settings *s)
 		period_ms(s->cluster.beacon_period), s->network_join.target_ft_long_rd_id,
 		s->cluster.max_beacon_tx_power_dbm, s->cluster.max_cluster_power_dbm,
 		s->cluster.max_num_neighbors, s->association.min_sensitivity_dbm);
+	dect_common_settings_mac_pt_ul_period_apply(s->performance_profile ==
+						    DECT_SETTINGS_PROFILE_POWER);
+	dect_common_settings_mac_neighbor_inactivity_apply(
+		s->cluster.neighbor_inactivity_disconnect_timer_ms);
 	dect_common_settings_dlc_apply(s->dlc.sdu_lifetime,
 				       s->dlc.discard_timer_release_assoc_count);
 	dect_phy_mac_security_configure(

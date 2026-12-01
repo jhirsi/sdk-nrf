@@ -1268,12 +1268,19 @@ static int send(const struct device *dev, struct net_pkt *pkt)
 	source = relay_source_get(pkt);
 
 	k_mutex_lock(&driver_lock, K_FOREVER);
+	/* With CONFIG_DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER only a parent without Mesh
+	 * support gets data without a routing header. A Mesh parent gets the routing header of
+	 * TS 103 636-5 V2.2.1 clause 5.2.8.4.1 and Annex C.2.2.1, also for data addressed to the
+	 * parent itself. Without the option, data addressed to the parent is always direct.
+	 */
 	direct_parent = !source && driver.parent &&
 			!dect_common_settings_mac_backend_get() &&
 			((destination == DECT_PHY_MAC_ROUTE_BACKEND_ID &&
 			  dect_phy_mac_mesh_parent_route_usable(driver.parent) &&
 			  !dect_phy_mac_client_parent_mesh(driver.parent)) ||
-			 destination == driver.parent);
+			 (destination == driver.parent &&
+			  (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER) ||
+			   !dect_phy_mac_client_parent_mesh(driver.parent))));
 	/* Headroom lets the route and SSR headers be written in place without another copy. */
 	buf = dect_phy_mac_mem_alloc(direct_parent ?
 				     length : DECT_PHY_MAC_ROUTE_TX_HEADROOM + length);

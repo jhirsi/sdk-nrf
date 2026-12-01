@@ -61,6 +61,17 @@ int8_t dect_common_settings_mac_min_sensitivity_get(void);
 void dect_common_settings_dlc_apply(uint8_t sdu_lifetime, uint8_t release_count);
 uint32_t dect_common_settings_dlc_release_window_ms_get(void);
 
+/* FT neighbor inactivity release timer in milliseconds, 0 disables it */
+void dect_common_settings_mac_neighbor_inactivity_apply(uint32_t timer_ms);
+uint32_t dect_common_settings_mac_neighbor_inactivity_get(void);
+
+/* ULPeriod code (Association Control IE) that the PT proposes in its next association request.
+ * A low power profile uses at least 5 minutes, which means fewer Keep Alive transmissions,
+ * otherwise CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD applies.
+ */
+void dect_common_settings_mac_pt_ul_period_apply(bool low_power);
+uint8_t dect_common_settings_mac_pt_ul_period_get(void);
+
 /* Capability bits match DECT_DEVICE_TYPE_FT/PT in the networking interface. */
 enum dect_phy_mac_device_type {
 	DECT_PHY_MAC_DEVICE_TYPE_FT = 1,

@@ -34,6 +34,7 @@
 #include "dect_phy_mac_harq.h"
 #include "dect_phy_mac_link.h"
 #include "dect_phy_mac_liveness.h"
+#include "dect_phy_mac_rach.h"
 #include "dect_phy_mac_client.h"
 #include "dect_phy_mac_sample_events.h"
 #include "dect_phy_mac_route.h"
@@ -120,7 +121,12 @@ struct dect_phy_mac_client_association_data {
 	uint32_t bg_scan_phy_handle;
 	bool bg_scan_ongoing;
 	uint8_t max_beacon_rx_failures;
-	uint16_t rach_cw;
+	/* CW_CURRENT and the timer dectRachResourceFailure */
+	struct dect_phy_mac_rach_state rach;
+	struct k_work_delayable rach_failure_work;
+	/* End of the random access response window of the Association Request in flight */
+	int64_t request_window_end_ms;
+	uint8_t request_attempts;
 
 	struct dect_phy_mac_nbr_info_list_item *target_nbr;
 	/* Parent Short RD ID linked to its Long RD ID in this association. */
@@ -222,6 +228,8 @@ static struct dect_phy_mac_client_data {
 	struct dect_phy_mac_client_association_data associations[DECT_PHY_MAC_MAX_PARENTS];
 
 	uint64_t last_tx_time_mdm_ticks;
+	/* End of the Association Release TX that is scheduled for the parent that was left */
+	uint64_t release_tx_end_mdm_ticks;
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	uint32_t next_harq_phy_op_handle;
@@ -269,6 +277,10 @@ static void association_state_set(struct dect_phy_mac_client_association_data *a
 
 	association->state = state;
 	if (state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED) {
+		dect_phy_mac_rach_state_reset(&association->rach);
+		association->request_window_end_ms = 0;
+		association->request_attempts = 0;
+		k_work_cancel_delayable(&association->rach_failure_work);
 		dect_phy_mac_link_peer_reset(association->target_long_rd_id);
 		dect_phy_mac_security_peer_retire(association->target_long_rd_id);
 	}
@@ -489,17 +501,25 @@ static int dect_phy_mac_client_parent_tx_enqueue(
 	return 0;
 }
 
-/* ETSI TS 103 636-4 V1.5.1, 5.3.4: missing response doubles CW; ACK/NACK resets it.
- * The signalled CW multipliers are defined in 6.4.3.4 (Random Access Resource IE).
+/* ETSI TS 103 636-4 V2.2.1, clause 5.3.4: a missing response doubles CW_CURRENT and starts the
+ * timer dectRachResourceFailure, and an ACK, a NACK or a MAC PDU response sets CW_CURRENT to
+ * CW_MIN and stops the timer. The signalled CW multipliers are defined in clause 6.4.3.4
+ * (Random Access Resource IE).
  */
 static void dect_phy_mac_client_rach_cw_update(
 	struct dect_phy_mac_client_association_data *association, bool collision)
 {
 	uint16_t minimum = association->target_nbr->ra_ie.cw_min_sig * 8U;
 	uint16_t maximum = association->target_nbr->ra_ie.cw_max_sig * 256U;
-	uint16_t current = MAX(association->rach_cw, minimum);
 
-	association->rach_cw = collision ? MIN(current * 2U, maximum) : minimum;
+	if (!collision) {
+		dect_phy_mac_rach_response(&association->rach, minimum);
+		return;
+	}
+	if (dect_phy_mac_rach_collision(&association->rach, minimum, maximum, k_uptime_get_32())) {
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->rach_failure_work,
+					    K_MSEC(DECT_PHY_MAC_RACH_RESOURCE_FAILURE_MS));
+	}
 }
 static int dect_phy_mac_client_rach_tx(struct dect_phy_mac_nbr_info_list_item *target_nbr,
 				struct dect_phy_mac_rach_tx_params *params);
@@ -508,6 +528,7 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 static int dect_phy_mac_client_keep_alive_tx(
 	struct dect_phy_mac_client_association_data *association_data, const char *cause);
 static void dect_phy_mac_client_associate_resp_timeout_worker(struct k_work *work_item);
+static void client_rach_failure_worker(struct k_work *work_item);
 static void dect_phy_mac_client_rach_tx_worker(struct k_work *work_item);
 static int dect_phy_mac_client_dissociate_locked(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr,
@@ -2357,7 +2378,8 @@ static uint64_t client_rach_tx_time_select(
 		dect_phy_mac_client_association_data_get(target_nbr->long_rd_id);
 	uint16_t cw_min = target_nbr->ra_ie.cw_min_sig * 8U;
 	uint16_t cw_max = target_nbr->ra_ie.cw_max_sig * 256U;
-	uint16_t cw = association ? CLAMP(association->rach_cw, cw_min, cw_max) : cw_min;
+	uint16_t cw = association ? dect_phy_mac_rach_cw_get(&association->rach, cw_min, cw_max) :
+				  cw_min;
 	uint64_t unit = 2 * NRF_MODEM_DECT_SYMBOL_DURATION;
 	uint64_t duration = slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
 	uint64_t response_room = (DECT_PHY_MAC_CLIENT_RA_RESP_DELAY_SUBSLOTS +
@@ -2379,7 +2401,7 @@ static uint64_t client_rach_tx_time_select(
 		return 0;
 	}
 	if (association) {
-		association->rach_cw = cw;
+		association->rach.cw = cw;
 	}
 	/* Rejection sampling avoids modulo bias, including for non-power-of-two windows. */
 	do {
@@ -3762,6 +3784,40 @@ static int dect_phy_mac_client_association_req_pdu_encode(
 			dect_mac_warn("Association Control IE omitted from request: %d", err);
 		}
 	}
+	if (request->setup_cause != DECT_PHY_MAC_ASSOCIATION_SETUP_CAUSE_CHANGE_OP_MODE) {
+		/* TS 103 636-4 V2.2.1, clause 5.8.4: the Beacon Nonce is the HPC of a ciphered
+		 * beacon, or the nonce of the Access Token IE of a plain-text beacon.
+		 */
+		struct dect_phy_mac_nbr_info_list_item nbr;
+		uint32_t nonce = 0;
+		bool nonce_known;
+
+		if (dect_phy_mac_security_enabled()) {
+			nonce_known = dect_phy_mac_security_beacon_nonce_get(
+				params->target_long_rd_id, &nonce);
+			if (!nonce_known) {
+				dect_mac_error("No beacon of FT %u for the Beacon Nonce",
+					       params->target_long_rd_id);
+				dect_phy_mac_pdu_sdu_list_free(&sdu_list);
+				return -ENOENT;
+			}
+		} else {
+			/* An FT that sends no token (the option is off) has nothing to check */
+			nonce_known = dect_phy_mac_nbr_info_snapshot(params->target_long_rd_id,
+								     &nbr) &&
+				      nbr.beacon_msg.token_present;
+			if (nonce_known) {
+				nonce = nbr.beacon_msg.token_nonce;
+			}
+		}
+		if (nonce_known) {
+			err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
+			if (err) {
+				dect_phy_mac_pdu_sdu_list_free(&sdu_list);
+				return err;
+			}
+		}
+	}
 	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
 
 	/* Length so far  */
@@ -3849,7 +3905,7 @@ static int dect_phy_mac_client_associate_msg_send(
 			 * reception (CB_M 0) and proposes its association maintenance period.
 			 */
 			request.control_present = true;
-			request.control.ul_period = CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD;
+			request.control.ul_period = dect_common_settings_mac_pt_ul_period_get();
 		}
 	}
 #endif
@@ -4008,6 +4064,19 @@ static int dect_phy_mac_client_associate_msg_send(
 	}
 
 scheduled:
+	/* ETSI TS 103 636-4 V2.2.1, clause 5.3.4: the response window of a request that expects a
+	 * MAC PDU is one frame (clause 6.4.3.4), starting at most half a frame after the start of
+	 * the transmission. The window ends with the response RX that is kept open above.
+	 */
+	uint64_t window_end = ra_start_mdm_ticks +
+			      slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS +
+			      2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t modem_now = dect_app_modem_time_now();
+
+	association->request_window_end_ms =
+		k_uptime_get() + DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS +
+		(window_end > modem_now ? MODEM_TICKS_TO_MS(window_end - modem_now) : 0);
+	association->request_attempts++;
 	dect_mac_print("Scheduled random access data TX/RX:\n"
 		   "  target long rd id %u (0x%08x), short rd id %u (0x%04x),\n"
 		   "  target 32bit nw id %u (0x%08x), tx pwr %d dbm,\n"
@@ -4048,7 +4117,11 @@ static void dect_phy_mac_client_association_data_init(void)
 		association_data->bg_scan_phy_handle = DECT_PHY_MAC_CLIENT_ASSOCIATED_BG_SCAN + i;
 		association_data->target_nbr = NULL;
 		association_data->bg_scan_ongoing = false;
-		association_data->rach_cw = 0;
+		dect_phy_mac_rach_state_reset(&association_data->rach);
+		association_data->request_window_end_ms = 0;
+		association_data->request_attempts = 0;
+		k_work_init_delayable(&association_data->rach_failure_work,
+				     client_rach_failure_worker);
 		association_data->association_resp_deadline_ms = 0;
 		association_data->association_tx_phy_handle = 0;
 		association_data->association_rx_phy_handle = 0;
@@ -4091,7 +4164,7 @@ static void dect_phy_mac_client_association_data_init(void)
 				      dect_phy_mac_client_harq_occasion_worker);
 		k_work_init_delayable(&association_data->liveness_work, client_liveness_worker);
 		dect_phy_mac_liveness_start(&association_data->liveness, 0);
-		association_data->ul_period = CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD;
+		association_data->ul_period = dect_common_settings_mac_pt_ul_period_get();
 		association_data->maintenance_keep_alive_pending = false;
 #endif
 	}
@@ -4164,6 +4237,73 @@ static void dect_phy_mac_client_association_abort(
 	}
 }
 
+/* Response wait of an Association Request, from the TX to the end of the attempt */
+static int64_t client_association_resp_wait_ms(
+	const struct dect_phy_mac_client_association_data *association)
+{
+	int32_t period_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		association->target_nbr->beacon_msg.cluster_beacon_period);
+
+	return MAX(DECT_PHY_MAC_CLIENT_ASSOCIATION_RESP_WAIT_TIME_SEC * MSEC_PER_SEC,
+		   (int64_t)period_ms * 2 + 2 * DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS);
+}
+
+/* ETSI TS 103 636-4 V2.2.1, clause 5.3.4: an Association Request without a response in the
+ * random access response window is a collision. CW_CURRENT doubles, the timer
+ * dectRachResourceFailure starts and a new random access procedure follows (clause 5.3.3).
+ * The number of transmissions is limited by
+ * CONFIG_DECT_PHY_MAC_SAMPLE_ASSOCIATION_REQUEST_ATTEMPTS. After the last transmission, the
+ * response deadline of the caller ends the attempt.
+ */
+static void client_request_response_window_check(
+	struct dect_phy_mac_client_association_data *association)
+{
+	int64_t now_ms = k_uptime_get();
+	struct dect_phy_mac_associate_params params = {
+		.target_long_rd_id = association->target_long_rd_id,
+		.mcs = association->tx_mcs,
+		.tx_power_dbm = association->tx_power_dbm,
+	};
+	int ret;
+
+	if (association->association_request_pending || !association->request_window_end_ms ||
+	    now_ms < association->request_window_end_ms || !association->target_nbr) {
+		return;
+	}
+	association->request_window_end_ms = 0;
+	dect_phy_mac_client_rach_cw_update(association, true);
+	if (association->request_attempts >=
+		    DECT_PHY_MAC_RACH_REQUEST_ATTEMPTS ||
+	    dect_phy_mac_rach_failure_expired(&association->rach, (uint32_t)now_ms)) {
+		/* A late response is still accepted until the response deadline */
+		dect_mac_warn("No response to the Association Request to FT %u after %u "
+			      "transmissions", association->target_long_rd_id,
+			      association->request_attempts);
+		return;
+	}
+	dect_mac_warn("No response to the Association Request to FT %u: collision, CW %u, "
+		      "transmission %u of %u", association->target_long_rd_id,
+		      association->rach.cw, association->request_attempts + 1U,
+		      DECT_PHY_MAC_RACH_REQUEST_ATTEMPTS);
+	association->association_request_beacon_time =
+		association->target_nbr->time_rcvd_mdm_ticks;
+	ret = dect_phy_mac_client_associate_msg_send(association->target_nbr, &params,
+						     association);
+	if (!ret) {
+		association->association_resp_deadline_ms =
+			k_uptime_get() + client_association_resp_wait_ms(association);
+	} else if (ret == -EAGAIN) {
+		/* The RACH resources are not valid until the next beacon */
+		association->association_request_pending = true;
+		association->association_resp_deadline_ms =
+			k_uptime_get() + client_association_resp_wait_ms(association);
+	} else {
+		dect_mac_error("Association Request to FT %u cannot be repeated: %d",
+			       association->target_long_rd_id, ret);
+		association->association_resp_deadline_ms = now_ms;
+	}
+}
+
 static void dect_phy_mac_client_associate_resp_timeout_worker_locked(struct k_work *work_item)
 {
 	struct k_work_delayable *delayable_work = k_work_delayable_from_work(work_item);
@@ -4173,6 +4313,7 @@ static void dect_phy_mac_client_associate_resp_timeout_worker_locked(struct k_wo
 	int64_t remaining_ms;
 
 	if (association_data->mode_change_pending) {
+		client_request_response_window_check(association_data);
 		remaining_ms = association_data->association_resp_deadline_ms - k_uptime_get();
 		if (remaining_ms <= 0) {
 			dect_mac_warn("Parent %u operating-mode update timed out",
@@ -4223,6 +4364,7 @@ static void dect_phy_mac_client_associate_resp_timeout_worker_locked(struct k_wo
 	    association_data->association_resp_deadline_ms == 0) {
 		return;
 	}
+	client_request_response_window_check(association_data);
 	remaining_ms = association_data->association_resp_deadline_ms - k_uptime_get();
 
 	if (remaining_ms > 0 && association_data->association_request_pending) {
@@ -4271,6 +4413,11 @@ static void dect_phy_mac_client_associate_resp_timeout_worker_locked(struct k_wo
 		}
 	}
 	if (remaining_ms > 0) {
+		if (association_data->request_window_end_ms) {
+			/* Wake up at the end of the response window */
+			remaining_ms = CLAMP(association_data->request_window_end_ms -
+						     k_uptime_get(), 1, remaining_ms);
+		}
 		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q,
 					    &association_data->association_resp_wait_work,
 					    K_MSEC(remaining_ms));
@@ -4423,9 +4570,17 @@ static int dect_phy_mac_client_associate_locked(
 			   params->target_long_rd_id);
 	}
 	association_data->association_resp_deadline_ms = k_uptime_get() + wait_ms;
+
+	int64_t first_wake_ms = acquiring ? MIN(wait_ms, 100) : wait_ms;
+
+	if (association_data->request_window_end_ms) {
+		/* The worker checks the response window when it ends */
+		first_wake_ms = CLAMP(association_data->request_window_end_ms - k_uptime_get(), 1,
+				      first_wake_ms);
+	}
 	k_work_reschedule_for_queue(&dect_phy_ctrl_work_q,
 				  &association_data->association_resp_wait_work,
-				  K_MSEC(acquiring ? MIN(wait_ms, 100) : wait_ms));
+				  K_MSEC(first_wake_ms));
 	return 0;
 }
 
@@ -4520,6 +4675,7 @@ static void dect_phy_mac_client_associate_resp_handle_locked(
 		if (association_resp->ack_bit) {
 			association_data->parent_mesh = capability->mesh;
 		}
+		dect_phy_mac_client_rach_cw_update(association_data, false);
 		dect_phy_mac_client_mode_change_complete(association_data,
 			association_resp->ack_bit ? DECT_PHY_MAC_CLIENT_MODE_ACCEPTED :
 						   DECT_PHY_MAC_CLIENT_MODE_UNCHANGED);
@@ -4535,8 +4691,22 @@ static void dect_phy_mac_client_associate_resp_handle_locked(
 			(__func__), common_header->transmitter_id);
 		return;
 	}
+	/* TS 103 636-4 V2.2.1, clause 5.8.4: an accepting response is valid only with the
+	 * Association Nonce, which is the HPC that the request used. Otherwise it is discarded
+	 * and the request times out.
+	 */
+	if (dect_phy_mac_security_enabled() && association_resp->ack_bit &&
+	    (!association_resp->token_present ||
+	     !dect_phy_mac_security_association_nonce_valid(common_header->transmitter_id,
+							    association_resp->token_nonce))) {
+		dect_mac_warn("Discard association response of %u: Association Nonce %s",
+			      common_header->transmitter_id,
+			      association_resp->token_present ? "mismatch" : "missing");
+		return;
+	}
 	k_work_cancel_delayable(&association_data->association_resp_wait_work);
 	association_data->association_resp_deadline_ms = 0;
+	association_data->request_window_end_ms = 0;
 	if (!association_resp->ack_bit) {
 		dect_mac_warn("Parent %u rejected association (cause %u)",
 			  common_header->transmitter_id, association_resp->reject_cause);
@@ -4590,7 +4760,7 @@ static void dect_phy_mac_client_associate_resp_handle_locked(
 	 */
 	association_data->ul_period = association_resp->control_present ?
 					      association_resp->control.ul_period :
-					      CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD;
+					      dect_common_settings_mac_pt_ul_period_get();
 #endif
 	association_data->parent_short_rd_id = association_data->target_nbr->short_rd_id;
 	dect_phy_mac_rd_id_in_use(association_data->parent_short_rd_id);
@@ -4817,6 +4987,8 @@ static int dect_phy_mac_client_dissociate_msg_send(
 		return ret;
 	}
 	client_data.last_tx_time_mdm_ticks = ra_start_mdm_ticks;
+	client_data.release_tx_end_mdm_ticks =
+		ra_start_mdm_ticks + slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
 
 	dect_mac_print("Scheduled random access data TX/RX:\n"
 		   "  target long rd id %u (0x%08x), short rd id %u (0x%04x),\n"
@@ -4829,6 +5001,21 @@ static int dect_phy_mac_client_dissociate_msg_send(
 		   beacon_interval_ms, ra_start_mdm_ticks, beacon_received);
 
 	return 0;
+}
+
+uint32_t dect_phy_mac_client_release_tx_wait_ms(void)
+{
+	uint64_t now = dect_app_modem_time_now();
+	uint64_t end;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	end = client_data.release_tx_end_mdm_ticks;
+	k_mutex_unlock(&client_lock);
+	if (end <= now) {
+		return 0;
+	}
+	/* The margin covers the completion event of the operation */
+	return (uint32_t)MODEM_TICKS_TO_MS(end - now) + DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS;
 }
 
 static int dect_phy_mac_client_dissociate_locked(
@@ -4939,6 +5126,7 @@ static void dect_phy_mac_client_mode_change_complete(
 
 	k_work_cancel_delayable(&association->association_resp_wait_work);
 	association->association_resp_deadline_ms = 0;
+	association->request_window_end_ms = 0;
 	dect_phy_mac_client_association_ops_cancel(association);
 	association->mode_change_pending = false;
 	if (result != DECT_PHY_MAC_CLIENT_MODE_UNCHANGED) {
@@ -5549,6 +5737,69 @@ bool dect_phy_mac_client_association_exists(uint32_t target_long_rd_id)
 
 	k_mutex_unlock(&client_lock);
 	return exists;
+}
+
+void dect_phy_mac_client_parent_resource_received(uint32_t long_rd_id)
+{
+	struct dect_phy_mac_client_association_data *association;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	association = dect_phy_mac_client_association_data_get(long_rd_id);
+	if (association) {
+		dect_phy_mac_rach_resource_received(&association->rach);
+	}
+	k_mutex_unlock(&client_lock);
+}
+
+/* ETSI TS 103 636-4 V2.2.1, clause 5.3.3: when the timer dectRachResourceFailure expires, the
+ * RACH resources are invalid, the association is released (clause 5.8.6) and the selection
+ * of an RD starts again (clause 5.1.4).
+ */
+static void client_rach_failure_worker_locked(struct k_work *work_item)
+{
+	struct dect_phy_mac_client_association_data *association =
+		CONTAINER_OF(k_work_delayable_from_work(work_item),
+			     struct dect_phy_mac_client_association_data, rach_failure_work);
+	uint32_t now_ms = k_uptime_get_32();
+	uint32_t remaining_ms;
+
+	if (!association->rach.failure_running) {
+		return;
+	}
+	remaining_ms = dect_phy_mac_rach_failure_remaining_ms(&association->rach, now_ms);
+	if (remaining_ms) {
+		/* The timer was stopped and started again after this work was queued */
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->rach_failure_work,
+					    K_MSEC(remaining_ms));
+		return;
+	}
+	association->rach.failure_running = false;
+	if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED &&
+	    association->target_nbr) {
+		struct dect_phy_mac_associate_params params = {
+			.target_long_rd_id = association->target_long_rd_id,
+			.tx_power_dbm = dect_common_settings_ref_get()->tx.power_dbm,
+		};
+
+		dect_mac_warn("Parent long RD ID %u: no random access response for %u ms; "
+			      "releasing association for reacquisition",
+			      params.target_long_rd_id, DECT_PHY_MAC_RACH_RESOURCE_FAILURE_MS);
+		(void)dect_phy_mac_client_dissociate_locked(association->target_nbr, &params,
+			DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_LONG_INACTIVITY);
+	} else if (association->state ==
+		   DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_WAITING_ASSOCIATION_RESP) {
+		/* The response wait worker ends the association attempt */
+		association->association_resp_deadline_ms = k_uptime_get();
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q,
+					    &association->association_resp_wait_work, K_NO_WAIT);
+	}
+}
+
+static void client_rach_failure_worker(struct k_work *work_item)
+{
+	k_mutex_lock(&client_lock, K_FOREVER);
+	client_rach_failure_worker_locked(work_item);
+	k_mutex_unlock(&client_lock);
 }
 
 static void dect_phy_mac_client_associate_resp_timeout_worker(struct k_work *work_item)

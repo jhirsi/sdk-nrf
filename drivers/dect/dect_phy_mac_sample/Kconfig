@@ -206,7 +206,8 @@ config DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD
 	  UL_PERIOD: 0 is 10 s, 1 is 20 s, 2 is 48 s, 3 is 90 s, 4 is 5 min, 5 is 10 min,
 	  6 is 30 min, 7 is 1 h, 8 is 6 h, 9 is 12 h, 10 is 24 h and 11 is 48 h. The PT
 	  sends a Keep Alive to its parent when it has had no response from the parent
-	  for this long, clause 5.8.7.
+	  for this long, clause 5.8.7. The power performance profile proposes at least 5 min
+	  for the next association, to save Keep Alive transmissions.
 
 config DECT_PHY_MAC_SAMPLE_PT_KEEP_ALIVE_RETRY_MS
 	int "PT Keep Alive retry interval in milliseconds"
@@ -220,14 +221,68 @@ config DECT_PHY_MAC_SAMPLE_PT_KEEP_ALIVE_RETRY_MS
 config DECT_PHY_MAC_SAMPLE_ASSOCIATION_CONTROL_IE
 	bool "Association Control IE"
 	depends on DECT_PHY_MAC_SAMPLE_HARQ
+	default y
 	help
 	  The PT sends the Association Control IE of ETSI TS 103 636-4 V2.2.1,
 	  clause 6.4.3.18, in its Association Request with the configured ULPeriod.
 	  The FT always decodes the IE. It answers with the same IE only when this option
 	  is enabled and the PT sent one. The FT does not limit the ULPeriod.
-	  A peer that does not know the IE may reject the request. Leave this disabled
-	  for modem MAC peers until it is verified with them. The PT then uses the
+	  Clauses 5.8.4 and 5.8.5 require the IE in every request and response.
+	  A peer that does not know the IE may reject the request. Disable this option
+	  if a modem MAC peer rejects the association. The PT then uses the
 	  configured ULPeriod without telling the parent.
+
+config DECT_PHY_MAC_SAMPLE_ASSOCIATION_REQUEST_ATTEMPTS
+	int "Association Request transmissions"
+	range 1 16
+	default 4
+	help
+	  A PT repeats an Association Request that gets no response in the random access
+	  response window, with a doubled CW_CURRENT each time (ETSI TS 103 636-4 V2.2.1,
+	  clause 5.3.4). The clause sets no limit while the parent beacons keep stopping the
+	  timer dectRachResourceFailure, so this option is the limit of one association
+	  attempt. The attempt also ends when the timer expires. Use 1 to send the request
+	  only once.
+
+config DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN
+	bool "Access Token IE in plain-text beacons"
+	default y
+	select CSPRNG_NEEDED
+	help
+	  An FT without MAC security adds the Access Token IE of ETSI TS 103 636-4 V2.2.1,
+	  clause 6.4.3.19, after the Cluster Beacon message, as required by clause 5.8.2.
+	  The Beacon Nonce starts from a true random value after a reboot and increases for
+	  every encoded beacon. A PT without keys copies the nonce into its Association
+	  Request, and the FT rejects a request with a nonce that it has not sent recently.
+	  Without keys this shows only that the PT has heard a recent beacon.
+	  With MAC security Mode 1, this option has no effect: the beacons are ciphered and
+	  the HPC of the beacon is the Beacon Nonce of the Association Request.
+	  Disable the option if a peer that does not know the IE fails to decode the rest of
+	  the beacon, or sends no nonce in its request. The FT then accepts requests without
+	  the nonce.
+
+config DECT_PHY_MAC_SAMPLE_BEACON_NONCE_AGE_MS
+	int "Age of a Beacon Nonce that an FT accepts, in milliseconds"
+	range 100 600000
+	default 10000
+	help
+	  An FT accepts the Beacon Nonce of an Association Request when it put that nonce in a
+	  beacon, or used it as the HPC of a ciphered beacon, not longer ago than this time.
+	  ETSI TS 103 636-4 V2.2.1, clause 5.8.5, NOTE 1, leaves the limit of earlier nonces to
+	  implementation. A shorter time shortens the time in which a captured request can be
+	  replayed. The FT raises the time to two beacon periods plus one second, so that a PT
+	  can always answer the beacon that it heard last.
+
+config DECT_PHY_MAC_SAMPLE_FT_NEIGHBOR_INACTIVITY_TIMER_MS
+	int "Default FT neighbor inactivity release timer in milliseconds"
+	range 0 2147483647
+	default 1800000
+	help
+	  Default of cluster.neighbor_inactivity_disconnect_timer_ms. An FT releases a child PT
+	  with the long inactivity cause when it has not heard the PT for this long. The
+	  value matches the dect_mdm driver default. 0 disables the timer.
+	  The FT never releases a child earlier than the ULPeriod that the PT negotiated plus the
+	  retransmission allowance (ETSI TS 103 636-4 V2.2.1, clause 5.8.7).
 
 config DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_COUNT
 	int "Child paging attempt limit"
@@ -263,6 +318,18 @@ config DECT_PHY_MAC_SAMPLE_DLC_RX_CONTEXTS
 	  Each context retains one in-progress or delivered service 1 SDU until
 	  timeout or reuse. HARQ pipeline and large TX queues need more slots so
 	  fragments are not rejected with -ENOBUFS under load.
+
+config DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER
+	bool "Routing header for data to a Mesh parent"
+	default y
+	help
+	  Data that this RD originates for its parent, including the CDD Request, carries
+	  the routing header (Dest_Add 000, routing type 101) when the parent supports Mesh
+	  (ETSI TS 103 636-5 V2.2.1, clause 5.2.8.4.1 and Annex C.2.2.1). Such data needs only
+	  a usable link to the parent, not a usable route to the sink.
+	  A reference MAC peer may not accept the routing header in data addressed to
+	  itself. Disable this option to send such data without a routing header, as for a
+	  parent without Mesh support. Data for the backend still carries the routing header.
 
 config DECT_PHY_MAC_SAMPLE_MESH_SINK_HOLD_TIME
 	int "Mesh sink hold time in seconds"

@@ -36,6 +36,10 @@ int dect_phy_mac_client_associate(struct dect_phy_mac_nbr_info_list_item *target
 				  struct dect_phy_mac_associate_params *params);
 
 bool dect_phy_mac_client_association_ongoing(void);
+/* A Random Access Resource IE of the parent was received (TS 103 636-4 V2.2.1, clause 5.3.3) */
+void dect_phy_mac_client_parent_resource_received(uint32_t long_rd_id);
+/* Milliseconds until the Association Release TX that was scheduled last is over, 0 if none */
+uint32_t dect_phy_mac_client_release_tx_wait_ms(void);
 bool dect_phy_mac_client_is_active(void);
 /* Reconcile associated parents after a successful own-cluster start or stop. */
 void dect_phy_mac_client_cluster_state_changed(void);

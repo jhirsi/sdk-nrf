@@ -74,6 +74,17 @@ bool dect_phy_mac_liveness_failure(struct dect_phy_mac_liveness *liveness, uint3
 	return dect_phy_mac_liveness_release_due(liveness, now_ms, release_window_ms);
 }
 
+uint32_t dect_phy_mac_ft_inactivity_timeout_ms(uint32_t setting_ms, uint32_t ul_period_ms,
+					       uint32_t allowance_ms)
+{
+	uint64_t required = (uint64_t)ul_period_ms + allowance_ms;
+
+	if (setting_ms == 0) {
+		return 0;
+	}
+	return MAX((uint64_t)setting_ms, MIN(required, (uint64_t)UINT32_MAX));
+}
+
 uint32_t dect_phy_mac_liveness_keep_alive_wait_ms(const struct dect_phy_mac_liveness *liveness,
 						  uint32_t now_ms, uint32_t ul_period_ms)
 {

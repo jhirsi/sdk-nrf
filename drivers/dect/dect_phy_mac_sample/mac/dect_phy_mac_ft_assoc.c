@@ -23,6 +23,7 @@
 #include "dect_phy_mac_sample_events.h"
 #include "dect_phy_mac_harq.h"
 #include "dect_phy_mac_link.h"
+#include "dect_phy_mac_liveness.h"
 #include "dect_phy_mac_rd_id.h"
 
 struct dect_phy_mac_ft_assoc_pt {
@@ -45,6 +46,12 @@ struct dect_phy_mac_ft_assoc_pt {
 	uint32_t paging_fail_count;
 	uint32_t tx_occasion_count;
 	bool releasing;
+	/* Release cause (enum dect_phy_mac_association_rel_cause) of a Release started by the FT */
+	uint8_t release_cause;
+	/* Uptime in milliseconds when the PT was last heard */
+	uint32_t last_heard_ms;
+	/* ULPeriod of the PT in milliseconds, 0 when not given in the association request */
+	uint32_t ul_period_ms;
 	bool tx_preparing;
 	/* Encoded bytes taken from tx_queue by the TX occasion and not yet stored in HARQ */
 	uint16_t tx_preparing_bytes;
@@ -215,6 +222,7 @@ int dect_phy_mac_ft_assoc_pt_add_negotiated(uint32_t long_rd_id, uint16_t short_
 	}
 	memset(pt, 0, sizeof(*pt));
 	pt->in_use = true;
+	pt->last_heard_ms = k_uptime_get_32();
 	pt->long_rd_id = long_rd_id;
 	pt->short_rd_id = short_rd_id;
 	pt->tx_flow_ie_type = flow_id;
@@ -353,6 +361,25 @@ void dect_phy_mac_ft_assoc_pt_remove_reason(uint32_t long_rd_id, uint8_t cause,
 	k_spin_unlock(&ft_assoc_data.lock, key);
 }
 
+static void dect_phy_mac_ft_assoc_release_begin_locked(struct dect_phy_mac_ft_assoc_pt *pt,
+						       uint8_t mcs, int8_t power_dbm,
+						       uint8_t cause)
+{
+	pt->releasing = true;
+	pt->release_cause = cause;
+	pt->release_rounds = 0;
+	pt->release_failures = 0;
+	pt->release_handle = 0;
+	pt->release_submitting = false;
+	pt->paging_count = 0;
+	pt->tx_mcs = mcs;
+	pt->tx_power_dbm = power_dbm;
+	dect_phy_mac_dlc_tx_queue_flush(&pt->tx_queue);
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)) {
+		dect_phy_mac_harq_peer_reset(pt->long_rd_id);
+	}
+}
+
 int dect_phy_mac_ft_assoc_release_start(uint32_t long_rd_id, uint8_t mcs, int8_t power_dbm)
 {
 	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
@@ -362,18 +389,9 @@ int dect_phy_mac_ft_assoc_release_start(uint32_t long_rd_id, uint8_t mcs, int8_t
 	if (pt) {
 		ret = pt->releasing ? -EALREADY : 0;
 		if (!ret) {
-			pt->releasing = true;
-			pt->release_rounds = 0;
-			pt->release_failures = 0;
-			pt->release_handle = 0;
-			pt->release_submitting = false;
-			pt->paging_count = 0;
-			pt->tx_mcs = mcs;
-			pt->tx_power_dbm = power_dbm;
-			dect_phy_mac_dlc_tx_queue_flush(&pt->tx_queue);
-			if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)) {
-				dect_phy_mac_harq_peer_reset(long_rd_id);
-			}
+			dect_phy_mac_ft_assoc_release_begin_locked(
+				pt, mcs, power_dbm,
+				DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_CONN_TERMINATION);
 		}
 	}
 	k_spin_unlock(&ft_assoc_data.lock, key);
@@ -401,6 +419,7 @@ int dect_phy_mac_ft_assoc_release_claim(uint32_t long_rd_id,
 				.short_rd_id = pt->short_rd_id,
 				.mcs = pt->tx_mcs,
 				.tx_power_dbm = pt->tx_power_dbm,
+				.release_cause = pt->release_cause,
 				.queue_empty = true,
 			};
 			ret = 0;
@@ -427,8 +446,7 @@ void dect_phy_mac_ft_assoc_release_complete(uint32_t handle, bool success)
 		if (success || ++pt->release_failures >= DECT_PHY_MAC_FT_RELEASE_MAX_FAILURES) {
 			removed = pt->long_rd_id;
 			completed = true;
-			dect_phy_mac_ft_assoc_pt_remove_locked(pt,
-				DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_CONN_TERMINATION, false);
+			dect_phy_mac_ft_assoc_pt_remove_locked(pt, pt->release_cause, false);
 		}
 		break;
 	}
@@ -605,6 +623,7 @@ int dect_phy_mac_ft_assoc_harq_pcc_handle(
 
 		if (pt->in_use && pt->short_rd_id == short_rd_id) {
 			*long_rd_id_out = pt->long_rd_id;
+			pt->last_heard_ms = k_uptime_get_32();
 			ret = 0;
 			if (header->format == DECT_PHY_HEADER_FORMAT_000) {
 				uint8_t tx_limit, rx_limit;
@@ -761,11 +780,47 @@ static bool dect_phy_mac_ft_assoc_pt_tx_pending(struct dect_phy_mac_ft_assoc_pt 
 	       dect_phy_mac_harq_tx_pending(pt->long_rd_id);
 }
 
+static bool dect_phy_mac_ft_assoc_pt_inactive_locked(const struct dect_phy_mac_ft_assoc_pt *pt,
+						     uint32_t now_ms)
+{
+	uint32_t timeout = dect_phy_mac_ft_inactivity_timeout_ms(
+		dect_common_settings_mac_neighbor_inactivity_get(), pt->ul_period_ms,
+		dect_common_settings_dlc_release_window_ms_get());
+
+	return timeout && (now_ms - pt->last_heard_ms) >= timeout;
+}
+
+void dect_phy_mac_ft_assoc_pt_heard(uint32_t long_rd_id)
+{
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+
+	if (pt) {
+		pt->last_heard_ms = k_uptime_get_32();
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
+}
+
+void dect_phy_mac_ft_assoc_pt_ul_period_set(uint32_t long_rd_id, uint32_t ul_period_ms)
+{
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+
+	if (pt) {
+		pt->ul_period_ms = ul_period_ms;
+		pt->last_heard_ms = k_uptime_get_32();
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
+}
+
 int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_count,
 					    bool new_round)
 {
 	uint32_t failed_long_rd_ids[DECT_PHY_MAC_FT_ASSOC_MAX_PTS];
 	uint32_t removed_long_rd_ids[DECT_PHY_MAC_FT_ASSOC_MAX_PTS];
+	uint32_t inactive_long_rd_ids[DECT_PHY_MAC_FT_ASSOC_MAX_PTS];
+	uint32_t now_ms = k_uptime_get_32();
+	int inactive_count = 0;
 	int failed_count = 0;
 	int removed_count = 0;
 	int count = 0;
@@ -781,12 +836,21 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 		int i = (ft_assoc_data.round_start_index + n) % DECT_PHY_MAC_FT_ASSOC_MAX_PTS;
 		struct dect_phy_mac_ft_assoc_pt *pt = &ft_assoc_data.pts[i];
 
+		/* The PT is not heard for its ULPeriod and the retransmission allowance:
+		 * release it, which also frees the resources when it does not answer.
+		 */
+		if (new_round && pt->in_use && !pt->releasing &&
+		    dect_phy_mac_ft_assoc_pt_inactive_locked(pt, now_ms)) {
+			inactive_long_rd_ids[inactive_count++] = pt->long_rd_id;
+			dect_phy_mac_ft_assoc_release_begin_locked(
+				pt, 0, dect_common_settings_ref_get()->tx.power_dbm,
+				DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_LONG_INACTIVITY);
+		}
 		/* Do not time out a modem-accepted TX: its concrete radio token must drain. */
 		if (new_round && pt->in_use && pt->releasing && !pt->release_submitting &&
 		    ++pt->release_rounds > CONFIG_DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_COUNT) {
 			removed_long_rd_ids[removed_count++] = pt->long_rd_id;
-			dect_phy_mac_ft_assoc_pt_remove_locked(pt,
-				DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_CONN_TERMINATION, false);
+			dect_phy_mac_ft_assoc_pt_remove_locked(pt, pt->release_cause, false);
 			continue;
 		}
 		if (!pt->in_use || !dect_phy_mac_ft_assoc_pt_tx_pending(pt)) {
@@ -823,6 +887,10 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 	}
 	k_spin_unlock(&ft_assoc_data.lock, key);
 
+	for (int i = 0; i < inactive_count; i++) {
+		dect_mac_warn("Child %u not heard for its ULPeriod: releasing it",
+			      inactive_long_rd_ids[i]);
+	}
 	for (int i = 0; i < removed_count; i++) {
 		dect_mac_warn("Child %u removed locally: Release paging/resources exhausted; "
 			  "peer receipt not confirmed", removed_long_rd_ids[i]);

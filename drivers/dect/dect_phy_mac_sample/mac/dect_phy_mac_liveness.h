@@ -56,6 +56,14 @@ bool dect_phy_mac_liveness_failure(struct dect_phy_mac_liveness *liveness, uint3
 bool dect_phy_mac_liveness_release_due(const struct dect_phy_mac_liveness *liveness,
 				       uint32_t now_ms, uint32_t release_window_ms);
 
+/* Time in milliseconds without uplink after which an FT releases a child PT, or 0 when the
+ * timer is disabled by setting_ms 0. The timeout is at least the ULPeriod of the PT plus the
+ * allowance for retransmissions (ETSI TS 103 636-4 V2.2.1, clause 5.8.7), so that an idle PT
+ * with a long negotiated period is not released.
+ */
+uint32_t dect_phy_mac_ft_inactivity_timeout_ms(uint32_t setting_ms, uint32_t ul_period_ms,
+					       uint32_t allowance_ms);
+
 /* Time until the KeepAlivePeriod timer expires: 0 if it has, UINT32_MAX if ul_period_ms is 0 */
 uint32_t dect_phy_mac_liveness_keep_alive_wait_ms(const struct dect_phy_mac_liveness *liveness,
 						  uint32_t now_ms, uint32_t ul_period_ms);

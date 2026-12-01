@@ -47,6 +47,18 @@ bool dect_phy_mac_security_tx_is_latest(uint32_t receiver,
 int dect_phy_mac_security_rx(struct dect_phy_commmon_op_pdc_rcv_params *params);
 void dect_phy_mac_security_peer_retire(uint32_t id);
 void dect_phy_mac_security_beacons_reset(void);
+/* Beacon Nonce for an Association Request to the FT: the HPC of the last ciphered beacon of
+ * the FT that passed the integrity check (ETSI TS 103 636-4 V2.2.1, clause 5.8.4).
+ */
+bool dect_phy_mac_security_beacon_nonce_get(uint32_t ft_id, uint32_t *nonce);
+/* True when the nonce is the HPC of a beacon that this FT encoded not longer ago than the age
+ * (clause 5.8.5). NOTE 1 of the clause leaves the limit of earlier values to implementation.
+ */
+bool dect_phy_mac_security_beacon_nonce_valid(uint32_t nonce);
+/* Sets the age that a Beacon Nonce is accepted for, see dect_phy_mac_nonce_age_ms() */
+void dect_phy_mac_security_beacon_nonce_age_set(uint32_t age_ms);
+/* True when the nonce is the HPC that the last Association Request to the FT used (clause 5.8.4) */
+bool dect_phy_mac_security_association_nonce_valid(uint32_t ft_id, uint32_t nonce);
 void dect_phy_mac_security_status_print(dect_phy_mac_print_fn print, const void *context);
 #else
 static inline bool dect_phy_mac_security_enabled(void)
@@ -128,6 +140,31 @@ static inline void dect_phy_mac_security_peer_retire(uint32_t id)
 
 static inline void dect_phy_mac_security_beacons_reset(void)
 {
+}
+
+static inline bool dect_phy_mac_security_beacon_nonce_get(uint32_t ft_id, uint32_t *nonce)
+{
+	(void)ft_id;
+	(void)nonce;
+	return false;
+}
+
+static inline bool dect_phy_mac_security_beacon_nonce_valid(uint32_t nonce)
+{
+	(void)nonce;
+	return false;
+}
+
+static inline void dect_phy_mac_security_beacon_nonce_age_set(uint32_t age_ms)
+{
+	(void)age_ms;
+}
+
+static inline bool dect_phy_mac_security_association_nonce_valid(uint32_t ft_id, uint32_t nonce)
+{
+	(void)ft_id;
+	(void)nonce;
+	return false;
 }
 
 static inline void dect_phy_mac_security_status_print(dect_phy_mac_print_fn print,

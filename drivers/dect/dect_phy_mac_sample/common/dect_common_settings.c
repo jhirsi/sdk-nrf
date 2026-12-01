@@ -34,6 +34,16 @@ static int8_t mac_cluster_beacon_tx_power_dbm = INT8_MAX;
 static int8_t mac_cluster_max_tx_power_dbm = INT8_MAX;
 static uint16_t mac_max_neighbors = DECT_PHY_MAC_FT_ASSOC_MAX_PTS;
 static int8_t mac_min_sensitivity_dbm = -100;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD)
+#define PT_UL_PERIOD_DEFAULT CONFIG_DECT_PHY_MAC_SAMPLE_PT_UL_PERIOD
+#else
+#define PT_UL_PERIOD_DEFAULT 0
+#endif
+/* ETSI TS 103 636-4 V2.2.1, Table 6.4.3.18-1: ULPeriod code 4 is 5 minutes */
+#define PT_UL_PERIOD_LOW_POWER 4
+static uint8_t mac_pt_ul_period = PT_UL_PERIOD_DEFAULT;
+static uint32_t mac_neighbor_inactivity_ms =
+	CONFIG_DECT_PHY_MAC_SAMPLE_FT_NEIGHBOR_INACTIVITY_TIMER_MS;
 static uint8_t mac_dlc_sdu_lifetime = CONFIG_DECT_PHY_MAC_SAMPLE_DLC_SDU_LIFETIME;
 static uint8_t mac_dlc_release_count = CONFIG_DECT_PHY_MAC_SAMPLE_DLC_DISCARD_RELEASE_ASSOC_COUNT;
 static struct dect_phy_mac_mesh_feasible mesh_feasible = {.cost = UINT8_MAX};
@@ -394,6 +404,27 @@ void dect_common_settings_dlc_apply(uint8_t sdu_lifetime, uint8_t release_count)
 {
 	mac_dlc_sdu_lifetime = sdu_lifetime;
 	mac_dlc_release_count = release_count;
+}
+
+void dect_common_settings_mac_neighbor_inactivity_apply(uint32_t timer_ms)
+{
+	mac_neighbor_inactivity_ms = timer_ms;
+}
+
+void dect_common_settings_mac_pt_ul_period_apply(bool low_power)
+{
+	mac_pt_ul_period = low_power ? MAX(PT_UL_PERIOD_DEFAULT, PT_UL_PERIOD_LOW_POWER) :
+				       PT_UL_PERIOD_DEFAULT;
+}
+
+uint8_t dect_common_settings_mac_pt_ul_period_get(void)
+{
+	return mac_pt_ul_period;
+}
+
+uint32_t dect_common_settings_mac_neighbor_inactivity_get(void)
+{
+	return mac_neighbor_inactivity_ms;
 }
 
 uint32_t dect_common_settings_dlc_release_window_ms_get(void)

@@ -132,6 +132,9 @@ static void dect_phy_mac_message_print(dect_phy_mac_message_type_t message_type,
 			       message->source_routing.id, message->source_routing.hop_count,
 			       message->source_routing.hop_limit, message->source_routing.validity);
 		break;
+	case DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN:
+		dect_mac_print("      Access Token: nonce 0x%08x", message->access_token.nonce);
+		break;
 	case DECT_PHY_MAC_MESSAGE_ROUTE_INFO:
 		dect_mac_print("      Route Info: sink %u, cost %u, application sequence %u",
 			   message->route_info.sink, message->route_info.cost,
@@ -565,6 +568,8 @@ static void dect_phy_mac_link_rx_handle(
 	if (sender == 0) {
 		return;
 	}
+	/* An uplink transmission from a child restarts its inactivity time (clause 5.8.7) */
+	dect_phy_mac_ft_assoc_pt_heard(sender);
 	dect_phy_mac_link_rx(sender, rcv_params->rx_pwr_dbm, rcv_params->rx_status.rssi_2,
 			     rcv_params->rx_status.snr);
 }
@@ -608,6 +613,28 @@ static bool association_capability_get(sys_dlist_t *sdus,
 				msg->message.association_resp.control_present = true;
 				msg->message.association_resp.control =
 					sdu->message.association_control;
+			}
+		}
+	}
+	/* The Access Token IE (clause 6.4.3.19) carries the Beacon Nonce in a request and the
+	 * Association Nonce in a response.
+	 */
+	SYS_DLIST_FOR_EACH_CONTAINER(sdus, sdu, dnode) {
+		if (sdu->message_type != DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN) {
+			continue;
+		}
+		dect_phy_mac_sdu_t *msg;
+
+		SYS_DLIST_FOR_EACH_CONTAINER(sdus, msg, dnode) {
+			if (msg->message_type == DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_REQ) {
+				msg->message.association_req.token_present = true;
+				msg->message.association_req.token_nonce =
+					sdu->message.access_token.nonce;
+			} else if (msg->message_type ==
+				   DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_RESP) {
+				msg->message.association_resp.token_present = true;
+				msg->message.association_resp.token_nonce =
+					sdu->message.access_token.nonce;
 			}
 		}
 	}
@@ -798,6 +825,7 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 		dect_phy_mac_source_routing_t *source_routing = NULL;
 		dect_phy_mac_association_resp_t *association_resp = NULL;
 		dect_phy_mac_association_rel_t *association_rel = NULL;
+		const dect_phy_mac_access_token_t *beacon_token = NULL;
 		bool paged = false;
 		uint32_t sdu_count = 0;
 
@@ -902,6 +930,9 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				   DECT_PHY_MAC_MESSAGE_NETWORK_BEACON) {
 				nw_beacon = &sdu_list_item->message.network_beacon;
 			} else if (sdu_list_item->message_type ==
+				   DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN) {
+				beacon_token = &sdu_list_item->message.access_token;
+			} else if (sdu_list_item->message_type ==
 				   DECT_PHY_MAC_MESSAGE_RANDOM_ACCESS_RESOURCE_IE) {
 				/* Note: there could be many of these,
 				 * but this takes only the last
@@ -920,6 +951,14 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 					paged = true;
 				}
 			}
+		}
+		if (beacon_msg != NULL && beacon_token != NULL &&
+		    type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON) {
+			/* TS 103 636-4 V2.2.1, clause 5.8.4: a PT without security copies the
+			 * Beacon Nonce into its Association Request.
+			 */
+			beacon_msg->token_present = true;
+			beacon_msg->token_nonce = beacon_token->nonce;
 		}
 		if (type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON &&
 		    (beacon_msg != NULL || nw_beacon != NULL)) {
@@ -940,6 +979,11 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				beacon_msg->cluster_beacon_period);
 
 			if (stored) {
+				/* Clause 5.3.3: the Random Access Resource IE stops the timer
+				 * dectRachResourceFailure.
+				 */
+				dect_phy_mac_client_parent_resource_received(
+					common_header.transmitter_id);
 				dect_phy_mac_client_parent_short_rd_id_check(
 					common_header.transmitter_id,
 					rcv_params->last_received_pcc_transmitter_short_rd_id);

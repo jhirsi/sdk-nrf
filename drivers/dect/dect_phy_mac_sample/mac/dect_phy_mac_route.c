@@ -585,7 +585,13 @@ static int route_forward(uint32_t ingress, const struct dect_phy_mac_route_heade
 		    (!parent && !target && !group && !route_child_relays(peer))) {
 			continue;
 		}
-		if (parent && !dect_phy_mac_mesh_parent_route_usable(peer)) {
+		/* Data addressed to the parent itself needs only a usable link, not a usable
+		 * route to the sink.
+		 */
+		if (parent &&
+		    !(IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER) &&
+		      target && peer == target) &&
+		    !dect_phy_mac_mesh_parent_route_usable(peer)) {
 			parent_blocked = true;
 			continue;
 		}

@@ -96,6 +96,8 @@ typedef enum {
 	DECT_PHY_MAC_IE_TYPE_LOAD_INFO_IE = 24,		     /* 0b011000 */
 	DECT_PHY_MAC_IE_TYPE_MEASUREMENT_REPORT = 25,	     /* 0b011001 */
 	DECT_PHY_MAC_IE_TYPE_SOURCE_ROUTING = 26,
+	/* 27 Joining Beacon message and 28 Joining Information IE are not supported */
+	DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE = 29,	     /* 0b011101 */
 	/* Reserved */
 	DECT_PHY_MAC_IE_TYPE_ESCAPE = 62,    /* 0b111110 */
 	DECT_PHY_MAC_IE_TYPE_EXTENSION = 63, /* 0b111111 */
@@ -163,6 +165,7 @@ typedef enum {
 	DECT_PHY_MAC_MESSAGE_TYPE_CLUSTER_BEACON,
 	DECT_PHY_MAC_MESSAGE_ROUTE_INFO,
 	DECT_PHY_MAC_MESSAGE_SOURCE_ROUTING,
+	DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN,
 	DECT_PHY_MAC_MESSAGE_NETWORK_BEACON,
 	DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_REQ,
 	DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_RESP,
@@ -233,6 +236,9 @@ typedef struct {
 	uint16_t frame_offset;
 	uint16_t next_cluster_channel;
 	uint32_t time_to_next;
+	/* The Beacon Nonce of an Access Token IE that follows a plain-text beacon (clause 5.8.2) */
+	bool token_present;
+	uint32_t token_nonce;
 } dect_phy_mac_cluster_beacon_t;
 
 #define DECT_PHY_MAC_ROUTE_INFO_LEN 6
@@ -249,6 +255,12 @@ typedef struct {
 	uint8_t cost;
 	uint8_t application_sequence;
 } dect_phy_mac_route_info_t;
+
+/* TS 103 636-4 V2.2.1, clause 6.4.3.19: Beacon, Association or Data Nonce. */
+#define DECT_PHY_MAC_ACCESS_TOKEN_LEN 4
+typedef struct {
+	uint32_t nonce;
+} dect_phy_mac_access_token_t;
 
 typedef struct {
 	bool max_power_present;
@@ -268,6 +280,8 @@ bool dect_phy_mac_pdu_route_info_decode(const uint8_t *data, uint16_t length,
 				       dect_phy_mac_route_info_t *info);
 bool dect_phy_mac_pdu_source_routing_decode(const uint8_t *data, uint16_t length,
 					   dect_phy_mac_source_routing_t *info);
+bool dect_phy_mac_pdu_access_token_decode(const uint8_t *data, uint16_t length,
+					  dect_phy_mac_access_token_t *info);
 bool dect_phy_mac_pdu_network_beacon_decode(const uint8_t *data, uint16_t length,
 					   dect_phy_mac_network_beacon_t *beacon);
 
@@ -323,6 +337,10 @@ typedef struct {
 	/* The Association Control IE of the same PDU, set by the receiver after decoding */
 	bool control_present;
 	dect_phy_mac_association_control_ie_t control;
+
+	/* The Access Token IE of the same PDU (Beacon Nonce), set by the receiver after decoding */
+	bool token_present;
+	uint32_t token_nonce;
 } dect_phy_mac_association_req_t;
 
 /* MAC spec: Table 6.4.2.5-2: Reject Cause and Reject Timer */
@@ -332,6 +350,7 @@ typedef enum {
 	DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_CONFLICTED_SHORT_ID = 2,
 	DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_SECURITY_NEEDED = 3,
 	DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_OTHER = 4,
+	DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_SECURITY_ERROR = 5,
 	/* the rest are reserved */
 } dect_phy_mac_association_rej_cause_t;
 
@@ -391,6 +410,10 @@ typedef struct {
 	/* The Association Control IE of the same PDU, set by the receiver after decoding */
 	bool control_present;
 	dect_phy_mac_association_control_ie_t control;
+
+	/* The Access Token IE of the same PDU (Association Nonce), set by the receiver */
+	bool token_present;
+	uint32_t token_nonce;
 } dect_phy_mac_association_resp_t;
 
 #define DECT_PHY_MAC_ASSOCIATION_REL_LEN (1)
@@ -519,6 +542,7 @@ typedef union {
 	dect_phy_mac_cluster_beacon_t cluster_beacon;
 	dect_phy_mac_route_info_t route_info;
 	dect_phy_mac_source_routing_t source_routing;
+	dect_phy_mac_access_token_t access_token;
 	dect_phy_mac_network_beacon_t network_beacon;
 	dect_phy_mac_random_access_resource_ie_t rach_ie;
 	dect_phy_mac_broadcast_ind_ie_t broadcast_ind;
@@ -546,6 +570,7 @@ typedef union {
 	dect_phy_mac_cluster_beacon_t cluster_beacon;
 	dect_phy_mac_route_info_t route_info;
 	dect_phy_mac_source_routing_t source_routing;
+	dect_phy_mac_access_token_t access_token;
 	dect_phy_mac_network_beacon_t network_beacon;
 	dect_phy_mac_random_access_resource_ie_t rach_ie;
 	dect_phy_mac_broadcast_ind_ie_t broadcast_ind;
@@ -659,6 +684,8 @@ uint8_t *dect_phy_mac_pdu_data_sdu_encode(uint8_t *target_ptr,
 					  const dect_phy_mac_data_sdu_t *data_sdu,
 					  const uint8_t *payload);
 uint8_t *dect_phy_mac_pdu_padding_encode(uint8_t *target_ptr, uint16_t padding_len);
+/* Frees every SDU of a list that was not encoded */
+void dect_phy_mac_pdu_sdu_list_free(sys_dlist_t *sdus);
 
 int dect_phy_mac_pdu_nw_beacon_period_in_ms(dect_phy_mac_nw_beacon_period_t period);
 int dect_phy_mac_pdu_cluster_beacon_period_in_ms(dect_phy_mac_cluster_beacon_period_t period);

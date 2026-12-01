@@ -135,3 +135,22 @@ int dect_phy_mac_association_control_sdu_append(
 	sys_dlist_append(sdus, &sdu->dnode);
 	return 0;
 }
+
+int dect_phy_mac_access_token_sdu_append(sys_dlist_t *sdus, uint32_t nonce)
+{
+	dect_phy_mac_sdu_t *sdu = dect_phy_mac_sdu_alloc(0);
+
+	if (!sdu) {
+		dect_mac_error("Cannot allocate Access Token IE");
+		return -ENOMEM;
+	}
+	sdu->mux_header = (dect_phy_mac_mux_header_t){
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE,
+		.payload_length = DECT_PHY_MAC_ACCESS_TOKEN_LEN,
+	};
+	sdu->message_type = DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN;
+	sdu->message.access_token.nonce = nonce;
+	sys_dlist_append(sdus, &sdu->dnode);
+	return 0;
+}

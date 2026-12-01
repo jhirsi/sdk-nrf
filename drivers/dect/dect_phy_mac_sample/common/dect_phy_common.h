@@ -72,6 +72,9 @@ struct dect_phy_commmon_op_pdc_rcv_params {
 	bool security_checked;
 	int security_result;
 #endif
+	/* HPC of the Security Info IE of the received PDU, which security removes from the data */
+	bool security_info_present;
+	uint32_t security_info_hpc;
 	uint8_t data[DECT_DATA_MAX_LEN];
 };
 

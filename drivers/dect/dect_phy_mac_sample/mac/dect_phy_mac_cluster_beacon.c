@@ -8,6 +8,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/init.h>
+#include <zephyr/random/random.h>
 #include <zephyr/logging/log.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@
 #include "dect_phy_rx.h"
 
 #include "dect_phy_mac_cluster_beacon.h"
+#include "dect_phy_mac_liveness.h"
 
 #include "dect_phy_mac_common.h"
 #include "dect_phy_mac_pdu.h"
@@ -44,6 +46,7 @@
 #include "dect_phy_mac_mesh.h"
 #include "dect_phy_mac_ssr.h"
 #include "dect_phy_mac_security.h"
+#include "dect_phy_mac_nonce.h"
 #include "dect_phy_mac_capability.h"
 #include "dect_phy_mac_rd_id.h"
 
@@ -520,6 +523,89 @@ static void dect_phy_mac_cluster_beacon_sdu_list_free(sys_dlist_t *sdu_list)
 	}
 }
 
+static struct k_spinlock beacon_nonce_lock;
+static uint32_t beacon_nonce;
+static bool beacon_nonce_initialized;
+static struct dect_phy_mac_nonce_window beacon_nonce_window;
+static uint32_t beacon_nonce_age_ms = DECT_PHY_MAC_NONCE_AGE_DEFAULT_MS;
+
+/* TS 103 636-4 V2.2.1, clause 5.9.1.1: the initial value of a counter is a true random value
+ * and the counter only increases. Without MAC security there are no keys, so the nonce starts
+ * from a new random value after a reboot and is not stored.
+ */
+static int dect_phy_mac_cluster_beacon_nonce_next(uint32_t *nonce)
+{
+	uint32_t random_start = 0;
+	k_spinlock_key_t key = k_spin_lock(&beacon_nonce_lock);
+	bool initialized = beacon_nonce_initialized;
+
+	k_spin_unlock(&beacon_nonce_lock, key);
+	if (!initialized) {
+		int err = sys_csrand_get(&random_start, sizeof(random_start));
+
+		if (err) {
+			dect_mac_error("Cannot create the Beacon Nonce: %d", err);
+			return err;
+		}
+	}
+	key = k_spin_lock(&beacon_nonce_lock);
+	if (!beacon_nonce_initialized) {
+		beacon_nonce = random_start;
+		beacon_nonce_initialized = true;
+	}
+	*nonce = beacon_nonce++;
+	dect_phy_mac_nonce_window_issue(&beacon_nonce_window, *nonce, k_uptime_get(),
+					beacon_nonce_age_ms);
+	k_spin_unlock(&beacon_nonce_lock, key);
+	return 0;
+}
+
+/* The age that a Beacon Nonce is accepted for follows the beacon period of the cluster */
+static void dect_phy_mac_cluster_beacon_nonce_age_update(uint32_t beacon_interval_ms)
+{
+	uint32_t age_ms = dect_phy_mac_nonce_age_ms(beacon_interval_ms);
+	k_spinlock_key_t key = k_spin_lock(&beacon_nonce_lock);
+
+	if (age_ms != beacon_nonce_age_ms) {
+		/* The marks of the window depend on the age, so older nonces are forgotten */
+		beacon_nonce_age_ms = age_ms;
+		dect_phy_mac_nonce_window_reset(&beacon_nonce_window);
+	}
+	k_spin_unlock(&beacon_nonce_lock, key);
+	dect_phy_mac_security_beacon_nonce_age_set(age_ms);
+}
+
+/* True when the nonce is a Beacon Nonce that this FT has put in a plain-text beacon not longer
+ * ago than the age (TS 103 636-4 V2.2.1, clause 5.8.5).
+ */
+static bool dect_phy_mac_cluster_beacon_nonce_valid(uint32_t nonce)
+{
+	k_spinlock_key_t key = k_spin_lock(&beacon_nonce_lock);
+	bool valid = dect_phy_mac_nonce_window_accepts(&beacon_nonce_window, nonce, k_uptime_get(),
+						       beacon_nonce_age_ms);
+
+	k_spin_unlock(&beacon_nonce_lock, key);
+	return valid;
+}
+
+/* TS 103 636-4 V2.2.1, clause 5.8.5: the FT accepts an Association Request only with a Beacon
+ * Nonce of one of its latest beacons. A PT that has no keys proves only that it has heard a
+ * recent beacon, since a plain-text request has no integrity protection.
+ */
+static bool dect_phy_mac_cluster_beacon_association_nonce_ok(
+	const dect_phy_mac_association_req_t *association_req)
+{
+	if (dect_phy_mac_security_enabled()) {
+		return association_req->token_present &&
+		       dect_phy_mac_security_beacon_nonce_valid(association_req->token_nonce);
+	}
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN)) {
+		return true;
+	}
+	return association_req->token_present &&
+	       dect_phy_mac_cluster_beacon_nonce_valid(association_req->token_nonce);
+}
+
 static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_params *params,
 					      bool new_paging_round,
 					      uint8_t **target_ptr, /* In/Out */
@@ -601,6 +687,25 @@ static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_p
 	beacon_sdu_list_item->message.cluster_beacon = cluster_beacon_msg;
 	sys_dlist_init(&sdu_list);
 	sys_dlist_append(&sdu_list, &beacon_sdu_list_item->dnode);
+
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN) &&
+	    !dect_phy_mac_security_enabled()) {
+		/* TS 103 636-4 V2.2.1, clause 5.8.2: a beacon without MAC security carries the
+		 * Beacon Nonce in an Access Token IE after the Cluster Beacon message.
+		 */
+		uint32_t nonce;
+		int nonce_err = dect_phy_mac_cluster_beacon_nonce_next(&nonce);
+
+		if (nonce_err) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return nonce_err;
+		}
+		nonce_err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
+		if (nonce_err) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return nonce_err;
+		}
+	}
 
 	/* RACH IE encoding */
 	dect_phy_mac_sdu_t *rach_sdu_list_item = dect_phy_mac_sdu_alloc(0);
@@ -1250,6 +1355,8 @@ static int cluster_beacon_start(struct dect_phy_mac_beacon_start_params *params,
 	dect_phy_mac_cluster_beacon_direct_state_reset();
 	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
 	uint32_t interval_ms = cluster_beacon_interval_ms(params->beacon_interval_ms);
+
+	dect_phy_mac_cluster_beacon_nonce_age_update(interval_ms);
 	uint32_t interval_mdm_ticks = MS_TO_MODEM_TICKS(interval_ms);
 	uint8_t encoded_beacon_pdu[DECT_DATA_MAX_LEN];
 	union nrf_modem_dect_phy_hdr phy_header;
@@ -2048,7 +2155,10 @@ static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
 		.type = DECT_PHY_MAC_HEADER_TYPE_UNICAST,
 		.reset = association_req->setup_cause !=
 			DECT_PHY_MAC_ASSOCIATION_SETUP_CAUSE_CHANGE_OP_MODE,
-		.seq_nbr = common_header->seq_nbr,
+		/* TS 103 636-4 V2.2.1, clause 6.3.3.3: the FT counts its own sequence numbers
+		 * across all of its PDUs, instead of copying the number of the request.
+		 */
+		.seq_nbr = beacon_data.tx_seq_nbr++,
 		.nw_id = current_settings->common.network_id,
 		.transmitter_id = current_settings->common.transmitter_id,
 		.receiver_id = common_header->transmitter_id,
@@ -2112,6 +2222,18 @@ static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
 								  &association_req->control);
 		if (err) {
 			dect_mac_warn("Association Control IE omitted from response: %d", err);
+		}
+	}
+	if (dect_phy_mac_security_enabled() && association_req->token_present &&
+	    rcv_params->security_info_present) {
+		/* TS 103 636-4 V2.2.1, clause 5.8.5: the HPC of the Security Info IE of the
+		 * request is the Association Nonce, which the PT checks.
+		 */
+		err = dect_phy_mac_access_token_sdu_append(&sdu_list,
+							   rcv_params->security_info_hpc);
+		if (err) {
+			dect_phy_mac_pdu_sdu_list_free(&sdu_list);
+			return err;
 		}
 	}
 	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
@@ -3199,6 +3321,12 @@ void dect_phy_mac_cluster_beacon_phy_api_direct_op_complete_cb(
 				dect_mac_error("Cannot store associated PT %u: %d",
 					       long_rd_id, ret);
 			} else {
+				if (request->control_present) {
+					dect_phy_mac_ft_assoc_pt_ul_period_set(
+						long_rd_id,
+						dect_phy_mac_ul_period_ms(
+							request->control.ul_period));
+				}
 				ret = dect_phy_mac_ft_assoc_mode_update(long_rd_id, short_rd_id,
 								       request);
 				if (ret) {
@@ -3677,6 +3805,16 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 			      peer_long_rd_id,
 			      conflict == -EADDRINUSE ? "short RD ID" : "local long RD ID",
 			      conflict == -EADDRINUSE ? peer_short_rd_id : peer_long_rd_id);
+	} else if (!mode_change &&
+		   !dect_phy_mac_cluster_beacon_association_nonce_ok(association_req)) {
+		/* TS 103 636-4 V2.2.1, clause 5.8.5: the Beacon Nonce has to match a beacon
+		 * that this FT sent, and the rejection cause should be the security error.
+		 */
+		accepted = false;
+		reject_cause = DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_SECURITY_ERROR;
+		dect_mac_warn("Reject association request from child %u: Beacon Nonce %s",
+			      peer_long_rd_id,
+			      association_req->token_present ? "mismatch" : "missing");
 	} else if (!dect_phy_mac_capability_supports_dlc_service_1(capability)) {
 		accepted = false;
 		dect_mac_warn("Reject association request from child %u: DLC service 1 unsupported",
@@ -3835,7 +3973,7 @@ static int dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
 			.payload_length = DECT_PHY_MAC_ASSOCIATION_REL_LEN,
 		};
 		dect_phy_mac_association_rel_t rel = {
-			.rel_cause = DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_CONN_TERMINATION,
+			.rel_cause = tx_info->release_cause,
 		};
 
 		pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux, pdu_ptr);

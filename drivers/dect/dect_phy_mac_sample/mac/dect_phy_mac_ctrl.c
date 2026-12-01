@@ -69,6 +69,15 @@ static struct dect_phy_mac_ctrl_beacon_stopper_data beacon_stopper_work_data;
 static void dect_phy_mac_ctrl_beacon_drain_worker(struct k_work *work_item);
 static K_WORK_DELAYABLE_DEFINE(beacon_drain_work, dect_phy_mac_ctrl_beacon_drain_worker);
 
+static void dect_phy_mac_ctrl_beacon_start_retry_worker(struct k_work *work_item);
+static K_WORK_DELAYABLE_DEFINE(beacon_start_retry_work,
+			       dect_phy_mac_ctrl_beacon_start_retry_worker);
+
+static void dect_phy_mac_ctrl_beacon_start_retry_worker(struct k_work *work_item)
+{
+	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_starter_work_data.work);
+}
+
 static void dect_phy_mac_ctrl_beacon_drain_worker(struct k_work *work_item)
 {
 	if (mac_data.beacon_start_pending || mac_data.beacon_tx_on_going ||
@@ -166,6 +175,18 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 		dect_mac_warn("Wait for parent association before planning the own cluster");
 		mac_data.beacon_start_pending = false;
 		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &beacon_drain_work, K_NO_WAIT);
+		return;
+	}
+	/* A radio operation of the old parent cannot overlap the cluster, so the start waits
+	 * for the Association Release TX that the device scheduled when it left the parent.
+	 */
+	uint32_t release_wait_ms = dect_phy_mac_client_release_tx_wait_ms();
+
+	if (release_wait_ms) {
+		dect_mac_print("Wait %u ms for the Association Release TX before planning the own "
+			       "cluster", release_wait_ms);
+		k_work_schedule_for_queue(&dect_phy_ctrl_work_q, &beacon_start_retry_work,
+					  K_MSEC(release_wait_ms));
 		return;
 	}
 	if (!data->cmd_params.beacon_channel) {
@@ -358,6 +379,7 @@ static void dect_phy_mac_ctrl_beacon_stop_work_handler(struct k_work *work_item)
 	char tmp_str[128] = {0};
 
 	dect_phy_mac_channel_stop();
+	k_work_cancel_delayable(&beacon_start_retry_work);
 	mac_data.beacon_start_pending = false;
 	dect_phy_mac_cluster_beacon_tx_stop();
 	mac_data.beacon_tx_on_going = false;

@@ -171,6 +171,7 @@ bool dect_phy_mac_pdu_ie_type_value_valid(uint8_t type_value)
 	case DECT_PHY_MAC_IE_TYPE_SECURITY_INFO_IE:
 	case DECT_PHY_MAC_IE_TYPE_ROUTE_INFO_IE:
 	case DECT_PHY_MAC_IE_TYPE_SOURCE_ROUTING:
+	case DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE:
 	case DECT_PHY_MAC_IE_TYPE_RESOURCE_ALLOCATION_IE:
 	case DECT_PHY_MAC_IE_TYPE_RANDOM_ACCESS_RESOURCE_IE:
 	case DECT_PHY_MAC_IE_TYPE_RD_CAPABILITY_IE:
@@ -216,6 +217,7 @@ const char *dect_phy_mac_pdu_ie_type_to_string(dect_phy_mac_ext_field_t mac_ext,
 		{DECT_PHY_MAC_IE_TYPE_SECURITY_INFO_IE, "MAC Security Info IE"},
 		{DECT_PHY_MAC_IE_TYPE_ROUTE_INFO_IE, "Route Info IE"},
 		{DECT_PHY_MAC_IE_TYPE_SOURCE_ROUTING, "Source Routing IE"},
+		{DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE, "Access Token IE"},
 		{DECT_PHY_MAC_IE_TYPE_RESOURCE_ALLOCATION_IE, "Resource allocation IE"},
 		{DECT_PHY_MAC_IE_TYPE_RANDOM_ACCESS_RESOURCE_IE, "Random Access Resource IE"},
 		{DECT_PHY_MAC_IE_TYPE_RD_CAPABILITY_IE, "RD capability IE"},
@@ -369,6 +371,9 @@ uint8_t dect_phy_mac_pdu_fixed_size_ie_length_get(uint8_t ie_type)
 		break;
 	case DECT_PHY_MAC_IE_TYPE_SOURCE_ROUTING:
 		length = DECT_PHY_MAC_SOURCE_ROUTING_LEN;
+		break;
+	case DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE:
+		length = DECT_PHY_MAC_ACCESS_TOKEN_LEN;
 		break;
 
 	default:
@@ -1214,6 +1219,16 @@ bool dect_phy_mac_pdu_source_routing_decode(const uint8_t *data, uint16_t length
 	return true;
 }
 
+bool dect_phy_mac_pdu_access_token_decode(const uint8_t *data, uint16_t length,
+					  dect_phy_mac_access_token_t *info)
+{
+	if (!data || !info || length != DECT_PHY_MAC_ACCESS_TOKEN_LEN) {
+		return false;
+	}
+	info->nonce = sys_get_be32(data);
+	return true;
+}
+
 bool dect_phy_mac_pdu_route_info_decode(const uint8_t *data, uint16_t length,
 				       dect_phy_mac_route_info_t *info)
 {
@@ -1372,6 +1387,10 @@ uint8_t *dect_phy_mac_pdu_sdus_encode(uint8_t *target_ptr, sys_dlist_t *sdu_inpu
 				target_ptr += DECT_PHY_MAC_SOURCE_ROUTING_LEN;
 				break;
 			}
+			case DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN:
+				sys_put_be32(sdu_list_item->message.access_token.nonce, target_ptr);
+				target_ptr += DECT_PHY_MAC_ACCESS_TOKEN_LEN;
+				break;
 			case DECT_PHY_MAC_MESSAGE_ROUTE_INFO: {
 				const dect_phy_mac_route_info_t *info =
 					&sdu_list_item->message.route_info;
@@ -1629,6 +1648,16 @@ bool dect_phy_mac_pdu_sdus_decode(uint8_t *payload_ptr, uint32_t payload_len, sy
 				DECT_PHY_MAC_MESSAGE_TYPE_NONE;
 			if (!handled) {
 				printk("Failed to decode Source Routing IE\n");
+			}
+			break;
+		case DECT_PHY_MAC_IE_TYPE_ACCESS_TOKEN_IE:
+			handled = dect_phy_mac_pdu_access_token_decode(
+				mux_header.payload_ptr, mux_header.payload_length,
+				&sdu_list_item->message.access_token);
+			sdu_list_item->message_type = handled ? DECT_PHY_MAC_MESSAGE_ACCESS_TOKEN :
+				DECT_PHY_MAC_MESSAGE_TYPE_NONE;
+			if (!handled) {
+				printk("Failed to decode Access Token IE\n");
 			}
 			break;
 		case DECT_PHY_MAC_IE_TYPE_ROUTE_INFO_IE:
@@ -1997,4 +2026,13 @@ int dect_phy_mac_pdu_sdu_list_add_padding(
 	*pdu_ptr = dect_phy_mac_pdu_sdus_encode(*pdu_ptr, sdu_list);
 
 	return 0;
+}
+
+void dect_phy_mac_pdu_sdu_list_free(sys_dlist_t *sdus)
+{
+	sys_dnode_t *node;
+
+	while ((node = sys_dlist_get(sdus)) != NULL) {
+		dect_phy_mac_mem_free(CONTAINER_OF(node, dect_phy_mac_sdu_t, dnode));
+	}
 }
