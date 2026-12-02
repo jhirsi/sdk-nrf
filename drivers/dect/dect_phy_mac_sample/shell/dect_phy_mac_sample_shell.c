@@ -23,6 +23,7 @@
 #include "dect_common_utils.h"
 #include "dect_common_settings.h"
 #include "dect_phy_mac_mem.h"
+#include "dect_phy_mac_stats.h"
 
 #include "dect_phy_ctrl.h"
 
@@ -1112,7 +1113,27 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 	dect_phy_mac_link_status_print(status_print, shell);
 	dect_phy_mac_nbr_status_print(status_print, shell);
 	dect_phy_mac_mesh_status_print(status_print, shell);
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+	dect_phy_mac_stats_summary_print(status_print, shell);
+#endif
 }
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+static int dect_phy_mac_stats_cmd(const struct shell *shell, size_t argc, char **argv)
+{
+	if (argc == 2 && !strcmp(argv[1], "reset")) {
+		dect_phy_mac_stats_reset();
+		shell_print(shell, "Error statistics cleared");
+		return 0;
+	}
+	if (argc != 1) {
+		shell_error(shell, "Usage: dect mac stats [reset]");
+		return -EINVAL;
+	}
+	dect_phy_mac_stats_print(status_print, shell);
+	return 0;
+}
+#endif
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO)
 /* Type and common header plus the Security IE of a MAC PDU stay in the clear */
@@ -1346,6 +1367,11 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 #endif
 	SHELL_CMD_ARG(status, NULL, "Usage options: dect mac status", dect_phy_mac_status_cmd, 1,
 		      0),
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+	SHELL_CMD_ARG(stats, NULL,
+		      "Print the error statistics, or clear them with reset: dect mac stats [reset]",
+		      dect_phy_mac_stats_cmd, 1, 1),
+#endif
 	SHELL_CMD_ARG(beacon_start, NULL, "Usage options: dect mac beacon_start -h",
 		      dect_phy_mac_beacon_start_cmd, 1, 8),
 	SHELL_CMD_ARG(beacon_stop, NULL, "Usage: dect mac beacon_stop",

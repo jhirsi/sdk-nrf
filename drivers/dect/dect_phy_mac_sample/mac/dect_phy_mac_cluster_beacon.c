@@ -674,17 +674,27 @@ static bool dect_phy_mac_cluster_beacon_nonce_valid(uint32_t nonce)
  * recent beacon, since a plain-text request has no integrity protection.
  */
 static bool dect_phy_mac_cluster_beacon_association_nonce_ok(
-	const dect_phy_mac_association_req_t *association_req)
+	const dect_phy_mac_association_req_t *association_req,
+	const dect_phy_mac_rd_capability_ie_t *capability, bool *waived)
 {
-	if (dect_phy_mac_security_enabled()) {
-		return association_req->token_present &&
-		       dect_phy_mac_security_beacon_nonce_valid(association_req->token_nonce);
-	}
-	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN)) {
+	bool security = dect_phy_mac_security_enabled();
+
+	*waived = false;
+	if (!security && !IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN)) {
 		return true;
 	}
-	return association_req->token_present &&
-	       dect_phy_mac_cluster_beacon_nonce_valid(association_req->token_nonce);
+	if (!association_req->token_present) {
+		/* The nonce exchange is a Release 2 procedure (TS 103 636-4 V2.2.1, clauses 5.8.4
+		 * and 5.8.5). A Release 1 peer, as announced in its RD Capability IE (clause
+		 * 6.4.3.5), has no Access Token IE to send. This is project-specific
+		 * interoperability behavior.
+		 */
+		*waived = IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_ACCEPT_RELEASE1_WITHOUT_NONCE) &&
+			  capability && capability->release < 2;
+		return *waived;
+	}
+	return security ? dect_phy_mac_security_beacon_nonce_valid(association_req->token_nonce) :
+			  dect_phy_mac_cluster_beacon_nonce_valid(association_req->token_nonce);
 }
 
 static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_params *params,
@@ -3053,6 +3063,8 @@ static struct {
 	bool submitted;
 	bool association;
 	bool association_peer_mesh;
+	dect_phy_mac_rd_capability_ie_t association_peer_capability;
+	bool association_nonce_waived;
 	uint8_t association_harq_tx;
 	uint8_t association_harq_rx;
 	bool peer_mcs_update;
@@ -3982,6 +3994,9 @@ void dect_phy_mac_cluster_beacon_phy_api_direct_op_complete_cb(
 				dect_mac_error("Cannot store associated PT %u: %d",
 					       long_rd_id, ret);
 			} else {
+				dect_phy_mac_ft_assoc_peer_capability_set(
+					long_rd_id, &ra_resp_tx.association_peer_capability,
+					ra_resp_tx.association_nonce_waived);
 				if (request->control_present) {
 					dect_phy_mac_ft_assoc_pt_ul_period_set(
 						long_rd_id,
@@ -4434,6 +4449,7 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 	int conflict = stopping ? 0 :
 		dect_phy_mac_rd_id_association_check(peer_long_rd_id, peer_short_rd_id);
 	uint8_t reject_cause = DECT_PHY_MAC_ASSOCIATION_REJ_CAUSE_OTHER;
+	bool nonce_waived = false;
 	uint8_t local_harq = dect_phy_mac_capability_local_harq_limit();
 	uint8_t harq_tx = MIN(MIN(local_harq, dect_phy_mac_capability_peer_harq_limit(capability)),
 			      MAX(1, association_req->harq_rx_process_count));
@@ -4467,7 +4483,8 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 			      conflict == -EADDRINUSE ? "short RD ID" : "local long RD ID",
 			      conflict == -EADDRINUSE ? peer_short_rd_id : peer_long_rd_id);
 	} else if (!mode_change &&
-		   !dect_phy_mac_cluster_beacon_association_nonce_ok(association_req)) {
+		   !dect_phy_mac_cluster_beacon_association_nonce_ok(association_req, capability,
+								      &nonce_waived)) {
 		/* TS 103 636-4 V2.2.1, clause 5.8.5: the Beacon Nonce has to match a beacon
 		 * that this FT sent, and the rejection cause should be the security error.
 		 */
@@ -4491,6 +4508,10 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 		accepted = false;
 		dect_mac_warn("Reject operating-mode update from child %u: %d",
 			      common_header->transmitter_id, ret);
+	}
+	if (accepted && !mode_change && nonce_waived) {
+		dect_mac_warn("Accept association request from child %u without a Beacon Nonce: "
+			      "Release %u peer", peer_long_rd_id, capability->release);
 	}
 	if (accepted) {
 		ret = dect_phy_mac_ft_assoc_peer_mcs_update_begin(
@@ -4585,6 +4606,8 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 	ra_resp_tx.association_request = *association_req;
 	/* Accepted requests carry the RD Capability IE (DLC service 1 check above). */
 	ra_resp_tx.association_peer_mesh = capability->mesh;
+	ra_resp_tx.association_peer_capability = *capability;
+	ra_resp_tx.association_nonce_waived = nonce_waived;
 	ra_resp_tx.association_harq_tx = harq_tx;
 	ra_resp_tx.association_harq_rx = harq_rx;
 	ra_resp_tx.association = true;
@@ -4666,7 +4689,9 @@ static int dect_phy_mac_cluster_beacon_tx_data_pdu_encode(
 	err = dect_phy_mac_security_tx_epoch(pt_long_rd_id, *target_ptr, &pdu_ptr, false, false,
 					    &tx_info->security_epoch);
 	if (err) {
-		dect_mac_error("Cannot secure FT data PDU: %d", err);
+		if (err != -EAGAIN) {
+			dect_mac_error("Cannot secure FT data PDU: %d", err);
+		}
 		return err;
 	}
 	*target_ptr = pdu_ptr;
@@ -4925,8 +4950,10 @@ void dect_phy_mac_cluster_beacon_keep_alive_handle(
 		if (tx_occasion_started) {
 			dect_phy_mac_ft_assoc_tx_occasion_complete(common_header->transmitter_id);
 		}
-		printk("(%s): Failed to encode data PDU for PT %u\n", (__func__),
-		       common_header->transmitter_id);
+		if (ret != -EAGAIN) {
+			printk("(%s): Failed to encode data PDU for PT %u: %d\n", (__func__),
+			       common_header->transmitter_id, ret);
+		}
 		return;
 	}
 

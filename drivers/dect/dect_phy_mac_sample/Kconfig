@@ -80,6 +80,32 @@ config DECT_PHY_MAC_SAMPLE_SHELL
 config DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS
 	bool "Verbose packet and tracking output"
 
+config DECT_PHY_MAC_SAMPLE_STATS
+	bool "Error statistics and log rate limiting"
+	default y
+	help
+	  Count failed radio operations by kind and operation, frames that fail
+	  the CRC check by transmitter, scheduler delays and overlaps, PDUs that
+	  the security layer holds back, and discarded HARQ data. The counters
+	  are printed by "dect mac status" and "dect mac stats", and "dect mac
+	  stats reset" clears them. Repeated warnings of one kind are logged at
+	  most once in two seconds, and the next logged warning tells how many
+	  were left out. Uses about 0.6 KB of RAM. Without this option every
+	  warning is logged and the counters are not kept.
+
+config DECT_PHY_MAC_SAMPLE_STATUS_CAPTURE_SIZE
+	int "Buffer for the status of the parent associations"
+	range 0 16384
+	default 4096
+	help
+	  Size of the MAC heap buffer that holds the lines of the parent
+	  association status while "dect mac status" collects them. The lines are
+	  printed after the client lock is released, so that a slow shell does
+	  not keep the radio completion handlers waiting for the lock. The
+	  buffer is allocated only while the status is collected. When it is too
+	  small or cannot be allocated, or when this option is 0, the status is
+	  printed while the lock is held.
+
 config DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG
 	bool "Random access timing diagnostics"
 	default y if DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS
@@ -347,6 +373,19 @@ config DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN
 	  the beacon, or sends no nonce in its request. The FT then accepts requests without
 	  the nonce.
 
+config DECT_PHY_MAC_SAMPLE_ACCEPT_RELEASE1_WITHOUT_NONCE
+	bool "Accept a Release 1 peer without a Beacon Nonce"
+	help
+	  The Beacon Nonce and Association Nonce exchange of ETSI TS 103 636-4 V2.2.1, clauses
+	  5.8.4 and 5.8.5, is a Release 2 procedure. A Release 1 peer, for example the modem MAC
+	  of dect_mdm, sends its Association Request without the Access Token IE, and the FT
+	  rejects it with the security error cause.
+	  With this option the FT accepts such a request when the RD Capability IE of the peer
+	  announces Release 1, and answers without the Association Nonce. A request that carries
+	  a nonce is still checked, and a request of a Release 2 peer still needs one.
+	  Without the nonce a recorded request of such a peer can be replayed to resynchronize
+	  its link counters, so enable the option only in networks that have Release 1 peers.
+
 config DECT_PHY_MAC_SAMPLE_BEACON_NONCE_AGE_MS
 	int "Age of a Beacon Nonce that an FT accepts, in milliseconds"
 	range 100 600000
@@ -431,6 +470,31 @@ config DECT_PHY_MAC_SAMPLE_MESH_SINK_HOLD_TIME
 	  migrates in at least N times this value. The value must
 	  exceed the 12 s candidate lifetime. Project-specific behavior; the
 	  DECT NR+ specifications do not define a sink hold time.
+
+config DECT_PHY_MAC_SAMPLE_MESH_LINK_COST_STEP
+	int "Mesh link cost step in dB"
+	range 0 30
+	default 6
+	help
+	  A PT selects the parent with the lowest own route cost, which is the
+	  route cost that the parent advertises plus the cost of the link to it
+	  (ETSI TS 103 636-4 clause 5.1.4). The link costs 1, and one more for each
+	  started step of this many dB that the RSSI-2 of the Cluster Beacon is below
+	  the Mesh link good margin over the minimum quality level. So a parent with
+	  a poor link gives way to the next best route. The value 0 gives every link
+	  the cost 1, so that the route cost is the number of hops.
+	  The advertised route cost of the PT is its own route cost, so the link
+	  costs add up toward the leaves. Project-specific calculation; the
+	  specification leaves the route cost calculation to the implementation.
+
+config DECT_PHY_MAC_SAMPLE_MESH_LINK_GOOD_MARGIN
+	int "Mesh link good margin in dB"
+	range 0 100
+	default 20
+	help
+	  RSSI-2 margin over the minimum quality level (association.min_sensitivity_dbm
+	  plus 3 dB times the MIN_QUALITY of the beacon) at which a link costs 1.
+	  A link with a smaller margin costs more, see the Mesh link cost step.
 
 config DECT_PHY_MAC_SAMPLE_ROUTE_SSR
 	bool "Selective Source Routing (Release 2)"

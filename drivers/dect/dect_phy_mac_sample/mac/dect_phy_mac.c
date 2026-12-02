@@ -983,7 +983,9 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				.cluster_period_ms = MAX(0,
 					dect_phy_mac_pdu_cluster_beacon_period_in_ms(
 						nw_beacon->cluster_period)),
-				.rssi_dbm = rcv_params->rx_pwr_dbm,
+				.rssi_2 = rcv_params->rx_status.rssi_2,
+				/* Despite its name, rx_pwr_dbm is the TX power of the PHY header */
+				.tx_power_dbm = rcv_params->rx_pwr_dbm,
 			};
 
 			dect_phy_mac_nwb_observe(&observed, k_uptime_get());
@@ -1026,7 +1028,8 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 					common_header.transmitter_id,
 					rcv_params->last_received_pcc_transmitter_short_rd_id,
 					rcv_params->rx_channel, rcv_params->time, route_info,
-					rcv_params->rx_status.rssi_2, beacon_msg->min_quality);
+					rcv_params->rx_status.rssi_2, beacon_msg->min_quality,
+					rcv_params->rx_pwr_dbm);
 				dect_phy_mac_ssr_observe(
 					(common_header.nw_id << 8) |
 						rcv_params->last_received_pcc_short_nw_id,

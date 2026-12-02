@@ -12,6 +12,7 @@
 
 #include "dect_common_settings.h"
 #include "dect_common_utils.h"
+#include "dect_phy_ctrl.h"
 #include "dect_phy_mac_sample_log.h"
 
 #include "dect_phy_mac_nbr.h"
@@ -58,6 +59,14 @@ struct link_peer {
 static struct k_spinlock link_lock;
 static struct link_peer link_peers[LINK_PEERS];
 
+/* Time since then_ms. A stamp taken in another context can be a few ms later than now_ms, which
+ * is no age at all and must not wrap around to about 49 days.
+ */
+static uint32_t link_age_ms(uint32_t now_ms, uint32_t then_ms)
+{
+	return (int32_t)(now_ms - then_ms) < 0 ? 0 : now_ms - then_ms;
+}
+
 /* Takes a free entry, or the one with the oldest RX when none is free */
 static struct link_peer *link_peer_get_locked(uint32_t long_rd_id, bool create, uint32_t now_ms)
 {
@@ -88,9 +97,11 @@ static struct link_peer *link_peer_get_locked(uint32_t long_rd_id, bool create, 
 	return peer;
 }
 
+/* The setting, limited by the power class of the modem band */
 static int8_t link_max_tx_dbm(void)
 {
-	return dect_common_settings_ref_get()->tx.power_dbm;
+	return MIN(dect_common_settings_ref_get()->tx.power_dbm,
+		   dect_phy_ctrl_utils_mdm_max_tx_pwr_dbm_get());
 }
 
 static uint8_t link_mcs_ceiling(const struct link_peer *peer)
@@ -193,7 +204,7 @@ void dect_phy_mac_link_rx(uint32_t long_rd_id, int8_t peer_tx_dbm, int16_t rssi_
 	}
 	key = k_spin_lock(&link_lock);
 	peer = link_peer_get_locked(long_rd_id, true, now_ms);
-	stale = (now_ms - peer->rx_ms) > CONFIG_DECT_PHY_MAC_SAMPLE_LINK_MAX_AGE_MS;
+	stale = link_age_ms(now_ms, peer->rx_ms) > CONFIG_DECT_PHY_MAC_SAMPLE_LINK_MAX_AGE_MS;
 	if (rssi_valid) {
 		int32_t sample_q = (2 * peer_tx_dbm - rssi_2) * (1 << LINK_Q);
 
@@ -201,7 +212,7 @@ void dect_phy_mac_link_rx(uint32_t long_rd_id, int8_t peer_tx_dbm, int16_t rssi_
 			peer->path_loss_q = sample_q;
 		} else {
 			peer->path_loss_q = link_ewma_step(peer->path_loss_q, sample_q,
-							   now_ms - peer->rx_ms,
+							   link_age_ms(now_ms, peer->rx_ms),
 							   LINK_PATH_LOSS_TAU_MS);
 		}
 		peer->path_loss_valid = 1;
@@ -359,7 +370,7 @@ bool dect_phy_mac_link_peer_info_get(uint32_t long_rd_id,
 	bool found = peer != NULL;
 
 	if (found) {
-		info->rx_age_ms = now_ms - peer->rx_ms;
+		info->rx_age_ms = link_age_ms(now_ms, peer->rx_ms);
 		info->rssi_valid = peer->last_rx_rssi_valid;
 		info->rssi_2 = peer->last_rx_rssi_2;
 		info->snr_valid = peer->snr_valid;
@@ -399,7 +410,8 @@ void dect_phy_mac_link_status_print(dect_phy_mac_print_fn print, const void *con
 		} else {
 			print(context, "    MCS:       L2 maximum");
 		}
-		print(context, "    Last RX:       %u ms ago", now_ms - peer.rx_ms);
+		print(context, "    Last RX:       %u ms ago",
+		      link_age_ms(now_ms, peer.rx_ms));
 		if (peer.last_rx_rssi_valid) {
 			print(context, "    Last RX RSSI:  %d dBm", peer.last_rx_rssi_2 / 2);
 		} else {

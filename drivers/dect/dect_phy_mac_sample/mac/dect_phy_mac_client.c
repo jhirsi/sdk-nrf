@@ -15,6 +15,10 @@
 #include <nrf_modem_at.h>
 
 #include "dect_phy_mac_sample_log.h"
+#if CONFIG_DECT_PHY_MAC_SAMPLE_STATUS_CAPTURE_SIZE > 0
+#include "dect_phy_mac_print_capture.h"
+#endif
+#include "dect_phy_mac_stats.h"
 #include "dect_phy_mac_mem.h"
 #include "dect_common.h"
 #include "dect_common_utils.h"
@@ -138,6 +142,9 @@ struct dect_phy_mac_client_association_data {
 	bool ft_mode;
 	/* Mesh bit of the RD Capability IE in the parent's latest accepted Association Response */
 	bool parent_mesh;
+	/* RD Capability IE of the parent's latest accepted Association Response, for the status */
+	dect_phy_mac_rd_capability_ie_t parent_capability;
+	bool parent_capability_valid;
 	bool mode_change_pending;
 	bool requested_ft_mode;
 	bool waiting_parent_beacon;
@@ -1939,7 +1946,12 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 	int err = dect_phy_mac_security_tx_epoch(params->target_long_rd_id, *target_ptr, &pdu_ptr,
 					    false, false, &params->security_epoch);
 	if (err) {
-		dect_mac_error("Cannot secure data PDU: %d", err);
+		/* -EAGAIN holds the PDU back until the security TX counters allow it. The caller
+		 * retries, and dect_phy_mac_stats counts each hold with its reason.
+		 */
+		if (err != -EAGAIN) {
+			dect_mac_error("Cannot secure data PDU: %d", err);
+		}
 		return err;
 	}
 	*target_ptr = pdu_ptr;
@@ -3182,8 +3194,10 @@ failed:
 	if (ret == -EAGAIN || ret == -EBUSY ||
 	    ((ret == -ENOMEM || ret == -ENOENT) && ++association->dlc_retries < 4)) {
 		if (!association->dlc_deferred) {
-			dect_mac_warn("DLC TX to parent %u deferred: %d",
-				  association->target_long_rd_id, ret);
+			dect_mac_warn("DLC TX to parent %u deferred: %d%s%s",
+				  association->target_long_rd_id, ret,
+				  ret == -EAGAIN ? ", security TX: " : "",
+				  ret == -EAGAIN ? dect_phy_mac_stats_sec_gate_last_name() : "");
 			association->dlc_deferred = true;
 		}
 		goto retry;
@@ -3491,7 +3505,10 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 						  target_nbr->nw_id_8lsb, target_nbr->short_rd_id,
 						  &pdu_ptr, &phy_header);
 	if (ret < 0) {
-		dect_mac_error("(%s): Failed to encode client data pdu", __func__);
+		if (ret != -EAGAIN) {
+			dect_mac_error("(%s): Failed to encode client data pdu: %d", __func__,
+				       ret);
+		}
 		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
 		return ret;
 	}
@@ -4127,6 +4144,7 @@ static void dect_phy_mac_client_association_data_init(void)
 		association_data->association_request_beacon_time = 0;
 		association_data->ft_mode = false;
 		association_data->parent_mesh = false;
+		association_data->parent_capability_valid = false;
 		association_data->mode_change_pending = false;
 		association_data->requested_ft_mode = false;
 		association_data->waiting_parent_beacon = false;
@@ -4672,6 +4690,8 @@ static void dect_phy_mac_client_associate_resp_handle_locked(
 		}
 		if (association_resp->ack_bit) {
 			association_data->parent_mesh = capability->mesh;
+			association_data->parent_capability = *capability;
+			association_data->parent_capability_valid = true;
 		}
 		dect_phy_mac_client_rach_cw_update(association_data, false);
 		dect_phy_mac_client_mode_change_complete(association_data,
@@ -4730,6 +4750,8 @@ static void dect_phy_mac_client_associate_resp_handle_locked(
 	}
 	association_data->ft_mode = association_data->requested_ft_mode;
 	association_data->parent_mesh = capability->mesh;
+	association_data->parent_capability = *capability;
+	association_data->parent_capability_valid = true;
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	/* TS 103 636-4 V2.2.1, Table 6.4.2.5-1: unchanged accepts the request;
@@ -5330,7 +5352,9 @@ static int dect_phy_mac_client_keep_alive_pdu_encode(
 		association_data->target_long_rd_id, *target_ptr, &pdu_ptr, false, false,
 		&association_data->security_epoch);
 	if (err) {
-		dect_mac_error("Cannot secure Keep Alive: %d", err);
+		if (err != -EAGAIN) {
+			dect_mac_error("Cannot secure Keep Alive: %d", err);
+		}
 		return err;
 	}
 	*target_ptr = pdu_ptr;
@@ -5418,7 +5442,9 @@ static int dect_phy_mac_client_keep_alive_tx(
 	memset(encoded_data_to_send, 0, DECT_DATA_MAX_LEN);
 	ret = dect_phy_mac_client_keep_alive_pdu_encode(association_data, &pdu_ptr, &phy_header);
 	if (ret < 0) {
-		dect_mac_error("(%s): Failed to encode Keep Alive", __func__);
+		if (ret != -EAGAIN) {
+			dect_mac_error("(%s): Failed to encode Keep Alive: %d", __func__, ret);
+		}
 		return ret;
 	}
 	slot_count = ret + 1;
@@ -5617,6 +5643,10 @@ static void dect_phy_mac_client_status_print_locked(dect_phy_mac_print_fn print,
 					association->target_nbr->channel,
 					association->target_nbr->nw_id_32bit);
 			}
+			if (association->parent_capability_valid) {
+				dect_phy_mac_capability_print(print, context, "    ",
+							      &association->parent_capability);
+			}
 			struct dect_phy_mac_dlc_tx_queue_stats queue_stats;
 
 			dect_phy_mac_dlc_tx_queue_stats_get(&association->dlc_queue, &queue_stats);
@@ -5707,6 +5737,28 @@ bool dect_phy_mac_client_associated_by_target_short_rd_id(uint16_t target_short_
 
 void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *context)
 {
+#if CONFIG_DECT_PHY_MAC_SAMPLE_STATUS_CAPTURE_SIZE > 0
+	struct dect_phy_mac_print_capture capture = {
+		.size = CONFIG_DECT_PHY_MAC_SAMPLE_STATUS_CAPTURE_SIZE,
+	};
+
+	/* A shell print can wait for the UART. Print after the lock is released so that the
+	 * radio completion handlers, which need the lock, are not kept waiting.
+	 */
+	capture.buffer = dect_phy_mac_mem_alloc(capture.size);
+	if (capture.buffer) {
+		k_mutex_lock(&client_lock, K_FOREVER);
+		dect_phy_mac_client_status_print_locked(dect_phy_mac_print_capture_line,
+							&capture);
+		k_mutex_unlock(&client_lock);
+		if (!capture.full) {
+			dect_phy_mac_print_capture_replay(&capture, print, context);
+			dect_phy_mac_mem_free(capture.buffer);
+			return;
+		}
+		dect_phy_mac_mem_free(capture.buffer);
+	}
+#endif
 	k_mutex_lock(&client_lock, K_FOREVER);
 	dect_phy_mac_client_status_print_locked(print, context);
 	k_mutex_unlock(&client_lock);
@@ -6032,6 +6084,30 @@ bool dect_phy_mac_client_harq_phy_op_is_tx(uint32_t phy_op_handle)
 	result = dect_phy_mac_client_harq_phy_op_is_tx_locked(phy_op_handle);
 	k_mutex_unlock(&client_lock);
 	return result;
+}
+
+bool dect_phy_mac_client_harq_op_peer_get(uint32_t phy_op_handle, uint32_t *long_rd_id)
+{
+	bool found = false;
+
+	if (phy_op_handle == 0) {
+		return false;
+	}
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; !found && i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
+			if (client_data.associations[i].harq[p].harq_tx_phy_handle ==
+				    phy_op_handle ||
+			    client_data.associations[i].harq[p].harq_rx_phy_handle ==
+				    phy_op_handle) {
+				*long_rd_id = client_data.associations[i].target_long_rd_id;
+				found = true;
+				break;
+			}
+		}
+	}
+	k_mutex_unlock(&client_lock);
+	return found;
 }
 
 bool dect_phy_mac_client_harq_phy_op_is_rx(uint32_t phy_op_handle)

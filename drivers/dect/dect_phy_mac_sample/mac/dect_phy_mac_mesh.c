@@ -47,6 +47,14 @@ extern struct k_work_q dect_phy_ctrl_work_q;
 #define MESH_RECOVERY_DRAIN_WARN_MS 5000
 #define MESH_STOP_RELEASE_TIMEOUT_MS 30000
 #define MESH_SINK_HOLD_MS (CONFIG_DECT_PHY_MAC_SAMPLE_MESH_SINK_HOLD_TIME * MSEC_PER_SEC)
+/* Valid Long RD IDs are 1 to this value minus one; 0xfffffffe is the backend and 0xffffffff
+ * the broadcast identifier.
+ */
+#define MESH_RD_ID_RESERVED_MIN 0xfffffffdU
+/* A route with this cost or more is not used. 255 means unreachable, and the limit keeps the
+ * cost of this RD (parent cost plus one) below it.
+ */
+#define MESH_ROUTE_COST_LIMIT 254
 
 BUILD_ASSERT(MESH_SINK_HOLD_MS > MESH_CANDIDATE_LIFETIME_MS,
 	     "Sink hold time must exceed the Mesh candidate lifetime");
@@ -126,6 +134,7 @@ static struct {
 		int64_t retry_after;
 		dect_phy_mac_route_info_t route;
 		int16_t rssi_2;
+		int8_t tx_power_dbm;
 		uint8_t min_quality;
 	} candidates[DECT_PHY_MAC_MAX_NEIGBORS];
 } mesh;
@@ -277,13 +286,57 @@ static bool mesh_radio_quality_is_sufficient(int16_t rssi_2, uint8_t min_quality
 	return rssi_2 != NRF_MODEM_DECT_PHY_RSSI2_NOT_MEASURED && rssi_2 >= threshold_2;
 }
 
+/* The cost of the link to a candidate, which an RD adds to the route cost that the candidate
+ * advertises to get its own route cost. ETSI TS 103 636-4 V2.2.1, clause 5.1.4 lets the RD
+ * calculate its own route cost to each detected RD and select the lowest, and clause 6.4.3.2
+ * leaves the calculation to the implementation, with the rule that every hop adds at least one.
+ * The cost is 1 for a link that is at least CONFIG_DECT_PHY_MAC_SAMPLE_MESH_LINK_GOOD_MARGIN dB
+ * over the minimum quality level of clause 5.1.4, and it grows by 1 for each started
+ * CONFIG_DECT_PHY_MAC_SAMPLE_MESH_LINK_COST_STEP dB below that. A step of 0 uses 1 for every
+ * link, which gives the hop count. The cost is also 1 when the RSSI-2 was not measured, because
+ * there is nothing to rate.
+ */
+static uint32_t mesh_link_cost(int16_t rssi_2, uint8_t min_quality)
+{
+	const int step_2 = 2 * CONFIG_DECT_PHY_MAC_SAMPLE_MESH_LINK_COST_STEP;
+
+	if (!step_2 || rssi_2 == NRF_MODEM_DECT_PHY_RSSI2_NOT_MEASURED) {
+		return 1;
+	}
+
+	int quality_2 = 2 * (dect_common_settings_mac_min_sensitivity_get() + 3 * min_quality);
+	int missing_2 = 2 * CONFIG_DECT_PHY_MAC_SAMPLE_MESH_LINK_GOOD_MARGIN -
+		(rssi_2 - quality_2);
+
+	return missing_2 > 0 ? 1 + DIV_ROUND_UP(missing_2, step_2) : 1;
+}
+
+/* The bound for the selection of a parent by an RD that has none. The RD may also take a
+ * candidate that advertises the cost of the bound, which is the advertised cost of the RD itself,
+ * so a parent with a poor link can give way to the next best route. Such a candidate is no
+ * descendant of the RD, because every hop adds at least one to the advertised cost (clause
+ * 6.4.3.2), so the descendants advertise more than the bound. A parent that is tracked keeps
+ * the strict bound.
+ */
+static struct dect_phy_mac_mesh_feasible mesh_selection_bound(
+	const struct dect_phy_mac_mesh_feasible *bound)
+{
+	struct dect_phy_mac_mesh_feasible selection = *bound;
+
+	if (selection.sink && selection.cost < UINT8_MAX) {
+		selection.cost++;
+	}
+	return selection;
+}
+
 void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_id,
 			       uint16_t channel, uint64_t time,
 			       const dect_phy_mac_route_info_t *info,
-			       int16_t rssi_2, uint8_t min_quality)
+			       int16_t rssi_2, uint8_t min_quality, int8_t tx_power_dbm)
 {
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	dect_phy_mac_route_info_t direct_route = {.sink = peer, .cost = 0};
+	const struct dect_phy_mac_mesh_feasible no_bound = {0};
 	int64_t now = k_uptime_get();
 	int slot = -1;
 	bool report = false;
@@ -342,8 +395,15 @@ void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_i
 	mesh.candidates[slot].route = *route;
 	mesh.candidates[slot].rssi_2 = rssi_2;
 	mesh.candidates[slot].min_quality = min_quality;
+	mesh.candidates[slot].tx_power_dbm = tx_power_dbm;
+	/* A configured join target is followed whatever its route is, see mesh_run() */
+	const struct dect_phy_mac_mesh_feasible selection_bound =
+		mesh_selection_bound(&mesh.feasible);
+
 	feasible = !mesh.config_enabled ||
-		(mesh_route_is_feasible(route, &mesh.feasible) &&
+		(mesh_route_is_feasible(route, dect_common_settings_mac_nw_join_target_get() ?
+					&no_bound : mesh.parent ? &mesh.feasible :
+					&selection_bound) &&
 		 (route->cost || route->sink == peer));
 	cooling_down = now < mesh.candidates[slot].retry_after;
 	if (mesh.scan_pending && time >= mesh.scan_start &&
@@ -636,13 +696,20 @@ reserve:
 	return 0;
 }
 
+/* Loop-prevention check, project-specific: the route needs a valid sink that is not this RD and
+ * a cost below MESH_ROUTE_COST_LIMIT. With a bound, the sink must stay
+ * the same and the advertised cost must be below the bound, which is the cost of this RD (the
+ * cost of its parent plus one), so only a route that is strictly closer to the sink is accepted.
+ * An empty bound (sink 0) accepts any valid route. A route with the cost 0 must also come from
+ * the sink itself, which the callers check because they know the advertising RD.
+ */
 static bool mesh_route_is_feasible(const dect_phy_mac_route_info_t *route,
 			   const struct dect_phy_mac_mesh_feasible *bound)
 {
 	uint32_t local = dect_common_settings_ref_get()->common.transmitter_id;
 
-	return route->sink && route->sink < 0xfffffffdU && route->sink != local &&
-		route->cost < 254 &&
+	return route->sink && route->sink < MESH_RD_ID_RESERVED_MIN && route->sink != local &&
+		route->cost < MESH_ROUTE_COST_LIMIT &&
 		(!bound->sink || (route->sink == bound->sink && route->cost < bound->cost));
 }
 
@@ -935,8 +1002,12 @@ static void mesh_run(void)
 	uint64_t selected_time = 0;
 	uint16_t selected_short_id = 0;
 	uint16_t selected_channel = 0;
+	uint32_t selected_cost = 0;
+	int16_t selected_rssi_2 = 0;
 	int selected_slot = -1;
+	const struct dect_phy_mac_mesh_feasible no_bound = {0};
 	struct dect_phy_mac_mesh_feasible bound;
+	bool bound_follow = false;
 	bool config_enabled;
 	bool feasible_seen = false;
 	bool sink_hold_started = false;
@@ -1084,6 +1155,14 @@ static void mesh_run(void)
 	mesh.reachable = false;
 	mesh.parent = count == 1 ? parents[0] : 0;
 	bound = mesh.feasible;
+	/* A configured join target is the parent to follow, so the bound does not limit the
+	 * choice, and the bound follows the route of the parent instead of holding the sink.
+	 */
+	const struct dect_phy_mac_mesh_feasible *limit = target ? &no_bound : &bound;
+	const struct dect_phy_mac_mesh_feasible selection_bound = mesh_selection_bound(&bound);
+	const struct dect_phy_mac_mesh_feasible *select_limit =
+		target || count ? limit : &selection_bound;
+
 	for (int i = 0; i < ARRAY_SIZE(mesh.candidates); i++) {
 		bool child = false;
 
@@ -1094,7 +1173,7 @@ static void mesh_run(void)
 		    mesh.candidates[i].peer == parents[0] &&
 		    mesh.candidates[i].route.cost != UINT8_MAX &&
 		    now - mesh.candidates[i].seen <= MESH_CANDIDATE_LIFETIME_MS &&
-		    (!mesh_route_is_feasible(&mesh.candidates[i].route, &bound) ||
+		    (!mesh_route_is_feasible(&mesh.candidates[i].route, limit) ||
 		     (!mesh.candidates[i].route.cost &&
 		      mesh.candidates[i].route.sink != mesh.candidates[i].peer))) {
 			parent_withdrawn = true;
@@ -1107,7 +1186,15 @@ static void mesh_run(void)
 		    (!count && !mesh_radio_quality_is_sufficient(mesh.candidates[i].rssi_2,
 								mesh.candidates[i].min_quality)) ||
 		    (config_enabled &&
-		     !mesh_route_is_feasible(&mesh.candidates[i].route, &bound))) {
+		     !mesh_route_is_feasible(&mesh.candidates[i].route, select_limit))) {
+			continue;
+		}
+		/* The own route cost: the advertised cost and the cost of the link */
+		uint32_t own_cost = mesh.candidates[i].route.cost + (config_enabled ?
+			mesh_link_cost(mesh.candidates[i].rssi_2, mesh.candidates[i].min_quality) :
+			1);
+
+		if (!count && !target && own_cost > MESH_ROUTE_COST_LIMIT) {
 			continue;
 		}
 		feasible_seen = true;
@@ -1117,6 +1204,21 @@ static void mesh_run(void)
 		}
 		if (count) {
 			mesh.gap_scans = 0;
+			if (target && config_enabled && count == 1 &&
+			    mesh.candidates[i].peer == parents[0]) {
+				struct dect_phy_settings *settings = dect_common_settings_ref_get();
+				struct dect_phy_mac_mesh_feasible followed = {
+					.network = settings->common.network_id,
+					.local = settings->common.transmitter_id,
+					.sink = mesh.candidates[i].route.sink,
+					.cost = mesh.candidates[i].route.cost + 1,
+				};
+
+				if (followed.sink != bound.sink || followed.cost != bound.cost) {
+					bound = followed;
+					bound_follow = true;
+				}
+			}
 			if (count == 1 && mesh.candidates[i].peer == parents[0] &&
 			    (!config_enabled || bound.sink)) {
 				mesh.route = mesh.candidates[i].route;
@@ -1128,9 +1230,17 @@ static void mesh_run(void)
 		if (now < mesh.candidates[i].retry_after) {
 			continue;
 		}
-		if (selected_slot < 0 || mesh.candidates[i].route.cost < selected_route.cost ||
-		    (mesh.candidates[i].route.cost == selected_route.cost &&
-		     mesh.candidates[i].peer < selected)) {
+		/* ETSI TS 103 636-4 V2.2.1, clause 5.1.4: the lowest own route cost, then the
+		 * highest RSSI-2. The Long RD ID as the last key is project-specific. The RSSI of
+		 * a candidate was measured, because it passed the radio quality check above.
+		 */
+		if (selected_slot < 0 || own_cost < selected_cost ||
+		    (own_cost == selected_cost &&
+		     (mesh.candidates[i].rssi_2 > selected_rssi_2 ||
+		      (mesh.candidates[i].rssi_2 == selected_rssi_2 &&
+		       mesh.candidates[i].peer < selected)))) {
+			selected_cost = own_cost;
+			selected_rssi_2 = mesh.candidates[i].rssi_2;
 			selected = mesh.candidates[i].peer;
 			selected_route = mesh.candidates[i].route;
 			selected_time = mesh.candidates[i].time;
@@ -1144,8 +1254,9 @@ static void mesh_run(void)
 	/* Project-specific hold-down: a parentless node keeps its sink while no feasible
 	 * neighbor advertises it, then drops the bound so another sink can be selected.
 	 * A node serving children first completes one bounded recovery discovery.
+	 * A configured join target is the only parent, so there is no other sink to hold for.
 	 */
-	if (count || !config_enabled || !bound.sink || feasible_seen) {
+	if (count || target || !config_enabled || !bound.sink || feasible_seen) {
 		mesh.sink_hold_deadline = 0;
 	} else if (!associating) {
 		if (!mesh.sink_hold_deadline) {
@@ -1160,6 +1271,20 @@ static void mesh_run(void)
 		}
 	}
 	k_spin_unlock(&mesh_lock, key);
+	if (bound_follow) {
+		int ret = dect_common_settings_mesh_feasible_set(&bound);
+
+		if (ret) {
+			dect_mac_error("Cannot store the route of the target parent %u: %d",
+				       target, ret);
+		} else {
+			key = k_spin_lock(&mesh_lock);
+			mesh.feasible = bound;
+			k_spin_unlock(&mesh_lock, key);
+			dect_mac_print("Mesh target parent %u: sink %u, cost %u", target,
+				       bound.sink, bound.cost);
+		}
+	}
 	if (count) {
 		if (!reachable && parent_withdrawn && !associating) {
 			struct dect_phy_mac_associate_params params = {
@@ -1197,7 +1322,10 @@ static void mesh_run(void)
 			.network = settings->common.network_id,
 			.local = settings->common.transmitter_id,
 			.sink = selected_route.sink,
-			.cost = selected_route.cost + 1,
+			/* A configured target is followed whatever its link is, and its bound
+			 * follows its route in hops, so that the link does not change it.
+			 */
+			.cost = target ? selected_route.cost + 1 : selected_cost,
 		};
 
 		/* Do not associate using an advertisement replaced by another network or reboot. */
@@ -1319,10 +1447,9 @@ static void mesh_run(void)
 
 		/* A configured target parent is the only cluster to go to: another cluster is no
 		 * use, and a scan of it would be repeated every time, since it comes first.
-		 * TODO R2-12: Without a target, the cluster is the Cluster Beacon that comes first.
-		 * Select the cluster by the RSSI of its Network Beacon, which the table has, and
-		 * skip a cluster below the minimum RX sensitivity (association.min_sensitivity_dbm,
-		 * see mesh_radio_quality_is_sufficient()). See DESIGN_mac.rst.
+		 * Without a target, the strongest Network Beacon selects the cluster, and a cluster
+		 * below the minimum RX sensitivity (association.min_sensitivity_dbm, see
+		 * mesh_radio_quality_is_sufficient()) is skipped.
 		 */
 		if (dect_phy_mac_nwb_target_get(modem_now +
 				MS_TO_MODEM_TICKS(DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS + 300),
@@ -1486,13 +1613,20 @@ static int mesh_start(const uint16_t *channels, uint8_t count, bool automatic)
 	}
 	if (bound.sink && (bound.network != settings->common.network_id ||
 			  bound.local != settings->common.transmitter_id)) {
-		dect_mac_error("Stored Mesh feasibility: network %u, local long RD ID %u; current: "
-			       "%u, local long RD ID %u. After disconnecting, run "
-			       "`dect mac mesh reset` to clear the old bound",
-			       bound.network, bound.local, settings->common.network_id,
-			       settings->common.transmitter_id);
-		ret = -ESTALE;
-		goto exit;
+		/* The bound belongs to another network or another identity of this RD, so it
+		 * protects nothing here: start without it.
+		 */
+		const struct dect_phy_mac_mesh_feasible empty = {.cost = UINT8_MAX};
+
+		dect_mac_warn("Clearing the stored Mesh feasibility of network %u, local long RD "
+			      "ID %u: current network %u, local long RD ID %u",
+			      bound.network, bound.local, settings->common.network_id,
+			      settings->common.transmitter_id);
+		ret = dect_common_settings_mesh_feasible_set(&empty);
+		if (ret) {
+			goto exit;
+		}
+		bound = empty;
 	}
 	dect_mac_connect_trace("Mesh start: callbacks begin");
 	ret = dect_phy_mac_ctrl_callbacks_start();
@@ -1737,6 +1871,7 @@ void dect_phy_mac_mesh_status_print(dect_phy_mac_print_fn print, const void *con
 	int64_t pause_left = recovery == MESH_RECOVERY_DISCOVERY ?
 		MAX(0, mesh.recovery_deadline - k_uptime_get()) : 0;
 	struct dect_phy_mac_mesh_feasible bound = mesh.feasible;
+	const struct dect_phy_mac_mesh_feasible no_bound = {0};
 	int64_t hold_left = mesh.sink_hold_deadline ?
 		MAX(0, mesh.sink_hold_deadline - k_uptime_get()) : 0;
 	bool hold = mesh.sink_hold_deadline != 0;
@@ -1761,7 +1896,7 @@ void dect_phy_mac_mesh_status_print(dect_phy_mac_print_fn print, const void *con
 		print(context, "  Sink hold: expired; waiting for recovery discovery to end");
 	}
 	if (reachable) {
-		print(context, "  Route cost: %u hops", cost);
+		print(context, "  Route cost: %u", cost);
 	} else {
 		print(context, "  Route cost: unavailable");
 	}
@@ -1790,7 +1925,7 @@ void dect_phy_mac_mesh_status_print(dect_phy_mac_print_fn print, const void *con
 		print(context, "Stored Mesh feasibility is invalid: %d; coordinated reset required",
 			   ret);
 	} else if (stored.sink) {
-		print(context, "  Feasible route bound: sink long RD ID %u, maximum cost %u hops",
+		print(context, "  Feasible route bound: sink long RD ID %u, maximum cost %u",
 			   stored.sink, feasible);
 	}
 	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS)) {
@@ -1818,7 +1953,7 @@ void dect_phy_mac_mesh_status_print(dect_phy_mac_print_fn print, const void *con
 			reason = "local child";
 		} else if (age > MESH_CANDIDATE_LIFETIME_MS) {
 			reason = "stale";
-		} else if (!mesh_route_is_feasible(&route, &bound) ||
+		} else if (!mesh_route_is_feasible(&route, target ? &no_bound : &bound) ||
 			   (!route.cost && route.sink != peer)) {
 			reason = "infeasible route";
 		} else if (wait) {

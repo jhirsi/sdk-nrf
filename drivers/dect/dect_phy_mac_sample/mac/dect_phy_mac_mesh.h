@@ -39,6 +39,6 @@ void dect_phy_mac_mesh_parent_rejected(uint32_t peer, uint8_t reject_time);
 void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_id,
 			       uint16_t channel, uint64_t time,
 			       const dect_phy_mac_route_info_t *info,
-			       int16_t rssi_2, uint8_t min_quality);
+			       int16_t rssi_2, uint8_t min_quality, int8_t tx_power_dbm);
 
 #endif /* DECT_PHY_MAC_MESH_H */

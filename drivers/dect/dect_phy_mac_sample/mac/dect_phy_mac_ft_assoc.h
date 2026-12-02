@@ -50,6 +50,12 @@ int dect_phy_mac_ft_assoc_pt_add_with_mcs_limit(uint32_t long_rd_id, uint16_t sh
 int dect_phy_mac_ft_assoc_pt_add_negotiated(uint32_t id, uint16_t short_id, uint8_t flow_id,
 					  uint8_t peer_max_mcs, bool peer_mesh,
 					  uint8_t harq_tx, uint8_t harq_rx);
+/* Records the RD Capability IE of the child for the status, and whether the FT accepted the
+ * association request without a Beacon Nonce.
+ */
+void dect_phy_mac_ft_assoc_peer_capability_set(uint32_t long_rd_id,
+					       const dect_phy_mac_rd_capability_ie_t *capability,
+					       bool nonce_waived);
 /* Returns 1 when a lower-limit update is reserved, 0 when no reservation is needed, or errno. */
 int dect_phy_mac_ft_assoc_peer_mcs_update_begin(uint32_t long_rd_id, uint8_t peer_max_mcs);
 void dect_phy_mac_ft_assoc_peer_mcs_update_complete(uint32_t long_rd_id, uint16_t short_rd_id,

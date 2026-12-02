@@ -51,6 +51,9 @@ if(CONFIG_DECT_PHY_MAC_SAMPLE_CAPTURE)
   endif()
   zephyr_library_sources(common/dect_phy_mac_capture.c)
 endif()
+zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_STATS
+  common/dect_phy_mac_stats.c
+)
 zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ
   mac/dect_phy_mac_harq.c
 )

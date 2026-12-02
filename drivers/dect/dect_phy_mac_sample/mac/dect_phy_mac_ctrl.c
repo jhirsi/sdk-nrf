@@ -17,6 +17,7 @@
 #include <dk_buttons_and_leds.h>
 
 #include "dect_phy_mac_sample_log.h"
+#include "dect_phy_mac_stats.h"
 
 #include "dect_common.h"
 #include "dect_common_utils.h"
@@ -1076,6 +1077,9 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 
 	if (params->status != NRF_MODEM_DECT_PHY_SUCCESS) {
 		char tmp_str[128] = {0};
+		char peer_str[24] = "";
+		uint32_t suppressed = 0;
+		uint32_t peer;
 
 		if (params->status == NRF_MODEM_DECT_PHY_ERR_OP_CANCELED) {
 			/* Intentionally cancelled - do not print PHY_ERR_OP_CANCELED */
@@ -1085,8 +1089,22 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 			/* The failure of the paired TX, for example LBT busy, is already printed */
 			goto specific_handles;
 		}
+		(void)dect_phy_mac_stats_op_failed(params->handle, params->status);
 		if (dect_phy_mac_cluster_beacon_ra_rx_failure_is_reported(params->handle)) {
 			goto specific_handles;
+		}
+		if (!dect_phy_mac_stats_log_allowed(
+			    DECT_PHY_MAC_STATS_LOG_OP_BASE +
+				    dect_phy_mac_stats_op_class_get(params->handle),
+			    &suppressed)) {
+			goto specific_handles;
+		}
+		if (suppressed) {
+			dect_mac_warn("%s: %u similar failures were not logged",
+				      dect_phy_mac_stats_handle_name(params->handle), suppressed);
+		}
+		if (dect_phy_mac_client_harq_op_peer_get(params->handle, &peer)) {
+			snprintk(peer_str, sizeof(peer_str), " (parent %u)", peer);
 		}
 
 		dect_common_utils_modem_phy_err_to_string(params->status, params->temperature,
@@ -1100,10 +1118,11 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 			   params->handle == DECT_PHY_MAC_CLIENT_RA_TX_CONTINUOUS_HANDLE) {
 			if (params->status == NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY) {
 				dect_mac_warn("%s: cannot TX client data due to LBT, "
-					  "channel was busy",
-					  __func__, params->status);
+					  "channel was busy%s",
+					  __func__, peer_str);
 			} else {
-				dect_mac_error("%s: cannot TX client data: %s", __func__, tmp_str);
+				dect_mac_error("%s: cannot TX client data%s: %s", __func__,
+					       peer_str, tmp_str);
 			}
 		} else if (params->handle == DECT_PHY_MAC_CLIENT_ASSOCIATED_BG_SCAN) {
 			dect_mac_warn("%s: client associated bg scan failed: %s", __func__,
@@ -1127,10 +1146,12 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 			dect_mac_warn("%s: cannot TX HARQ retransmission: %s", __func__, tmp_str);
 		} else if (dect_phy_mac_client_harq_phy_op_is_rx(params->handle) ||
 			   params->handle == DECT_PHY_MAC_CLIENT_HARQ_RX_HANDLE) {
-			dect_mac_warn("%s: cannot RX HARQ response: %s", __func__, tmp_str);
+			dect_mac_warn("%s: cannot RX HARQ response%s: %s", __func__, peer_str,
+				      tmp_str);
 		} else {
-			dect_mac_error("%s: operation (handle %d) failed with status: %s", __func__,
-				   params->handle, tmp_str);
+			dect_mac_error("%s: %s operation (handle %d) failed with status: %s",
+				       __func__, dect_phy_mac_stats_handle_name(params->handle),
+				       params->handle, tmp_str);
 		}
 	} else {
 		if (dect_phy_mac_client_harq_phy_op_is_tx(params->handle) ||

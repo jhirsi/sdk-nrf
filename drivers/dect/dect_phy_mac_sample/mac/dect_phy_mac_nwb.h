@@ -39,10 +39,16 @@ struct dect_phy_mac_nwb_beacon {
 	uint32_t time_to_next_us;
 	/* The Cluster Beacon period of the sender */
 	uint32_t cluster_period_ms;
-	/* The received power of the Network Beacon in dBm. A full table keeps the strongest. It is
-	 * also meant for the cluster selection, with association.min_sensitivity_dbm.
+	/* RSSI-2 of the received Network Beacon in 0.5 dBm steps, or
+	 * NRF_MODEM_DECT_PHY_RSSI2_NOT_MEASURED
 	 */
-	int16_t rssi_dbm;
+	int16_t rssi_2;
+	/* The transmit power of the sender in dBm, from the PHY header of the Network Beacon.
+	 * The path loss is this minus the RSSI. A full table keeps the lowest path loss, and
+	 * dect_phy_mac_nwb_target_get() selects it and skips an RSSI below
+	 * association.min_sensitivity_dbm.
+	 */
+	int8_t tx_power_dbm;
 };
 
 /* The Network Beacon channel setting of the nw_beacon.channel: DECT_NW_BEACON_CHANNEL_NOT_USED
@@ -58,7 +64,8 @@ bool dect_phy_mac_nwb_channel_setting_valid(uint16_t band, uint16_t setting);
 
 /* Stores or refreshes a Network Beacon of another RD, now_ms is the uptime. The table is
  * small. A new RD takes a free or an expired entry. Otherwise it replaces the entry with the
- * lowest rssi_dbm when it is stronger than that, and is not stored when it is not.
+ * highest path loss (an RSSI that was not measured is the worst) when its own path loss is lower
+ * than that, and is not stored when it is not.
  */
 void dect_phy_mac_nwb_observe(const struct dect_phy_mac_nwb_beacon *beacon, int64_t now_ms);
 
@@ -67,9 +74,13 @@ void dect_phy_mac_nwb_observe(const struct dect_phy_mac_nwb_beacon *beacon, int6
  */
 int dect_phy_mac_nwb_cluster_channels_get(uint16_t *channels, int max_count, int64_t now_ms);
 
-/* The Cluster Beacon to receive next, from the received Network Beacon with the earliest next
- * Cluster Beacon not before not_before. Only the Network Beacon of the RD only_rd_id counts when
- * it is not 0. Returns false when no such Network Beacon is known.
+/* The Cluster Beacon to receive next, from the received Network Beacon with the lowest path
+ * loss (TX power minus RSSI, so a sender that transmits with a high power is not preferred
+ * only for its RSSI), and among equal ones with the earliest next Cluster Beacon not before
+ * not_before. A Network Beacon with an RSSI below association.min_sensitivity_dbm or not
+ * measured does not count (clause 5.1.4), and neither does one that is scanned or expired.
+ * Only the Network Beacon of the RD only_rd_id counts when it is not 0. Returns false when no
+ * such Network Beacon is known.
  */
 bool dect_phy_mac_nwb_target_get(uint64_t not_before, int64_t now_ms, uint32_t only_rd_id,
 				 uint16_t *channel, uint64_t *beacon_time, uint32_t *long_rd_id);

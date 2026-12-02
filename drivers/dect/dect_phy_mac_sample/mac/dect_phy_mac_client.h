@@ -98,6 +98,9 @@ void dect_phy_mac_client_harq_op_completed(
 bool dect_phy_mac_client_harq_phy_op_is_tx(uint32_t phy_op_handle);
 bool dect_phy_mac_client_harq_phy_op_is_rx(uint32_t phy_op_handle);
 
+/* Returns true and the long RD ID of the parent when the handle is a HARQ TX or RX attempt. */
+bool dect_phy_mac_client_harq_op_peer_get(uint32_t phy_op_handle, uint32_t *long_rd_id);
+
 /* A PHY operation failed or was cancelled: if it was the TX of the data in HARQ, the TX did not
  * start and the data is retransmitted without counting the TX.
  */
@@ -123,6 +126,14 @@ static inline bool dect_phy_mac_client_harq_phy_op_is_tx(uint32_t phy_op_handle)
 static inline bool dect_phy_mac_client_harq_phy_op_is_rx(uint32_t phy_op_handle)
 {
 	(void)phy_op_handle;
+	return false;
+}
+
+static inline bool dect_phy_mac_client_harq_op_peer_get(uint32_t phy_op_handle,
+							 uint32_t *long_rd_id)
+{
+	(void)phy_op_handle;
+	(void)long_rd_id;
 	return false;
 }
 #endif

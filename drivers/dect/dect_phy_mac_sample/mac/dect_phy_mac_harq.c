@@ -11,6 +11,7 @@
 
 #include "dect_phy_mac_sample_log.h"
 #include "dect_phy_mac_mem.h"
+#include "dect_phy_mac_stats.h"
 #include "dect_common.h"
 #include "dect_phy_ops.h"
 
@@ -613,6 +614,7 @@ void dect_phy_mac_harq_tx_result_print(uint32_t peer_long_rd_id,
 		dect_mac_print("%s from RD ID %u: data to be retransmitted", cause,
 			       peer_long_rd_id);
 	} else if (result == DECT_PHY_MAC_HARQ_TX_RESULT_FAILED) {
+		dect_phy_mac_stats_count(DECT_PHY_MAC_STATS_HARQ_DISCARD);
 		dect_mac_warn("%s from RD ID %u after %d retransmissions: data discarded", cause,
 			  peer_long_rd_id, CONFIG_DECT_PHY_MAC_SAMPLE_HARQ_MAX_RETX);
 	}

@@ -77,6 +77,10 @@ uint64_t dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(void);
 uint32_t dect_phy_ctrl_modem_harq_soft_buf_size_get(void);
 /* Highest MCS for reception from the modem capability, -ENODATA if not known. */
 int dect_phy_ctrl_modem_mcs_max_get(uint8_t *mcs_max);
+/* Power class and receiver sensitivity capability in dB of the configured band from the modem
+ * band info, -ENODATA if not known.
+ */
+int dect_phy_ctrl_modem_band_capability_get(uint8_t *power_class, int8_t *rx_gain_db);
 
 /******************************************************************************/
 
@@ -96,6 +100,8 @@ bool dect_phy_ctrl_runtime_ready(void);
 bool dect_phy_ctrl_phy_api_scheduler_suspended(void);
 
 int8_t dect_phy_ctrl_utils_mdm_max_tx_pwr_dbm_get_by_channel(uint16_t channel);
+/* Maximum TX power of the power class of the configured band, the lowest maximum if not known. */
+int8_t dect_phy_ctrl_utils_mdm_max_tx_pwr_dbm_get(void);
 uint8_t dect_phy_ctrl_utils_mdm_max_tx_phy_pwr_get_by_channel(uint16_t channel);
 void dect_phy_ctrl_tx_power_limit(uint16_t channel, union nrf_modem_dect_phy_hdr *header);
 uint8_t dect_phy_ctrl_utils_mdm_next_supported_phy_tx_power_get(

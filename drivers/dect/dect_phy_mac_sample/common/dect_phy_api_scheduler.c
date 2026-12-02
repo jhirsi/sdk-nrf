@@ -15,6 +15,7 @@
 #include "dect_app_time.h"
 #include "dect_common_settings.h"
 #include "dect_phy_mac_mem.h"
+#include "dect_phy_mac_stats.h"
 #include "dect_phy_mac_capture.h"
 #include "dect_phy_common_rx.h"
 
@@ -454,6 +455,45 @@ static void dect_phy_api_scheduler_tx_payload_trim(struct dect_phy_api_scheduler
 	tx->payload_buffer_capacity = tx->encoded_payload_pdu_size;
 }
 
+/* Reports an operation that overlaps with a queued one. A dropped operation is counted. The
+ * message tells which operations collide and by how much, and is rate limited because a stall
+ * of the radio timeline repeats it for every occurrence of a repeating operation.
+ */
+static void scheduler_overlap_report(bool dropped,
+				     const struct dect_phy_api_scheduler_list_item *new_item,
+				     uint64_t new_start, uint64_t new_end,
+				     const struct dect_phy_api_scheduler_list_item *current,
+				     uint64_t current_start, uint64_t current_end)
+{
+	uint32_t suppressed;
+
+	if (dropped) {
+		dect_phy_mac_stats_count(DECT_PHY_MAC_STATS_SCHED_OVERLAP);
+	}
+	if (!dect_phy_mac_stats_log_allowed(DECT_PHY_MAC_STATS_LOG_SCHED_OVERLAP, &suppressed)) {
+		return;
+	}
+	if (suppressed) {
+		dect_mac_warn("Scheduler: %u similar overlaps were not logged", suppressed);
+	}
+	dect_mac_warn("Scheduler: new %s (handle %d) %s: it starts %lld us after and ends %lld us "
+		      "after the start and end of %s (handle %d)",
+		      dect_phy_mac_stats_handle_name(new_item->phy_op_handle),
+		      new_item->phy_op_handle,
+		      dropped ? "is dropped, overlapping" : "is queued, overlapping",
+		      ((int64_t)new_start - (int64_t)current_start) * 1000 /
+			      NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ,
+		      ((int64_t)new_end - (int64_t)current_end) * 1000 /
+			      NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ,
+		      dect_phy_mac_stats_handle_name(current->phy_op_handle),
+		      current->phy_op_handle);
+}
+
+/* Reports an overlap found by dect_phy_api_scheduler_list_item_add() with its local variables */
+#define SCHEDULER_OVERLAP_REPORT(dropped)                                                          \
+	scheduler_overlap_report(dropped, new_list_item, new_start_time, new_end_time, iterator,   \
+				 list_start_time, list_end_time)
+
 /* Queue ordering only: global airtime is already reserved or will be claimed at dispatch. */
 struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 	struct dect_phy_api_scheduler_list_item *new_list_item)
@@ -547,14 +587,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					continue;
 				}
 				if (entry_prio >= iterator->priority) {
-					dect_mac_warn("(%s) 1: cannot schedule: new item (handle %d, "
-						  "start_time %llu, end_time %llu) is overlapping "
-						  "with current one (handle %d, start_time %llu, "
-						  "end_time %llu)",
-						  (__func__), new_list_item->phy_op_handle,
-						  new_start_time, new_end_time,
-						  iterator->phy_op_handle, list_start_time,
-						  list_end_time);
+					SCHEDULER_OVERLAP_REPORT(true);
 					new_list_item = NULL;
 					goto exit;
 				} else {
@@ -562,14 +595,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					 * most probably are collisions
 					 */
 					if (!new_list_item->silent_fail) {
-						dect_mac_warn("(%s) prio insert 1: new item (handle "
-							  "%d, start_time %llu, end_time %llu) is "
-							  "overlapping with current one (handle "
-							  "%d, start_time %llu, end_time %llu)",
-							  (__func__), new_list_item->phy_op_handle,
-							  new_start_time, new_end_time,
-							  iterator->phy_op_handle, list_start_time,
-							  list_end_time);
+						SCHEDULER_OVERLAP_REPORT(false);
 					}
 				}
 			}
@@ -583,14 +609,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					continue;
 				}
 				if (entry_prio >= iterator->priority) {
-					dect_mac_warn("(%s) 2: cannot schedule: new item (handle %d, "
-						  "start_time %llu, end_time %llu) is overlapping "
-						  "with current one (handle %d, start_time %llu, "
-						  "end_time %llu)",
-						  (__func__), new_list_item->phy_op_handle,
-						  new_start_time, new_end_time,
-						  iterator->phy_op_handle, list_start_time,
-						  list_end_time);
+					SCHEDULER_OVERLAP_REPORT(true);
 					new_list_item = NULL;
 					goto exit;
 				} else {
@@ -598,14 +617,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					 * most probably are collisions
 					 */
 					if (!new_list_item->silent_fail) {
-						dect_mac_warn("(%s) prio insert 2: new item (handle "
-							  "%d, start_time %llu, end_time %llu) is "
-							  "overlapping with current one (handle "
-							  "%d, start_time %llu, end_time %llu)",
-							  (__func__), new_list_item->phy_op_handle,
-							  new_start_time, new_end_time,
-							  iterator->phy_op_handle, list_start_time,
-							  list_end_time);
+						SCHEDULER_OVERLAP_REPORT(false);
 					}
 					/* Overlapping and priority item: insert before the list
 					 * item
@@ -675,14 +687,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					continue;
 				}
 				if (entry_prio >= iterator->priority) {
-					dect_mac_warn("(%s) 3: cannot schedule: new item (handle %d, "
-						  "start_time %llu, end_time %llu) is overlapping "
-						  "with current one (handle %d, start_time %llu, "
-						  "end_time %llu)",
-						  (__func__), new_list_item->phy_op_handle,
-						  new_start_time, new_end_time,
-						  iterator->phy_op_handle, list_start_time,
-						  list_end_time);
+					SCHEDULER_OVERLAP_REPORT(true);
 					new_list_item = NULL;
 					goto exit;
 				} else {
@@ -690,14 +695,7 @@ struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_add(
 					 * most probably are collisions
 					 */
 					if (!new_list_item->silent_fail) {
-						dect_mac_warn("(%s) prio insert 3: new item (handle "
-							  "%d, start_time %llu, end_time %llu) is "
-							  "overlapping with current one (handle "
-							  "%d, start_time %llu, end_time %llu)",
-							  (__func__), new_list_item->phy_op_handle,
-							  new_start_time, new_end_time,
-							  iterator->phy_op_handle, list_start_time,
-							  list_end_time);
+						SCHEDULER_OVERLAP_REPORT(false);
 					}
 				}
 				sys_dlist_insert(&iterator->dnode, &new_list_item->dnode);
@@ -721,6 +719,7 @@ exit:
 
 	return new_list_item;
 }
+#undef SCHEDULER_OVERLAP_REPORT
 
 struct dect_phy_api_scheduler_list_item *dect_phy_api_scheduler_list_item_alloc_tx_element(
 	struct dect_phy_api_scheduler_list_item_config **item_conf)
@@ -1529,6 +1528,10 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 			}
 		}
 		if (time_to_frame < 0) {
+			dect_phy_mac_stats_sched_late(
+				MIN((uint64_t)UINT32_MAX,
+				    ((uint64_t)-time_to_frame * 1000) /
+					    NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ));
 			ret = DECT_SCHEDULER_DELAYED_ERROR;
 			sched_op_completed_params.handle = iterator->phy_op_handle;
 			sched_op_completed_params.time = time_now;

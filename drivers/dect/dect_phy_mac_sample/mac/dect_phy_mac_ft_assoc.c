@@ -15,6 +15,7 @@
 #include "dect_common_utils.h"
 #include "dect_phy_ops.h"
 
+#include "dect_phy_mac_capability.h"
 #include "dect_phy_mac_cluster_beacon.h"
 #include "dect_phy_mac_dlc.h"
 #include "dect_phy_mac_route.h"
@@ -36,6 +37,11 @@ struct dect_phy_mac_ft_assoc_pt {
 	int8_t tx_power_dbm;
 	/* Mesh bit of the RD Capability IE in the association request */
 	bool peer_mesh;
+	/* RD Capability IE of the association request, for the status */
+	dect_phy_mac_rd_capability_ie_t capability;
+	bool capability_valid;
+	/* The association request had no Beacon Nonce and was accepted as a Release 1 request */
+	bool nonce_waived;
 
 	/* MAC MUX IE type of the flow that the PT requested in its association request */
 	uint8_t tx_flow_ie_type;
@@ -533,6 +539,21 @@ bool dect_phy_mac_ft_assoc_peer_is_ft(uint32_t id)
 
 	k_spin_unlock(&ft_assoc_data.lock, key);
 	return is_ft;
+}
+
+void dect_phy_mac_ft_assoc_peer_capability_set(uint32_t long_rd_id,
+					       const dect_phy_mac_rd_capability_ie_t *capability,
+					       bool nonce_waived)
+{
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+
+	if (pt) {
+		pt->capability = *capability;
+		pt->capability_valid = true;
+		pt->nonce_waived = nonce_waived;
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
 }
 
 bool dect_phy_mac_ft_assoc_peer_mesh(uint32_t id)
@@ -1039,6 +1060,13 @@ void dect_phy_mac_ft_assoc_status_print(dect_phy_mac_print_fn print, const void 
 			   pts[i].operating_mode.ft_mode_bit ? "active" : "inactive");
 		print(context, "      Mesh capability:   %s",
 			   pts[i].peer_mesh ? "yes, routed downlink" : "no, unrouted downlink");
+		if (pts[i].capability_valid) {
+			dect_phy_mac_capability_print(print, context, "      ",
+						      &pts[i].capability);
+		}
+		if (pts[i].nonce_waived) {
+			print(context, "      Beacon Nonce:      none, Release 1 peer accepted");
+		}
 		if (pts[i].operating_mode.ft_mode_bit) {
 			print(context, "      FT cluster:        channel %u, period %d ms",
 				pts[i].operating_mode.next_cluster_channel,

@@ -30,6 +30,8 @@
 #include "dect_phy_scan.h"
 #include "dect_phy_mac.h"
 #include "dect_phy_mac_nbr.h"
+#include "dect_phy_mac_ft_assoc.h"
+#include "dect_phy_mac_stats.h"
 #include "dect_phy_mac_channel.h"
 #include "dect_phy_ctrl.h"
 #include "dect_phy_mac_ctrl.h"
@@ -50,6 +52,30 @@ BUILD_ASSERT(IS_POWER_OF_TWO(DECT_PHY_SETT_MDM_HARQ_RX_PROCESS_COUNT) &&
 	     "Modem supports 1, 2, 4 or 8 HARQ RX processes");
 
 struct k_work_q dect_phy_ctrl_work_q;
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+/* Transmitter of the latest valid PHY header, to name the sender of a data part that fails its
+ * CRC check. Only the event handler thread uses it.
+ */
+static struct {
+	uint32_t handle;
+	uint16_t transmitter_short_rd_id;
+	bool valid;
+} last_pcc;
+#endif
+
+static bool ctrl_rx_crc_log_allowed(void)
+{
+	uint32_t suppressed;
+
+	if (!dect_phy_mac_stats_log_allowed(DECT_PHY_MAC_STATS_LOG_RX_CRC, &suppressed)) {
+		return false;
+	}
+	if (suppressed) {
+		dect_mac_warn("%u similar RX CRC errors were not logged", suppressed);
+	}
+	return true;
+}
 
 /* States of all commands */
 static struct dect_phy_ctrl_data {
@@ -296,6 +322,41 @@ void dect_phy_ctrl_utils_mdm_latency_info_print(void)
 		ctrl_data.mdm_latency_info.stack.activation);
 	dect_mac_print("  DECT PHY deactivation duration: %d",
 		ctrl_data.mdm_latency_info.stack.deactivation);
+}
+
+static const struct nrf_modem_dect_phy_band *dect_phy_ctrl_band_info_configured_get(void)
+{
+	uint16_t band = dect_common_settings_ref_get()->common.band_nbr;
+
+	for (int i = 0; i < ctrl_data.band_info_count; i++) {
+		if (ctrl_data.band_info[i].band_number == band) {
+			return &ctrl_data.band_info[i];
+		}
+	}
+	return NULL;
+}
+
+int dect_phy_ctrl_modem_band_capability_get(uint8_t *power_class, int8_t *rx_gain_db)
+{
+	const struct nrf_modem_dect_phy_band *band = dect_phy_ctrl_band_info_configured_get();
+
+	if (!band) {
+		return -ENODATA;
+	}
+	*power_class = band->power_class;
+	*rx_gain_db = band->rx_gain;
+	return 0;
+}
+
+int8_t dect_phy_ctrl_utils_mdm_max_tx_pwr_dbm_get(void)
+{
+	const struct nrf_modem_dect_phy_band *band = dect_phy_ctrl_band_info_configured_get();
+
+	if (!band) {
+		/* Fallback to safest choise, the lowest max */
+		return DECT_PHY_CLASS_4_MAX_TX_POWER_DBM;
+	}
+	return dect_common_utils_max_tx_pwr_dbm_by_pwr_class(band->power_class);
 }
 
 int8_t dect_phy_ctrl_utils_mdm_max_tx_pwr_dbm_get_by_channel(uint16_t channel)
@@ -585,22 +646,48 @@ static void dect_phy_ctrl_msgq_thread_handler(void)
 			struct dect_phy_common_op_pcc_crc_fail_params *params =
 				(struct dect_phy_common_op_pcc_crc_fail_params *)event.data;
 
-			dect_mac_warn("RX PCC CRC error (time %llu, handle %d): "
-				  "SNR %d, RSSI-2 %d (%d dBm)",
-				  params->time, params->crc_failure.handle,
-				  params->crc_failure.snr, params->crc_failure.rssi_2,
-				  (params->crc_failure.rssi_2 / 2));
+			/* The PHY header is not decodable, so the transmitter is unknown. */
+			dect_phy_mac_stats_rx_crc(false, 0);
+			if (ctrl_rx_crc_log_allowed()) {
+				dect_mac_warn("RX PCC CRC error (time %llu, handle %d): "
+					  "SNR %d, RSSI-2 %d (%d dBm), transmitter unknown",
+					  params->time, params->crc_failure.handle,
+					  params->crc_failure.snr, params->crc_failure.rssi_2,
+					  (params->crc_failure.rssi_2 / 2));
+			}
 			break;
 		}
 		case DECT_PHY_CTRL_OP_PHY_API_MDM_RX_PDC_CRC_ERROR: {
 			struct dect_phy_common_op_pdc_crc_fail_params *params =
 				(struct dect_phy_common_op_pdc_crc_fail_params *)event.data;
+			uint16_t transmitter = 0;
+			char transmitter_str[48] = "unknown";
 
-			dect_mac_warn("RX PDC CRC error (time %llu, handle %d): "
-				  "SNR %d, RSSI-2 %d (%d dBm)",
-				  params->time, params->crc_failure.handle,
-				  params->crc_failure.snr, params->crc_failure.rssi_2,
-				  (params->crc_failure.rssi_2 / 2));
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+			uint32_t long_rd_id;
+
+			/* The data part follows the PHY header of the same operation. */
+			if (last_pcc.valid && last_pcc.handle == params->crc_failure.handle) {
+				transmitter = last_pcc.transmitter_short_rd_id;
+				if (dect_phy_mac_ft_assoc_long_rd_id_get(transmitter,
+									 &long_rd_id) == 0) {
+					snprintk(transmitter_str, sizeof(transmitter_str),
+						 "short RD ID %u, long RD ID %u", transmitter,
+						 long_rd_id);
+				} else {
+					snprintk(transmitter_str, sizeof(transmitter_str),
+						 "short RD ID %u", transmitter);
+				}
+			}
+#endif
+			dect_phy_mac_stats_rx_crc(true, transmitter);
+			if (ctrl_rx_crc_log_allowed()) {
+				dect_mac_warn("RX PDC CRC error (time %llu, handle %d): "
+					  "SNR %d, RSSI-2 %d (%d dBm), transmitter %s",
+					  params->time, params->crc_failure.handle,
+					  params->crc_failure.snr, params->crc_failure.rssi_2,
+					  (params->crc_failure.rssi_2 / 2), transmitter_str);
+			}
 			break;
 		}
 
@@ -625,6 +712,11 @@ static void dect_phy_ctrl_msgq_thread_handler(void)
 			}
 			if (params->pcc_status.header_status ==
 			    NRF_MODEM_DECT_PHY_HDR_STATUS_VALID) {
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)
+				last_pcc.handle = params->pcc_status.handle;
+				last_pcc.transmitter_short_rd_id = params->transmitter_short_rd_id;
+				last_pcc.valid = true;
+#endif
 				if (print) {
 					dect_mac_print("  phy header: short nw id %d (0x%02x), "
 						   "transmitter id %u",
