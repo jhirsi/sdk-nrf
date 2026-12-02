@@ -4,7 +4,7 @@
 
 menuconfig NET_L2_DECT
 	bool "L2 DECT NR+ Connectivity"
-	depends on DECT_MDM
+	depends on DECT_MDM || DECT_PHY_MAC_SAMPLE
 	help
 	  Enable support for DECT NR+ Net L2.
 
@@ -137,6 +137,43 @@ config NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NA_UNICAST_REFRESH
 	  unicast is less likely to be rate-limited or dropped on shared segments.
 	  No-op without a default router. Sent once on add.
 
+config NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS
+	bool "ND proxy for multi-hop descendants learned from uplink traffic"
+	default y if DECT_PHY_MAC_SAMPLE
+	depends on NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT
+	help
+	  Also publish on Ethernet the GUA of RDs below a PT-FT relay (not
+	  children of this FT). The GUA is learned from the first uplink packet
+	  from inside the DECT prefix to a global destination outside it, then
+	  published like a child (MLD join, NS prime, NA). Without this, the LAN
+	  router needs a static return route for the DECT prefix toward this
+	  device. A descendant that has not sent uplink traffic is not published.
+	  Enabled by default with the application-core MAC, which builds relay
+	  chains with or without the runtime Mesh setting; not verified with
+	  other MAC drivers.
+
+config NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANT_COUNT
+	int "Maximum number of learned multi-hop descendants"
+	default 8
+	range 1 32
+	depends on NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS
+	help
+	  Each learned descendant uses one solicited-node multicast entry on
+	  the Ethernet iface (NET_IF_MCAST_IPV6_ADDR_COUNT). When the table is
+	  full, a new descendant replaces the least recently seen one, which is
+	  removed from Ethernet until its next uplink packet. Size this to at
+	  least the number of multi-hop RDs that need inbound Internet traffic.
+
+config NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANT_IDLE_TIMEOUT
+	int "Idle time (s) before a learned descendant is removed from Ethernet"
+	default 1800
+	range 60 86400
+	depends on NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_DESCENDANTS
+	help
+	  A learned descendant is removed from Ethernet ND proxy when no uplink
+	  packet from it has been seen for this time. Its next uplink packet
+	  publishes it again.
+
 config NET_L2_DECT_BR_IPV6_ETH_UPSTREAM_PREFIX_ROUTE
 	bool "Install /N route on upstream Ethernet iface via default router LL"
 	default y
@@ -187,8 +224,9 @@ config NET_L2_DECT_ULA_PREFIX
 	help
 	  RFC 4193 fd ULA /64, IID zero (e.g. fdde:ad00:0000::). Bytes 8..15 cleared
 	  on parse.
-	  DECT: /96 = this /64 + peer long RD id; host = /96 + link-local bytes
-	  12..15. PT: parent RD id; FT: own transmitter RD id.
+	  DECT: /96 = this /64 + sink long RD id; host = /96 + link-local bytes
+	  12..15 (own long RD id), following ETSI TS 103 874-3 clause 5.4.2.
+	  A sink uses its own RD id; every other RD uses the sink of its route.
 	  Ethernet RAs to the tethered PC use the upper /64 of the PT ULA on dect0,
 	  not the DECT /96.
 	  Empty string: skip. Default is lab-only; use a unique global ID in production.
@@ -204,6 +242,8 @@ source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
 module=NET_L2_DECT_MGMT
 module-str=DECT NR+ L2 management
 source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
+
+rsource "Kconfig.cvg"
 
 endif # NET_L2_DECT
 

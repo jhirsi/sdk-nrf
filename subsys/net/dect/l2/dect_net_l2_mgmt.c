@@ -160,6 +160,9 @@ void dect_mgmt_association_released_evt(struct net_if *iface, uint32_t neighbor_
 void dect_mgmt_cluster_created_evt(struct net_if *iface,
 				   struct dect_cluster_start_resp_evt resp_data)
 {
+	if (resp_data.status == DECT_STATUS_OK) {
+		dect_net_l2_cluster_created(iface);
+	}
 	net_mgmt_event_notify_with_info(NET_EVENT_DECT_CLUSTER_CREATED_RESULT, iface, &resp_data,
 					sizeof(struct dect_cluster_start_resp_evt));
 }
@@ -362,6 +365,9 @@ static int dect_mgmt_status_info_get(uint64_t mgmt_request, struct net_if *iface
 
 		/* Fill the sink L2 data */
 		dect_net_l2_status_info_fill_sink_data(iface, status_out);
+#if defined(CONFIG_NET_L2_DECT_CVG)
+		dect_net_l2_status_info_fill_cvg_data(iface, status_out);
+#endif
 	}
 	return err;
 }
@@ -413,7 +419,9 @@ static int dect_mgmt_settings_write(uint64_t mgmt_request, struct net_if *iface,
 	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_ASSOCIATION) ||
 	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_NETWORK_JOIN) ||
 	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_SECURITY_CONFIGURATION) ||
-	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_DLC))) {
+	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_DLC) ||
+	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_MESH) ||
+	      (write_scope_bitmap_in & DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION))) {
 		return -EINVAL;
 	}
 

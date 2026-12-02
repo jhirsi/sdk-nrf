@@ -20,6 +20,11 @@ static int dect_nrp_connect(struct net_if *iface)
 	struct dect_settings current_settings;
 	int ret;
 
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
+	/* Mesh owns activation, discovery and recovery as one asynchronous operation. */
+	return net_mgmt(NET_REQUEST_DECT_NETWORK_JOIN, iface, NULL, 0);
+#endif
+
 	ret = net_mgmt(NET_REQUEST_DECT_SETTINGS_READ, iface, &current_settings,
 		       sizeof(current_settings));
 	if (ret) {
@@ -109,7 +114,8 @@ static void dect_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt
 	case NET_EVENT_DECT_NETWORK_STATUS: {
 		struct dect_network_status_evt *evt = (struct dect_network_status_evt *)cb->info;
 
-		if (conn_mgr_if_get_flag(iface, CONN_MGR_IF_PERSISTENT) &&
+		if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE) &&
+		    conn_mgr_if_get_flag(iface, CONN_MGR_IF_PERSISTENT) &&
 		    evt->network_status == DECT_NETWORK_STATUS_FAILURE &&
 		    evt->dect_err_cause == DECT_STATUS_RD_NOT_FOUND) {
 			if (!connection_timeout || k_uptime_get() < connection_timeout) {
@@ -123,7 +129,8 @@ static void dect_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt
 		struct dect_association_changed_evt *evt =
 			(struct dect_association_changed_evt *)cb->info;
 
-		if (conn_mgr_if_get_flag(iface, CONN_MGR_IF_PERSISTENT) &&
+		if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE) &&
+		    conn_mgr_if_get_flag(iface, CONN_MGR_IF_PERSISTENT) &&
 		    evt->neighbor_role == DECT_NEIGHBOR_ROLE_PARENT &&
 		    evt->association_change_type == DECT_ASSOCIATION_RELEASED &&
 		    evt->association_released.release_cause !=
@@ -139,6 +146,10 @@ static void dect_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt
 		int ret;
 		struct dect_common_resp_evt *evt = (struct dect_common_resp_evt *)cb->info;
 
+		if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE)) {
+			/* The original connection request already owns Mesh startup. */
+			break;
+		}
 		if (evt->status == DECT_STATUS_OK &&
 		    !conn_mgr_if_get_flag(iface, CONN_MGR_IF_NO_AUTO_CONNECT) &&
 		    net_if_is_admin_up(iface)) {

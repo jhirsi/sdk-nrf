@@ -41,9 +41,19 @@ extern "C" {
 /**
  * @anchor DECT-DLC-SPEC
  * @brief DECT-2020 NR Part 5: DLC and Convergence layer specification.
- * @details Links to pertaining specification and regulations.
- * - [DECT-2020 NR Part 5: DLC and Convergence layer specification]
+ * @details Part 5 also defines CDD in Annex C. References are not conformance claims.
+ * - [Release 2 DLC/CVG/CDD reference, V2.2.1 (2026-01)]
+ * (https://www.etsi.org/deliver/etsi_ts/103600_103699/10363605/02.02.01_60/ts_10363605v020201p.pdf)
+ * - [Legacy DLC/CVG reference, V1.5.1 (2024-03)]
  * (https://www.etsi.org/deliver/etsi_ts/103600_103699/10363605/01.05.01_60/ts_10363605v010501p.pdf)
+ */
+
+/**
+ * @anchor DECT-IPV6-PROFILE-SPEC
+ * @brief DECT-2020 NR IPv6 access profile, including CDD IPv6 configuration in Annex A.
+ * @details The profile edition numbering is independent of the TS 103 636 core release.
+ * - [TS 103 874-3 IPv6 profile reference, V1.2.1 (2026-01)]
+ * (https://www.etsi.org/deliver/etsi_ts/103800_103899/10387403/01.02.01_60/ts_10387403v010201p.pdf)
  */
 
  /** @cond INTERNAL_HIDDEN */
@@ -52,8 +62,19 @@ extern "C" {
 #include <zephyr/net/net_l2.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/net_pkt.h>
+#include <net/dect/dect_mesh_status.h>
 
 #define DECT_MTU CONFIG_NET_L2_DECT_MTU
+
+/**
+ * @brief Largest DLC SDU: an IPv6 packet of @ref DECT_MTU bytes, plus the 5-byte CVG Data EP
+ * header when CONFIG_NET_L2_DECT_CVG is enabled.
+ */
+#if defined(CONFIG_NET_L2_DECT_CVG)
+#define DECT_L2_SDU_MAX (DECT_MTU + 5U)
+#else
+#define DECT_L2_SDU_MAX DECT_MTU
+#endif
 
 /**
  * @brief Sentinel value for an unassigned transmitter (own) long RD ID.
@@ -62,6 +83,16 @@ extern "C" {
  * 0x00000001-0xFFFFFFFD, so 0 is never a legitimately assigned value.
  */
 #define DECT_NET_L2_LONG_RD_ID_NOT_SET 0U
+
+/**
+ * @brief Routing-layer Long RD ID of the backend behind the sink.
+ * @details Reserved by @ref DECT-MAC-SPEC 4.2.3.2. Used as the link-layer destination of
+ * data leaving the DECT network, and as the source of data the sink originates.
+ */
+#define DECT_NET_L2_LONG_RD_ID_BACKEND 0xFFFFFFFEU
+
+/** @brief Routing-layer broadcast Long RD ID, reserved by @ref DECT-MAC-SPEC 4.2.3.2. */
+#define DECT_NET_L2_LONG_RD_ID_BROADCAST 0xFFFFFFFFU
 
 /**
  * INTERNAL_HIDDEN @endcond
@@ -529,6 +560,26 @@ struct dect_neighbor_list_evt {
 	uint32_t neighbor_long_rd_ids[DECT_L2_MAX_NEIGHBOR_LIST_ITEM_COUNT];
 };
 
+/** @brief Available fields in a successful neighbor info event. */
+enum dect_neighbor_info_valid_fields {
+	DECT_NEIGHBOR_INFO_VALID_CHANNEL = BIT(0),
+	DECT_NEIGHBOR_INFO_VALID_LAST_SEEN = BIT(1),
+	DECT_NEIGHBOR_INFO_VALID_RX_MCS = BIT(2),
+	DECT_NEIGHBOR_INFO_VALID_RX_POWER = BIT(3),
+	DECT_NEIGHBOR_INFO_VALID_RX_RSSI = BIT(4),
+	DECT_NEIGHBOR_INFO_VALID_RX_SNR = BIT(5),
+	/** All beacon_average_rx_* fields. */
+	DECT_NEIGHBOR_INFO_VALID_BEACON_AVERAGES = BIT(6),
+	/** Both missed-beacon counters and num_rx_paging. */
+	DECT_NEIGHBOR_INFO_VALID_BEACON_COUNTERS = BIT(7),
+	/** All status_info.average_* fields. */
+	DECT_NEIGHBOR_INFO_VALID_DATA_AVERAGES = BIT(8),
+	/** All status_info.num_* fields except num_rx_paging. */
+	DECT_NEIGHBOR_INFO_VALID_DATA_COUNTERS = BIT(9),
+	DECT_NEIGHBOR_INFO_VALID_INACTIVE_TIME = BIT(10),
+	DECT_NEIGHBOR_INFO_VALID_ALL = BIT_MASK(11),
+};
+
 /** @brief Neighbor info event. */
 struct dect_neighbor_info_evt {
 	enum dect_status_values status;
@@ -710,6 +761,27 @@ struct dect_neighbor_info_evt {
 		 */
 		uint32_t inactive_time_ms;
 	} status_info;
+
+	/**
+	 * Bitmask of @ref dect_neighbor_info_valid_fields.
+	 * Unset fields are unavailable, not measured zero values.
+	 * Identity, associated and ft_mode are always valid when status is DECT_STATUS_OK.
+	 * No fields are valid on an error.
+	 */
+	uint32_t valid_fields;
+};
+
+/** @brief Available fields in a successful cluster info event. */
+enum dect_cluster_info_valid_fields {
+	/** Both Association request/failure counters. */
+	DECT_CLUSTER_INFO_VALID_ASSOCIATIONS = BIT(0),
+	/** Both neighbor counts. */
+	DECT_CLUSTER_INFO_VALID_NEIGHBORS = BIT(1),
+	/** Both RACH reception/error counters. */
+	DECT_CLUSTER_INFO_VALID_RACH = BIT(2),
+	/** RSSI measurement; unknown subslot verdicts remain explicitly unknown. */
+	DECT_CLUSTER_INFO_VALID_RSSI = BIT(3),
+	DECT_CLUSTER_INFO_VALID_ALL = BIT_MASK(4),
 };
 
 /** @brief Cluster info event. */
@@ -733,7 +805,20 @@ struct dect_cluster_info_evt {
 		/** Current RSSI scan result of cluster channel */
 		struct dect_rssi_scan_result_data rssi_result;
 	} status_info;
+
+	/**
+	 * Bitmask of @ref dect_cluster_info_valid_fields.
+	 * Unset fields are unavailable, not measured zero values.
+	 * rssi_result.channel is always valid when status is DECT_STATUS_OK.
+	 * No fields are valid on an error.
+	 */
+	uint32_t valid_fields;
 };
+
+#if defined(CONFIG_NET_L2_DECT) && defined(CONFIG_NET_MGMT_EVENT_INFO_DEFAULT_DATA_SIZE)
+BUILD_ASSERT(CONFIG_NET_MGMT_EVENT_INFO_DEFAULT_DATA_SIZE >= sizeof(struct dect_cluster_info_evt),
+	     "CONFIG_NET_MGMT_EVENT_INFO_DEFAULT_DATA_SIZE too small for cluster info");
+#endif
 
 /** @brief Common response event. */
 struct dect_common_resp_evt {
@@ -768,7 +853,11 @@ enum dect_settings_cmd_params_write_scope {
 	DECT_SETTINGS_WRITE_SCOPE_NETWORK_JOIN = 0x0800,
 	DECT_SETTINGS_WRITE_SCOPE_SECURITY_CONFIGURATION = 0x1000,
 	DECT_SETTINGS_WRITE_SCOPE_DLC = 0x2000,
+	DECT_SETTINGS_WRITE_SCOPE_MESH = 0x4000,
+	DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION = 0x8000,
 };
+
+#define DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE DECT_SETTINGS_WRITE_SCOPE_TX
 
 /** @brief Settings command parameters. */
 struct dect_settings_cmd_params {
@@ -963,9 +1052,11 @@ enum dect_dlc_sdu_lifetime {
 
 /** Maximum discard release count accepted at runtime (``dect sett``).
  *  Values greater than 1 require per-peer tracking at build time
- *  (``CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_COUNT`` > 1).
+ *  (``CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_COUNT`` > 1) with the dect_mdm
+ *  driver. The DECT PHY MAC sample counts for its parent without that option.
  */
-#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING)
+#if defined(CONFIG_DECT_MDM_NRF_DLC_DISCARD_TIMER_RELEASE_ASSOC_PEER_TRACKING) || \
+	defined(CONFIG_DECT_PHY_MAC_SAMPLE)
 #define DECT_DLC_DISCARD_TIMER_RELEASE_ASSOC_RUNTIME_MAX \
 	DECT_DLC_DISCARD_TIMER_RELEASE_ASSOC_COUNT_MAX
 #else
@@ -985,6 +1076,47 @@ struct dect_settings_dlc {
 	 *  association. Boot default from CONFIG_DECT_MDM_NRF_DLC_SDU_LIFETIME.
 	 */
 	enum dect_dlc_sdu_lifetime sdu_lifetime;
+};
+
+/** @brief Experimental Mesh settings. */
+struct dect_settings_mesh {
+	/** Allow Mesh management and Route Info advertisement. */
+	bool enabled;
+};
+
+/** @brief Random access settings controlled by the local MAC or modem MAC. */
+#define DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT 12
+#define DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS 14
+#define DECT_SETTINGS_RACH_DEFAULT_MAX_LENGTH_SLOTS 4
+#define DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG 1
+#define DECT_SETTINGS_RACH_DEFAULT_CW_MAX_SIG 7
+#define DECT_SETTINGS_RACH_DEFAULT_REPETITION 2
+#define DECT_SETTINGS_RACH_DEFAULT_FILL_PERCENTAGE 50
+#define DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH 15
+
+struct dect_settings_rach {
+	/** First advertised RA subslot. Valid range: 0-63. */
+	uint8_t start_subslot;
+	/** Advertised RA resource length in slots. Valid range: 1-63. */
+	uint8_t length_slots;
+	/** Maximum RACH packet length in slots. Valid range: 1-63. */
+	uint8_t max_transmission_length_slots;
+	/** Minimum contention window signal. Valid range: 0-7. */
+	uint8_t cw_min_sig;
+	/** Maximum contention window signal. Valid range: cw_min_sig-7. */
+	uint8_t cw_max_sig;
+	/** Resource repetition interval in frames. Valid range: 1-255. */
+	uint8_t repetition;
+	/** Fraction of the cluster period allocated to random access. Valid range: 1-100. */
+	uint8_t fill_percentage;
+};
+
+/** @brief Link performance preset. */
+enum dect_settings_performance_profile {
+	DECT_SETTINGS_PROFILE_CUSTOM = 0,
+	DECT_SETTINGS_PROFILE_POWER,
+	DECT_SETTINGS_PROFILE_BALANCED,
+	DECT_SETTINGS_PROFILE_THROUGHPUT,
 };
 
 /** @brief DECT NR+ Settings. */
@@ -1033,6 +1165,15 @@ struct dect_settings {
 
 	/** DLC (Data Link Control) settings. */
 	struct dect_settings_dlc dlc;
+
+	/** Experimental Mesh settings. */
+	struct dect_settings_mesh mesh;
+
+	/** Performance preset. */
+	enum dect_settings_performance_profile performance_profile;
+
+	/** Random access resource tuning. */
+	struct dect_settings_rach rach;
 };
 
 /** @brief Association data. */
@@ -1048,6 +1189,51 @@ struct dect_association_data {
 
 	/** Global IPv6 address. */
 	struct in6_addr global_ipv6_addr;
+};
+
+#if defined(CONFIG_NET_L2_DECT_CVG)
+/** Last CDD-applied /64 prefix for one 6Lo context (mirrors Annex A PREFIX IE). */
+struct dect_cdd_6lo_ctx_status {
+	bool present;
+	uint8_t context_id;
+	struct in6_addr prefix;
+};
+
+/** CVG/CDD state exposed via @ref NET_REQUEST_DECT_STATUS_INFO_GET. */
+struct dect_cvg_status {
+	/** Build has header compression (CONFIG_NET_L2_DECT_CVG_HC). */
+	bool hc_enabled;
+	/** PT: 6Lo contexts from CDD applied; EP 0x8003 TX allowed when HC enabled. */
+	bool hc_ready;
+	/** PT: CDD timeout elapsed; TX uses legacy raw IPv6 on DLC. */
+	bool cdd_fallback;
+	/** Number of DNS servers last applied from CDD (PT). */
+	uint8_t cdd_dns_count;
+	/** Profile ASN (control byte) from the last CDD profile applied locally; 0 if none. */
+	uint8_t cdd_profile_asn;
+	/** Last applied 6Lo contexts from CDD (PT or FT after sync). */
+	struct dect_cdd_6lo_ctx_status cdd_6lo_gua;
+	struct dect_cdd_6lo_ctx_status cdd_6lo_ula;
+	struct dect_cdd_6lo_ctx_status cdd_6lo_ll;
+};
+#endif
+
+/** @brief Optional Radio Device identity conflict status. */
+struct dect_rd_id_conflict_status {
+	/** Driver provides this snapshot. */
+	bool supported;
+	/** Received MAC PDUs that showed a long RD ID used by two RDs. */
+	uint32_t long_rd_id_conflicts;
+	/** Long RD ID of the most recent long RD ID conflict. */
+	uint32_t last_long_rd_id;
+	/** Short RD ID of the transmitter in the most recent long RD ID conflict. */
+	uint16_t last_short_rd_id;
+	/** Channel of the most recent long RD ID conflict. */
+	uint16_t last_channel;
+	/** Received MAC PDUs from another RD that used the local short RD ID. */
+	uint32_t short_rd_id_conflicts;
+	/** Number of times the local short RD ID was generated again after a conflict. */
+	uint32_t short_rd_id_regenerations;
 };
 
 /** @brief DECT NR+ status information. */
@@ -1086,6 +1272,15 @@ struct dect_status_info {
 
 	/** Modem firmware version */
 	char fw_version_str[100];
+
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	/** Host CVG/CDD state (L2). */
+	struct dect_cvg_status cvg;
+#endif
+	/** Optional Mesh information; inspect supported before using other fields. */
+	struct dect_mesh_status mesh;
+	/** Optional RD ID conflict information; inspect supported before using other fields. */
+	struct dect_rd_id_conflict_status rd_id;
 };
 
 /** @brief DECT NR+ HAL API. */
@@ -1282,6 +1477,22 @@ struct dect_net_l2_context {
 	/** On-link prefix length in bits . */
 	uint8_t ula_iface_plen_bits;
 #endif
+#if defined(CONFIG_NET_L2_DECT_CVG)
+	/** PT: 6Lo contexts from CDD applied; allows EP 0x8003 TX. */
+	bool cvg_hc_ready;
+	/** PT: CDD not received in time; TX bypasses CVG (legacy raw IPv6). */
+	bool cvg_cdd_fallback;
+	/** PT: DNS servers applied from last CDD Response. */
+	uint8_t cvg_cdd_dns_count;
+	/** Last CDD profile ASN (control byte) applied locally; 0 before first profile. */
+	uint8_t cvg_cdd_profile_asn;
+	/** Last CDD-applied 6Lo contexts (for status; not a live 6Lo stack dump). */
+	struct dect_cdd_6lo_ctx_status cvg_cdd_6lo_gua;
+	struct dect_cdd_6lo_ctx_status cvg_cdd_6lo_ula;
+	struct dect_cdd_6lo_ctx_status cvg_cdd_6lo_ll;
+	/** RX SDU scratch (avoid large stack use in dect_mdm RX / net paths). */
+	uint8_t cvg_rx_scratch[DECT_L2_SDU_MAX];
+#endif
 };
 #endif
 
@@ -1406,6 +1617,34 @@ void dect_net_l2_association_removed(struct net_if *iface, uint32_t long_rd_id,
  */
 void dect_net_l2_parent_ipv6_config_changed(struct net_if *iface, uint32_t parent_long_rd_id,
 					    struct dect_net_ipv6_prefix_config *ipv6_prefix_config);
+
+/**
+ * @brief Get the Application Sequence Number of the CDC this device serves.
+ *
+ * A device with a parent returns the ASN of the CDC received from that parent. A device
+ * without a parent returns the ASN of its own CDD server profile when it is an FT. The
+ * driver advertises the value in the Route Info IE of its cluster beacons, see
+ * ETSI TS 103 636-5 V2.2.1, Annex C.2.1.1.
+ *
+ * @param iface Network interface.
+ *
+ * @return ASN, or 0 when the device has no CDC to advertise.
+ */
+uint8_t dect_net_l2_cdd_application_sequence_get(struct net_if *iface);
+
+/**
+ * @brief PT device: Inform L2 that the parent's Route Info IE changed.
+ *
+ * L2 requests the CDC from the parent again when the advertised sink or ASN differs from
+ * the CDC it holds, see ETSI TS 103 636-5 V2.2.1, Annex C.2.1.2. An ASN of 0 means the
+ * parent advertises no CDC and is ignored.
+ *
+ * @param iface Network interface.
+ * @param parent_long_rd_id Long Radio Device ID of the parent.
+ * @param route_info Route Info IE content from the parent's latest cluster beacon.
+ */
+void dect_net_l2_parent_route_info_changed(struct net_if *iface, uint32_t parent_long_rd_id,
+					   const struct dect_route_info *route_info);
 
 /**
  * @}
