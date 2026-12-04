@@ -46,6 +46,7 @@
 #include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_mesh.h"
 #include "dect_phy_mac_ssr.h"
+#include "dect_phy_mac_route.h"
 #include "dect_phy_mac_security.h"
 #include "dect_phy_mac_nonce.h"
 #include "dect_phy_mac_capability.h"
@@ -1457,6 +1458,37 @@ static int dect_phy_mac_cluster_beacon_radio_plan(uint64_t *start, uint16_t chan
 	return ret;
 }
 
+/* The relay sends to its parent in the random access resource of the parent, so its own
+ * cluster stays clear of that resource: the part of the beacon period from the start of the
+ * parent tracking window to the end of the parent resource is taken. Returns this length, or 0
+ * when the parent resource is not known or leaves no room for the own cluster of at least
+ * needed ticks in the cycle. A parent that receives in the whole period, as a root FT with a
+ * full RACH does, leaves no room, and the own cluster then shares the time only by the
+ * configured share.
+ */
+static uint64_t cluster_relay_parent_ra_taken(const struct dect_phy_mac_radio_window *parent,
+					      uint64_t cycle, uint64_t needed)
+{
+	uint64_t ra_start;
+	uint64_t ra_length;
+	uint64_t tracking_start;
+	uint64_t offset;
+	uint64_t taken;
+
+	if (!parent->period || parent->start < parent->before ||
+	    !dect_phy_mac_nbr_bg_scan_parent_ra_block_get(&ra_start, &ra_length)) {
+		return 0;
+	}
+	tracking_start = parent->start - parent->before;
+	/* The beacon grid of the parent: the resource starts after the beacon of any period */
+	offset = (ra_start + parent->period - tracking_start % parent->period) % parent->period;
+	taken = offset + ra_length;
+	if (taken + needed >= cycle) {
+		return 0;
+	}
+	return taken;
+}
+
 /* Limit the RACH fill of a PT-FT relay to a share of the time that is free between the parent
  * tracking windows, so that the own cluster fits and upstream traffic keeps the rest. The limit
  * also shapes the advertised random access validity. A cluster that cannot fit stays unlimited
@@ -1477,11 +1509,19 @@ static void cluster_relay_fill_limit(uint32_t interval_ms)
 	}
 
 	uint64_t cycle = sys_gcd_u((uint32_t)period, (uint32_t)parent.period);
-	uint64_t fixed = parent.duration + parent.before + parent.after + 2 * margin +
+	uint64_t parent_length = parent.duration + parent.before + parent.after;
+	uint64_t own_fixed = 2 * margin +
 		dect_phy_mac_cluster_beacon_rach_tail_duration(
 			settings->rach.start_subslot, settings->rach.length_slots,
 			settings->rach.response_window_length, beacon_data.ra_dect_delay) +
 		(2 + DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN) * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t ra_taken = cluster_relay_parent_ra_taken(
+		&parent, cycle, own_fixed + 2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+	/* With the parent resource kept clear, the upstream traffic has that resource and the own
+	 * cluster takes all the rest.
+	 */
+	bool clear_of_parent = ra_taken > parent_length;
+	uint64_t fixed = (clear_of_parent ? ra_taken : parent_length) + own_fixed;
 
 	if (fixed + 2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS >= cycle) {
 		dect_mac_warn("Relay cluster does not fit between parent tracking windows");
@@ -1490,8 +1530,16 @@ static void cluster_relay_fill_limit(uint32_t interval_ms)
 
 	/* The largest validity with a total length below the cycle, then the configured share */
 	uint32_t fit = (cycle - fixed - 1) / DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
-	uint32_t validity = MAX(2U, fit * CONFIG_DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_SHARE_PERCENT /
-				    100U);
+
+	/* The cluster follows the parent clock drift in small steps. A frame of the free time is
+	 * kept as the room for the steps, and the parent tracking can move in the meantime.
+	 */
+	if (clear_of_parent && fit > 2) {
+		fit--;
+	}
+	uint32_t validity = MAX(2U, clear_of_parent ? fit :
+				    fit * CONFIG_DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_SHARE_PERCENT /
+					    100U);
 	uint32_t fill = validity * 100U / (interval_ms / DECT_RADIO_FRAME_DURATION_MS);
 
 	beacon_data.relay_fill_percent = CLAMP(fill, 1U, 100U);
@@ -1573,7 +1621,11 @@ static int cluster_relay_phase_apply(uint32_t interval_ms, uint64_t *start)
 	}
 	uint64_t cycle = sys_gcd_u((uint32_t)period, (uint32_t)parent.period);
 	uint64_t parent_length = parent.duration + parent.before + parent.after;
+	uint64_t ra_taken = cluster_relay_parent_ra_taken(&parent, cycle, length);
 
+	if (ra_taken > parent_length) {
+		parent_length = ra_taken;
+	}
 	if (length + parent_length >= cycle) {
 		return 0;
 	}
@@ -1587,6 +1639,178 @@ static int cluster_relay_phase_apply(uint32_t interval_ms, uint64_t *start)
 	}
 	*start += shift;
 	return 0;
+}
+
+/* The own cluster of a relay follows the clock drift of its parent. The parent beacon time is
+ * measured on the clock of the relay, so the parent tracking window slides against the own
+ * cluster by the crystal difference of the two devices. The tracking window follows the
+ * parent, and the own cluster follows the tracking window in bounded steps: the beacon,
+ * the LMS, the RA windows and the reservation move by the same amount, and the children see the
+ * move in the beacon time like any drift of an FT. Occurrences that are already in the
+ * modem keep their time.
+ */
+/* A child sends to the RA resource by the beacon time it has, until it receives the next
+ * beacon. The RA receive window of the cluster opens DECT_PHY_MAC_RA_RX_LEAD_IN (about 83 us)
+ * before the resource, so one step stays well below that.
+ */
+#define CLUSTER_FOLLOW_MIN_TICKS US_TO_MODEM_TICKS(15)
+#define CLUSTER_FOLLOW_MAX_STEP_TICKS US_TO_MODEM_TICKS(25)
+/* Parent shifts beyond this are not drift but a new phase of the parent, which the start of
+ * the cluster handles.
+ */
+#define CLUSTER_FOLLOW_MAX_PENDING_TICKS DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS
+/* Items nearer than this to the modem are left alone */
+#define CLUSTER_FOLLOW_GUARD_TICKS (3 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS)
+
+static void cluster_relay_follow_worker(struct k_work *work);
+static K_WORK_DEFINE(cluster_relay_follow_work, cluster_relay_follow_worker);
+static struct k_spinlock cluster_follow_lock;
+static struct {
+	int64_t pending;
+	uint32_t steps;
+	uint32_t blocked;
+	int64_t total;
+} cluster_follow;
+
+static void cluster_follow_reset(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&cluster_follow_lock);
+
+	memset(&cluster_follow, 0, sizeof(cluster_follow));
+	k_spin_unlock(&cluster_follow_lock, key);
+}
+
+void dect_phy_mac_cluster_beacon_relay_follow(int64_t parent_shift)
+{
+	k_spinlock_key_t key;
+	bool submit;
+
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_FOLLOW) || !parent_shift ||
+	    dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		return;
+	}
+	key = k_spin_lock(&cluster_follow_lock);
+	cluster_follow.pending = CLAMP(cluster_follow.pending + parent_shift,
+				       -(int64_t)CLUSTER_FOLLOW_MAX_PENDING_TICKS,
+				       (int64_t)CLUSTER_FOLLOW_MAX_PENDING_TICKS);
+	submit = cluster_follow.pending >= (int64_t)CLUSTER_FOLLOW_MIN_TICKS ||
+		 cluster_follow.pending <= -(int64_t)CLUSTER_FOLLOW_MIN_TICKS;
+	k_spin_unlock(&cluster_follow_lock, key);
+	if (submit) {
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &cluster_relay_follow_work);
+	}
+}
+
+/* Checks, and then makes, the move of the queued occurrences of the cluster */
+static int cluster_follow_items_shift(int64_t shift, uint64_t not_before, bool apply)
+{
+	int ret = dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+		DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE,
+		DECT_PHY_MAC_BEACON_LMS_RSSI_SCAN_HANDLE, shift, not_before, apply);
+
+	if (ret < 0) {
+		return ret;
+	}
+	ret = dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+		DECT_PHY_MAC_BEACON_TX_HANDLE, DECT_PHY_MAC_BEACON_TX_HANDLE, shift, not_before,
+		apply);
+	if (ret < 0) {
+		return ret;
+	}
+	ret = dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+		DECT_PHY_MAC_BEACON_RX_RACH_HANDLE_START,
+		DECT_PHY_MAC_BEACON_RX_RACH_RESTART_HANDLE - 1, shift, not_before, apply);
+	if (ret < 0) {
+		return ret;
+	}
+	/* A Network Beacon on the cluster channel is in the frame before the Cluster Beacon */
+	if (beacon_data.nw_scheduled_slots && !beacon_data.nw_channel) {
+		ret = dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+			DECT_PHY_MAC_BEACON_NW_TX_HANDLE, DECT_PHY_MAC_BEACON_NW_TX_HANDLE, shift,
+			not_before, apply);
+		if (ret < 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void cluster_relay_follow_worker(struct k_work *work)
+{
+	struct dect_phy_mac_radio_window window;
+	k_spinlock_key_t key;
+	int64_t pending;
+	int64_t step;
+	uint64_t not_before;
+	bool busy;
+	int ret;
+
+	ARG_UNUSED(work);
+	k_mutex_lock(&beacon_encode_mutex, K_FOREVER);
+	key = k_spin_lock(&cluster_follow_lock);
+	pending = cluster_follow.pending;
+	k_spin_unlock(&cluster_follow_lock, key);
+	if (pending < (int64_t)CLUSTER_FOLLOW_MIN_TICKS &&
+	    pending > -(int64_t)CLUSTER_FOLLOW_MIN_TICKS) {
+		goto exit;
+	}
+	key = k_spin_lock(&migration_lock);
+	/* The times of a channel move are absolute: wait for its end */
+	busy = migration.running && (migration.next_channel || migration.lms_pending);
+	k_spin_unlock(&migration_lock, key);
+	if (busy) {
+		goto blocked;
+	}
+	if (!beacon_data.running || !beacon_data.reservation || cluster_paused ||
+	    dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		key = k_spin_lock(&cluster_follow_lock);
+		cluster_follow.pending = 0;
+		k_spin_unlock(&cluster_follow_lock, key);
+		goto exit;
+	}
+	step = CLAMP(pending, -(int64_t)CLUSTER_FOLLOW_MAX_STEP_TICKS,
+		     (int64_t)CLUSTER_FOLLOW_MAX_STEP_TICKS);
+	window = beacon_data.reservation_window;
+	if (step < 0 && (uint64_t)(-step) > window.start) {
+		goto blocked;
+	}
+	window.start += (uint64_t)step;
+	not_before = dect_app_modem_time_now() + CLUSTER_FOLLOW_GUARD_TICKS;
+	if (cluster_follow_items_shift(step, not_before, false)) {
+		goto blocked;
+	}
+	ret = dect_phy_mac_radio_replan(beacon_data.reservation, &window);
+	if (ret) {
+		goto blocked;
+	}
+	ret = cluster_follow_items_shift(step, not_before, true);
+	if (ret) {
+		/* Not expected after the check: return the reservation to the item times */
+		window.start -= (uint64_t)step;
+		(void)dect_phy_mac_radio_replan(beacon_data.reservation, &window);
+		goto blocked;
+	}
+	beacon_data.reservation_window = window;
+	key = k_spin_lock(&cluster_direct_lock);
+	beacon_data.first_tx_frame_time += (uint64_t)step;
+	if (beacon_data.nw_scheduled_slots && !beacon_data.nw_channel) {
+		beacon_data.nw_first_tx_time += (uint64_t)step;
+	}
+	k_spin_unlock(&cluster_direct_lock, key);
+	key = k_spin_lock(&cluster_follow_lock);
+	cluster_follow.pending -= step;
+	cluster_follow.steps++;
+	cluster_follow.total += step;
+	k_spin_unlock(&cluster_follow_lock, key);
+	dect_mac_print("Cluster follows the parent: step %lld ticks, total %lld ticks", step,
+		       cluster_follow.total);
+	goto exit;
+blocked:
+	key = k_spin_lock(&cluster_follow_lock);
+	cluster_follow.blocked++;
+	k_spin_unlock(&cluster_follow_lock, key);
+exit:
+	k_mutex_unlock(&beacon_encode_mutex);
 }
 
 static int dect_phy_mac_cluster_beacon_start_time_get(uint64_t now, uint16_t channel,
@@ -1643,7 +1867,11 @@ static int cluster_beacon_payload_prepare(uint8_t *buffer, size_t capacity,
 	if (k_mutex_lock(&beacon_encode_mutex, K_NO_WAIT)) {
 		return -EAGAIN;
 	}
-	if (!beacon_data.running || start < beacon_data.first_tx_frame_time) {
+	/* The first time follows the parent of a relay in small steps, see
+	 * cluster_relay_follow_worker(), so an occurrence within a frame of it is valid.
+	 */
+	if (!beacon_data.running ||
+	    start + DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS < beacon_data.first_tx_frame_time) {
 		ret = -ESHUTDOWN;
 		goto exit;
 	}
@@ -1658,8 +1886,12 @@ static int cluster_beacon_payload_prepare(uint8_t *buffer, size_t capacity,
 	saved_sfn = beacon_data.next_sfn;
 	saved_beacon = beacon_data.last_cluster_beacon_msg;
 	saved_rach = beacon_data.last_rach_ie;
-	beacon_data.next_sfn = (start - beacon_data.first_tx_frame_time) /
-		DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	/* Rounded, as the grid of the first time may be a few ticks off an occurrence that was
+	 * already in the modem when the cluster followed its parent.
+	 */
+	beacon_data.next_sfn = (start + DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS / 2 -
+				beacon_data.first_tx_frame_time) /
+			       DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
 	/* Snapshot pending pages without advancing their round or consuming queued SDUs. */
 	ret = dect_phy_mac_cluster_beacon_encode(&beacon_data.start_params, false,
 						&end, &header);
@@ -1914,6 +2146,7 @@ static int cluster_beacon_start(struct dect_phy_mac_beacon_start_params *params,
 	uint32_t interval_ms = cluster_beacon_interval_ms(params->beacon_interval_ms);
 
 	dect_phy_mac_cluster_beacon_nonce_age_update(interval_ms);
+	cluster_follow_reset();
 	uint32_t interval_mdm_ticks = MS_TO_MODEM_TICKS(interval_ms);
 	uint8_t encoded_beacon_pdu[DECT_DATA_MAX_LEN];
 	union nrf_modem_dect_phy_hdr phy_header;
@@ -2434,35 +2667,92 @@ void dect_phy_mac_cluster_beacon_paging_refresh(void)
 	k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_paging_refresh_work);
 }
 
-static int cluster_migration_survey_start(uint16_t channel)
+/* The candidates of a migration survey are narrowed in steps when no candidate is left:
+ * 0: all exclusions
+ * 1: without the channels next to the clusters and the Network Beacon channel
+ * 2: also without the recently left channels
+ * 3: only the current channel and the parents
+ */
+#define CLUSTER_MIGRATION_EXCLUDE_LEVELS 4
+
+static int cluster_migration_excluded_get(uint16_t band, uint16_t channel, int level,
+					  const uint16_t *failed, uint16_t *excluded, int max)
 {
-	uint16_t excluded[1 + DECT_PHY_MAC_MAX_PARENTS + CLUSTER_MIGRATION_FAILED_COUNT];
-	uint16_t band = dect_common_settings_ref_get()->common.band_nbr;
-	int parents;
-	int count;
-	int ret;
+	uint16_t centres[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1];
+	uint16_t nwb_channel = dect_phy_mac_nwb_channel_get();
+	int centre_count;
+	int count = 0;
 
 	/* Keep away from the parent clusters this RD must still serve. */
-	excluded[0] = channel;
-	parents = 1 + dect_phy_mac_client_parent_channels_get(&excluded[1]);
-	count = parents;
+	excluded[count++] = channel;
+	count += dect_phy_mac_client_parent_channels_get(&excluded[count]);
+	if (level == CLUSTER_MIGRATION_EXCLUDE_LEVELS - 1) {
+		return count;
+	}
+	/* The other clusters of the network, and the Network Beacon channel, which carries the
+	 * Network Beacons of the other FTs without knowing the random access of this cluster.
+	 */
+	count += dect_phy_mac_nwb_cluster_channels_get(&excluded[count],
+						       DECT_PHY_MAC_NWB_CHANNELS_MAX,
+						       k_uptime_get());
+	centre_count = count - 1;
+	memcpy(centres, &excluded[1], centre_count * sizeof(*centres));
+	if (nwb_channel) {
+		bool listed = false;
+
+		for (int i = 0; i < count; i++) {
+			listed |= excluded[i] == nwb_channel;
+		}
+		if (!listed) {
+			excluded[count++] = nwb_channel;
+		}
+		centres[centre_count++] = nwb_channel;
+	}
+	if (level < 2) {
+		for (int i = 0; i < CLUSTER_MIGRATION_FAILED_COUNT; i++) {
+			if (failed[i]) {
+				excluded[count++] = failed[i];
+			}
+		}
+	}
+	if (level < 1) {
+		count = dect_common_utils_channel_guards_add(band, centres, centre_count, excluded,
+							     count, max);
+	}
+	return count;
+}
+
+static int cluster_migration_survey_start(uint16_t channel)
+{
+	uint16_t excluded[1 + DECT_PHY_MAC_MAX_PARENTS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1 +
+			  CLUSTER_MIGRATION_FAILED_COUNT +
+			  2 * (DECT_PHY_MAC_MAX_PARENTS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1)];
+	uint16_t failed[CLUSTER_MIGRATION_FAILED_COUNT];
+	uint16_t band = dect_common_settings_ref_get()->common.band_nbr;
+	bool has_failed = false;
+	int ret = -ENODATA;
 
 	k_spinlock_key_t key = k_spin_lock(&migration_lock);
 
-	for (int i = 0; i < CLUSTER_MIGRATION_FAILED_COUNT; i++) {
-		if (migration.failed[i]) {
-			excluded[count++] = migration.failed[i];
-		}
-	}
+	memcpy(failed, migration.failed, sizeof(failed));
 	k_spin_unlock(&migration_lock, key);
+	for (int i = 0; i < CLUSTER_MIGRATION_FAILED_COUNT; i++) {
+		has_failed |= failed[i] != 0;
+	}
 
-	ret = dect_phy_mac_channel_reselect_start(band, channel, excluded, count);
-	if (ret == -ENODATA && count > parents) {
-		/* Narrow band: the recently left channels are better than none. */
-		key = k_spin_lock(&migration_lock);
-		memset(migration.failed, 0, sizeof(migration.failed));
-		k_spin_unlock(&migration_lock, key);
-		ret = dect_phy_mac_channel_reselect_start(band, channel, excluded, parents);
+	for (int level = 0; level < CLUSTER_MIGRATION_EXCLUDE_LEVELS && ret == -ENODATA;
+	     level++) {
+		int count;
+
+		if (level == 2 && has_failed) {
+			/* Narrow band: the recently left channels are better than none. */
+			key = k_spin_lock(&migration_lock);
+			memset(migration.failed, 0, sizeof(migration.failed));
+			k_spin_unlock(&migration_lock, key);
+		}
+		count = cluster_migration_excluded_get(band, channel, level, failed, excluded,
+						       ARRAY_SIZE(excluded));
+		ret = dect_phy_mac_channel_reselect_start(band, channel, excluded, count);
 	}
 	return ret;
 }
@@ -2949,13 +3239,23 @@ static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
 	return header.packet_length;
 }
 
-/* Start of the frame of time on the frame grid of the beacon, 0 before the last beacon frame */
+/* Start of the frame of time on the frame grid of the beacon, 0 before the first beacon. The
+ * last beacon frame time is set when the modem accepts the beacon, which is before its
+ * transmission, so time may be before it: that is a frame of the previous beacon period.
+ */
 static uint64_t dect_phy_mac_cluster_beacon_frame_start_get(uint64_t time)
 {
 	uint64_t frame_time = beacon_data.last_tx_frame_time;
 
-	if (frame_time == 0 || time < frame_time) {
+	if (frame_time == 0) {
 		return 0;
+	}
+	if (time < frame_time) {
+		uint64_t frames = DIV_ROUND_UP(frame_time - time,
+					       DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+
+		return frames * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS < frame_time ?
+			       frame_time - frames * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS : 0;
 	}
 	return frame_time + ((time - frame_time) / DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS) *
 			    DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
@@ -4233,6 +4533,28 @@ static int dect_phy_mac_cluster_beacon_harq_resp_padding_encode(uint8_t **target
 		return -EINVAL;
 	}
 	sys_dlist_init(&sdu_list);
+	if (dect_phy_mac_route_upstream_congested()) {
+		/* ETSI TS 103 636-4 V2.2.1, clause 6.4.3.13: a Radio Device Status IE from the
+		 * FT tells the PT that the FT is not able to process any new MAC PDU for the
+		 * given duration. This RD relays the data of the PT to its own parent.
+		 */
+		dect_phy_mac_sdu_t *sdu = dect_phy_mac_sdu_alloc(0);
+
+		if (sdu) {
+			sdu->mux_header.mac_ext = DECT_PHY_MAC_EXT_SHORT_IE;
+			sdu->mux_header.ie_type = DECT_PHY_MAC_IE_TYPE_1BYTE_RADIO_DEV_STATUS_IE;
+			sdu->mux_header.payload_length = DECT_PHY_MAC_RADIO_DEVICE_STATUS_IE_LEN;
+			sdu->message_type = DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE;
+			sdu->message.radio_status.status =
+				DECT_PHY_MAC_RADIO_DEVICE_STATUS_MEMORY_FULL;
+			sdu->message.radio_status.duration =
+				dect_phy_mac_pdu_radio_device_status_duration_code(
+					CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HOLD_MS);
+			sys_dlist_append(&sdu_list, &sdu->dnode);
+			pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
+			dect_phy_mac_route_flow_control_sent();
+		}
+	}
 	err = dect_phy_mac_pdu_sdu_list_add_padding(&pdu_ptr, &sdu_list,
 		total_byte_count - (pdu_ptr - *target_ptr) - dect_phy_mac_security_overhead());
 	if (err) {
@@ -5064,6 +5386,21 @@ static void dect_phy_mac_cluster_beacon_harq_print(uint32_t pt_long_rd_id,
 	}
 }
 
+/* Slots of data in a HARQ response. The response starts 4 subslots after the end of the RA TX.
+ * Keep its end inside the response window of ETSI TS 103 636-4 V2.2.1, clause 6.4.3.4
+ * (3 + response_win + 1 subslots after the TX), which the PT listens to. A window of less than
+ * 2 subslots is treated as 2, the smallest that holds a slot.
+ */
+static uint8_t dect_phy_mac_cluster_beacon_harq_resp_max_slots(void)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint8_t window = MAX(settings->rach.response_window_length,
+			     DECT_PHY_MAC_CLUSTER_BEACON_HARQ_RESP_MIN_WINDOW);
+
+	return MIN(window / DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT,
+		   DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS);
+}
+
 /* Moves queued data of a PT with a free HARQ TX process into the process, encoded, so that the
  * PCC callback only copies it into the HARQ response
  */
@@ -5081,13 +5418,15 @@ static bool dect_phy_mac_cluster_beacon_harq_data_prepare(uint32_t pt_long_rd_id
 		return false;
 	}
 	sys_dlist_init(&sdu_list);
+	uint8_t max_slots = dect_phy_mac_cluster_beacon_harq_resp_max_slots();
+
 	ret = dect_phy_mac_ft_assoc_tx_occasion(
-		pt_long_rd_id, DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS,
+		pt_long_rd_id, max_slots,
 		DECT_PHY_MAC_PDU_HEADER_SIZE + dect_phy_mac_security_overhead(),
 		&tx_info, &sdu_list);
 	if (ret == -EMSGSIZE) {
 		dect_mac_warn("Queued data for PT %u does not fit into %d slots: discarded",
-			      pt_long_rd_id, DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS);
+			      pt_long_rd_id, max_slots);
 	}
 	if (ret <= 0) {
 		return false;
@@ -5362,6 +5701,17 @@ void dect_phy_mac_cluster_beacon_status_print(dect_phy_mac_print_fn print, const
 			   cluster_beacon_interval_ms(beacon_data.start_params.beacon_interval_ms));
 		print(context, "  Beacon payload PDU byte count: %d",
 			   beacon_data.encoded_cluster_beacon_pdu_len);
+		if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+			if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_FOLLOW)) {
+				print(context,
+				      "  Parent drift follow:           %u steps, %lld ticks, "
+				      "%u blocked, %lld ticks pending",
+				      cluster_follow.steps, cluster_follow.total,
+				      cluster_follow.blocked, cluster_follow.pending);
+			} else {
+				print(context, "  Parent drift follow:           disabled");
+			}
+		}
 		if (beacon_data.nw_scheduled_slots) {
 			int nw_code = nw_beacon_period_code(cluster_beacon_interval_ms(
 				beacon_data.start_params.beacon_interval_ms));

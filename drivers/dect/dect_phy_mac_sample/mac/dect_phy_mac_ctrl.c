@@ -61,6 +61,16 @@ struct dect_phy_mac_ctrl_beacon_starter_data {
 	uint16_t band;
 	/* The Network Beacon listen of this start is done */
 	bool nwb_listened;
+	/* The survey leaves out the Network Beacon channel */
+	bool nwb_avoided;
+	/* The survey found no other channel, so it may use the Network Beacon channel */
+	bool nwb_fallback;
+	/* The survey leaves out the channels next to the parents, the other clusters and the
+	 * Network Beacon channel
+	 */
+	bool guard_avoided;
+	/* The survey found no other channel, so it may use the channels next to them */
+	bool guard_fallback;
 };
 static struct dect_phy_mac_ctrl_beacon_starter_data beacon_starter_work_data;
 
@@ -230,6 +240,27 @@ static void dect_phy_mac_ctrl_channel_selected(int status, uint16_t channel)
 		dect_mac_warn("Parent carriers changed during survey; restart channel selection");
 		status = -ESTALE;
 	}
+	if (status == -ENODATA && beacon_starter_work_data.guard_avoided) {
+		dect_mac_print("No usable cluster channel besides the channels next to the "
+			       "parents, the other clusters and the Network Beacon channel; "
+			       "allow them");
+		beacon_starter_work_data.guard_avoided = false;
+		beacon_starter_work_data.guard_fallback = true;
+		/* The Network Beacons are in the table already */
+		beacon_starter_work_data.nwb_listened = true;
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_starter_work_data.work);
+		return;
+	}
+	if (status == -ENODATA && beacon_starter_work_data.nwb_avoided) {
+		dect_mac_print("No usable cluster channel besides the Network Beacon channel; "
+			       "allow it");
+		beacon_starter_work_data.nwb_avoided = false;
+		beacon_starter_work_data.nwb_fallback = true;
+		/* The Network Beacons are in the table already */
+		beacon_starter_work_data.nwb_listened = true;
+		k_work_submit_to_queue(&dect_phy_ctrl_work_q, &beacon_starter_work_data.work);
+		return;
+	}
 	if (!status) {
 		params.beacon_channel = channel;
 		status = dect_phy_mac_cluster_beacon_tx_start(&params);
@@ -334,7 +365,9 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 		/* The survey leaves out the channels of the other clusters of this network and
 		 * of the parents. The parent list alone is checked for a change.
 		 */
-		uint16_t excluded[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX];
+		uint16_t excluded[DECT_PHY_MAC_CHANNEL_EXCLUDED_MAX];
+		uint16_t centres[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1];
+		int centre_count;
 		int excluded_count = data->parent_count;
 
 		memcpy(excluded, data->parent_channels,
@@ -344,6 +377,55 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 		if (excluded_count > data->parent_count) {
 			dect_mac_print("Channels of the clusters of this network are left out: %d",
 				       excluded_count - data->parent_count);
+		}
+		/* The parents and the other clusters, and the Network Beacon channel below, are
+		 * the centres of the guard channels.
+		 */
+		centre_count = excluded_count;
+		memcpy(centres, excluded, centre_count * sizeof(*centres));
+
+		/* The Network Beacons of the other FTs of this network use the fixed channel
+		 * without knowing the random access of this cluster, so a cluster on that
+		 * channel gets their beacons into its random access. The survey leaves the
+		 * channel out and takes it only when no other channel is usable.
+		 */
+		data->nwb_avoided = false;
+		if (nwb_channel && !data->nwb_fallback) {
+			bool listed = false;
+
+			for (int i = 0; i < excluded_count; i++) {
+				listed |= excluded[i] == nwb_channel;
+			}
+			if (!listed) {
+				excluded[excluded_count++] = nwb_channel;
+				data->nwb_avoided = true;
+				dect_mac_print("Network Beacon channel %u is left out, unless no "
+					       "other channel is usable", nwb_channel);
+			}
+		}
+		if (nwb_channel) {
+			centres[centre_count++] = nwb_channel;
+		}
+
+		/* A transmitter next to the channel of a cluster or a Network Beacon leaks into it,
+		 * so the survey leaves out the channel one carrier below and above each of them in
+		 * band #1.
+		 * It takes them only when no other channel is usable.
+		 */
+		data->guard_avoided = false;
+		if (!data->guard_fallback) {
+			int before = excluded_count;
+
+			excluded_count = dect_common_utils_channel_guards_add(
+				data->band, centres, centre_count, excluded, excluded_count,
+				ARRAY_SIZE(excluded));
+			if (excluded_count > before) {
+				data->guard_avoided = true;
+				dect_mac_print("Channels next to the parents, the other clusters "
+					       "and the Network Beacon channel are left out, "
+					       "unless no other channel is usable: %d",
+					       excluded_count - before);
+			}
 		}
 
 		/* A beacon period plus one frame always covers a beacon of a nearby cluster
@@ -488,6 +570,10 @@ int dect_phy_mac_ctrl_cluster_beacon_start(struct dect_phy_mac_beacon_start_para
 
 	beacon_starter_work_data.cmd_params = *params;
 	beacon_starter_work_data.nwb_listened = false;
+	beacon_starter_work_data.nwb_avoided = false;
+	beacon_starter_work_data.nwb_fallback = false;
+	beacon_starter_work_data.guard_avoided = false;
+	beacon_starter_work_data.guard_fallback = false;
 	if (!beacon_starter_work_data.cmd_params.beacon_interval_ms) {
 		beacon_starter_work_data.cmd_params.beacon_interval_ms =
 			dect_common_settings_mac_cluster_beacon_period_get();

@@ -36,6 +36,12 @@ void dect_phy_mac_mesh_parent_associated(uint32_t peer);
 void dect_phy_mac_mesh_parent_lost(uint32_t peer);
 void dect_phy_mac_mesh_parent_rejected(uint32_t peer, uint8_t reject_time);
 /* RSSI uses PHY half-dBm units; min_quality is the beacon's two-bit coded value. */
+/* Any PDU of the associated parent proves that the parent and its route are alive, also while
+ * the radio is too busy with data to hear its Cluster Beacon. Without this, a relay under load
+ * declared its route lost after three missed beacon periods and advertised cost 255 to its
+ * children, which then dropped their data.
+ */
+void dect_phy_mac_mesh_parent_heard(uint16_t short_id);
 void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_id,
 			       uint16_t channel, uint64_t time,
 			       const dect_phy_mac_route_info_t *info,

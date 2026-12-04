@@ -496,6 +496,7 @@ static bool dect_phy_mac_sdu_list_is_routine(sys_dlist_t *sdu_list, bool allow_k
 
 	SYS_DLIST_FOR_EACH_CONTAINER(sdu_list, sdu_list_item, dnode) {
 		if (sdu_list_item->message_type != DECT_PHY_MAC_MESSAGE_PADDING &&
+		    sdu_list_item->message_type != DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE &&
 		    !(allow_keep_alive &&
 		      sdu_list_item->message_type == DECT_PHY_MAC_MESSAGE_KEEP_ALIVE_IE)) {
 			return false;
@@ -753,6 +754,8 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 							&common_header);
 	if (handled) {
 		dect_phy_mac_link_rx_handle(rcv_params, &type_header, &common_header);
+		dect_phy_mac_mesh_parent_heard(
+			rcv_params->last_received_pcc_transmitter_short_rd_id);
 	}
 	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
 	    dect_phy_mac_harq_rx_pdc_handle_authenticated(
@@ -945,6 +948,11 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 			} else if (sdu_list_item->message_type ==
 				   DECT_PHY_MAC_MESSAGE_TYPE_ASSOCIATION_REL) {
 				association_rel = &sdu_list_item->message.association_rel;
+			} else if (sdu_list_item->message_type ==
+				   DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE) {
+				dect_phy_mac_client_radio_status_rx(
+					rcv_params->last_received_pcc_transmitter_short_rd_id,
+					&sdu_list_item->message.radio_status);
 			} else if (sdu_list_item->message_type ==
 				   DECT_PHY_MAC_MESSAGE_BROADCAST_IND_IE) {
 				if (dect_phy_mac_broadcast_ind_is_own_paging(

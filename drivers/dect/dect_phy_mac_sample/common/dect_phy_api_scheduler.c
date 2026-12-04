@@ -68,6 +68,8 @@ static atomic_t done_list_item_count;
 /* Event payloads are carried inline so that raising an event never allocates. */
 struct dect_phy_api_scheduler_event {
 	uint8_t id;
+	/* Cycle counter when the event was queued, for the stall statistics */
+	uint32_t put_cycles;
 	union {
 		struct dect_phy_common_op_completed_params op_completed;
 		uint32_t phy_handle;
@@ -146,6 +148,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 
 static int dect_phy_api_scheduler_event_put(struct dect_phy_api_scheduler_event *event)
 {
+	event->put_cycles = k_cycle_get_32();
 	if (k_msgq_put(&dect_phy_api_scheduler_op_event_msgq, event, K_NO_WAIT)) {
 		dect_mac_error("Scheduler event queue full, event %d dropped", event->id);
 		return -ENOBUFS;
@@ -169,6 +172,66 @@ K_TIMER_DEFINE(scheduler_timer, dect_phy_api_scheduler_timer_handler, NULL);
 static void dect_phy_api_scheduler_timer_handler(struct k_timer *timer_id)
 {
 	dect_phy_api_scheduler_raise_event(DECT_PHY_API_EVENT_SCHEDULER_NEXT_FRAME);
+}
+
+/**************************************************************************************************/
+
+/* Timing of the scheduler thread, for the statistics of late dispatches. Only the scheduler
+ * thread uses it.
+ */
+static struct {
+	struct dect_phy_mac_stats_sched_context context;
+	uint32_t pass_start_cycles;
+	uint32_t previous_end_cycles;
+	bool previous_end_valid;
+	enum dect_phy_mac_stats_sched_deferral pass_deferral;
+} sched_diag;
+
+static uint32_t sched_diag_us_since(uint32_t cycles)
+{
+	return k_cyc_to_us_floor32(k_cycle_get_32() - cycles);
+}
+
+static void sched_diag_event_begin(const struct dect_phy_api_scheduler_event *event,
+				   uint32_t start_cycles)
+{
+	struct dect_phy_mac_stats_sched_context *ctx = &sched_diag.context;
+
+	/* The previous event fields of the context keep their values from the end of it. */
+	ctx->event_wait_us = k_cyc_to_us_floor32(start_cycles - event->put_cycles);
+	ctx->previous_end_ago_us = sched_diag.previous_end_valid ?
+		k_cyc_to_us_floor32(start_cycles - sched_diag.previous_end_cycles) : 0;
+	ctx->list_lock_wait_us = 0;
+	ctx->pass_us = 0;
+	ctx->modem_submit_max_us = 0;
+	sched_diag.pass_start_cycles = start_cycles;
+	sched_diag.pass_deferral = DECT_PHY_MAC_STATS_SCHED_DEFERRAL_NONE;
+	dect_phy_mac_stats_sched_span(DECT_PHY_MAC_STATS_SCHED_SPAN_EVENT_WAIT, ctx->event_wait_us);
+}
+
+static void sched_diag_event_end(uint8_t event_id, uint32_t start_cycles)
+{
+	struct dect_phy_mac_stats_sched_context *ctx = &sched_diag.context;
+	uint32_t duration_us = sched_diag_us_since(start_cycles);
+
+	dect_phy_mac_stats_sched_span(event_id == DECT_PHY_API_EVENT_SCHEDULER_NEXT_FRAME ?
+				      DECT_PHY_MAC_STATS_SCHED_SPAN_PASS :
+				      DECT_PHY_MAC_STATS_SCHED_SPAN_OTHER_EVENT, duration_us);
+	ctx->previous_event_id = event_id;
+	ctx->previous_event_us = duration_us;
+	if (event_id == DECT_PHY_API_EVENT_SCHEDULER_NEXT_FRAME) {
+		ctx->previous_deferral = sched_diag.pass_deferral;
+	}
+	sched_diag.previous_end_cycles = k_cycle_get_32();
+	sched_diag.previous_end_valid = true;
+}
+
+static void sched_diag_deferred(enum dect_phy_mac_stats_sched_deferral reason)
+{
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)) {
+		sched_diag.pass_deferral = reason;
+		dect_phy_mac_stats_sched_deferred(reason);
+	}
 }
 
 /**************************************************************************************************/
@@ -372,6 +435,56 @@ void dect_phy_api_scheduler_list_item_sched_config_frame_time_update_by_phy_op_h
 		iterator->sched_config.frame_time += (frame_time_diff);
 	}
 	k_mutex_unlock(&to_be_sheduled_list_mutex);
+}
+
+int dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+	uint32_t range_start, uint32_t range_end, int64_t shift, uint64_t not_before, bool apply)
+{
+	struct dect_phy_api_scheduler_list_item *iterator = NULL;
+	int count = 0;
+	int ret = 0;
+
+	k_mutex_lock(&to_be_sheduled_list_mutex, K_FOREVER);
+	SYS_DLIST_FOR_EACH_CONTAINER(&to_be_sheduled_list, iterator, dnode) {
+		uint64_t frame_time = iterator->sched_config.frame_time;
+		uint64_t moved;
+
+		if (iterator->phy_op_handle < range_start || iterator->phy_op_handle > range_end) {
+			continue;
+		}
+		if ((shift < 0 && (uint64_t)(-(shift + 1)) + 1 > frame_time) ||
+		    (shift > 0 && (uint64_t)shift > UINT64_MAX - frame_time)) {
+			ret = -ERANGE;
+			break;
+		}
+		moved = shift < 0 ? frame_time - ((uint64_t)(-(shift + 1)) + 1) :
+				    frame_time + (uint64_t)shift;
+		if (MIN(frame_time, moved) < not_before) {
+			ret = -EBUSY;
+			break;
+		}
+		count++;
+	}
+	if (!ret && apply) {
+		SYS_DLIST_FOR_EACH_CONTAINER(&to_be_sheduled_list, iterator, dnode) {
+			struct dect_phy_api_scheduler_list_item_config *conf =
+				&iterator->sched_config;
+
+			if (iterator->phy_op_handle < range_start ||
+			    iterator->phy_op_handle > range_end) {
+				continue;
+			}
+			conf->frame_time += (uint64_t)shift;
+			if (conf->interval_period_mdm_ticks) {
+				conf->interval_period_start += (uint64_t)shift;
+			}
+			if (iterator->priority == DECT_PRIORITY1_RX_RSSI) {
+				conf->rssi.rssi_op_params.start_time += (uint64_t)shift;
+			}
+		}
+	}
+	k_mutex_unlock(&to_be_sheduled_list_mutex);
+	return ret ? ret : count;
 }
 
 int dect_phy_api_scheduler_list_item_channel_update_by_phy_op_handle_range(
@@ -1178,6 +1291,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 				k_mem_slab_free(&inflight_slab, record);
 				return err;
 			}
+			dect_phy_mac_stats_airtime(list_item->phy_op_handle, duration);
 			dect_phy_api_scheduler_done_list_item_add(record);
 			*radio_item = record;
 		}
@@ -1471,7 +1585,16 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 	uint16_t dynamic_max_count = 0;
 	struct dect_phy_common_op_completed_params sched_op_completed_params;
 
-	k_mutex_lock(&to_be_sheduled_list_mutex, K_FOREVER);
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)) {
+		uint32_t lock_start_cycles = k_cycle_get_32();
+
+		k_mutex_lock(&to_be_sheduled_list_mutex, K_FOREVER);
+		sched_diag.context.list_lock_wait_us = sched_diag_us_since(lock_start_cycles);
+		dect_phy_mac_stats_sched_span(DECT_PHY_MAC_STATS_SCHED_SPAN_LIST_LOCK_WAIT,
+					      sched_diag.context.list_lock_wait_us);
+	} else {
+		k_mutex_lock(&to_be_sheduled_list_mutex, K_FOREVER);
+	}
 
 	/* Calculate dynamic max count based on current pending operations */
 	{
@@ -1528,10 +1651,15 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 			}
 		}
 		if (time_to_frame < 0) {
+			sched_diag.context.pass_us =
+				sched_diag_us_since(sched_diag.pass_start_cycles);
+			sched_diag.context.pending_ops =
+				MIN((uint32_t)atomic_get(&pending_mdm_op_count), UINT16_MAX);
 			dect_phy_mac_stats_sched_late(
 				MIN((uint64_t)UINT32_MAX,
 				    ((uint64_t)-time_to_frame * 1000) /
-					    NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ));
+					    NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ),
+				&sched_diag.context);
 			ret = DECT_SCHEDULER_DELAYED_ERROR;
 			sched_op_completed_params.handle = iterator->phy_op_handle;
 			sched_op_completed_params.time = time_now;
@@ -1591,6 +1719,12 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 		} else if (dynamic_max_count == 0 || op_count_trials_to_mdm >= dynamic_max_count ||
 			   !k_mem_slab_num_free_get(&inflight_slab)) {
 			/* We have sent enough operations based on dynamic limit. Retry later */
+			if (MODEM_TICKS_TO_MS(time_to_frame) <=
+			    DECT_PHY_API_SCHEDULER_OP_TIME_WINDOW_MS) {
+				sched_diag_deferred(!k_mem_slab_num_free_get(&inflight_slab) ?
+						    DECT_PHY_MAC_STATS_SCHED_DEFERRAL_POOL :
+						    DECT_PHY_MAC_STATS_SCHED_DEFERRAL_OP_LIMIT);
+			}
 			k_timer_start(&scheduler_timer, K_MSEC(5), K_NO_WAIT);
 			goto exit;
 		} else if (MODEM_TICKS_TO_MS(time_to_frame) >
@@ -1617,6 +1751,7 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 				 * Schedule a short timer to retry when operations may have
 				 * completed
 				 */
+				sched_diag_deferred(DECT_PHY_MAC_STATS_SCHED_DEFERRAL_FLOW_CONTROL);
 				k_timer_start(&scheduler_timer, K_MSEC(5), K_NO_WAIT);
 				goto exit;
 			}
@@ -1630,8 +1765,18 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 			uint64_t start_time = frame_time + op_start_offset;
 			uint32_t submitted_handle = iterator->phy_op_handle;
 
+			uint32_t submit_start_cycles = k_cycle_get_32();
+
 			ret = dect_phy_api_scheduler_core_mdm_phy_op(iterator, start_time,
 								    &scheduled_record);
+			if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)) {
+				uint32_t submit_us = sched_diag_us_since(submit_start_cycles);
+
+				sched_diag.context.modem_submit_max_us =
+					MAX(sched_diag.context.modem_submit_max_us, submit_us);
+				dect_phy_mac_stats_sched_span(
+					DECT_PHY_MAC_STATS_SCHED_SPAN_MODEM_SUBMIT, submit_us);
+			}
 			bool modem_accepted = ret == 0;
 
 			/**************************************************************************/
@@ -1797,6 +1942,13 @@ static void dect_phy_api_scheduler_th_handler(void)
 
 	while (true) {
 		k_msgq_get(&dect_phy_api_scheduler_op_event_msgq, &event, K_FOREVER);
+
+		uint32_t event_start_cycles = k_cycle_get_32();
+
+		if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)) {
+			sched_diag_event_begin(&event, event_start_cycles);
+		}
+
 		switch (event.id) {
 		case DECT_PHY_API_EVENT_SCHEDULER_NEXT_FRAME: {
 			dect_phy_api_scheduler_core_tick_th_schedule_next_frame();
@@ -1842,6 +1994,10 @@ static void dect_phy_api_scheduler_th_handler(void)
 		default:
 			dect_mac_warn("DECT SCHEDULER TH: Unknown event %d received", event.id);
 			break;
+		}
+
+		if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_STATS)) {
+			sched_diag_event_end(event.id, event_start_cycles);
 		}
 	}
 }

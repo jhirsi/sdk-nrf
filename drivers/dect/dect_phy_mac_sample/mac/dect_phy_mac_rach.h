@@ -53,11 +53,21 @@ static inline uint16_t dect_phy_mac_rach_cw_get(const struct dect_phy_mac_rach_s
 	return CLAMP(state->cw, cw_min, cw_max);
 }
 
-/* No response in the response window. Returns true if the timer was started now. */
+/* The smallest non-zero CW_CURRENT, the contention window of the signalled multiplier 1
+ * (clause 6.4.3.4: the multiplier is in units of 8 STF + GI periods)
+ */
+#define DECT_PHY_MAC_RACH_CW_STEP 8U
+
+/* No response in the response window. Returns true if the timer was started now.
+ *
+ * Project-specific: the doubling starts from at least DECT_PHY_MAC_RACH_CW_STEP, so a PT backs
+ * off after a collision also when the FT signals CW_MIN 0. Doubling zero would keep the PT at
+ * no back-off for ever. Without a collision CW_CURRENT stays at CW_MIN.
+ */
 static inline bool dect_phy_mac_rach_collision(struct dect_phy_mac_rach_state *state,
 					       uint16_t cw_min, uint16_t cw_max, uint32_t now_ms)
 {
-	uint32_t current = MAX(state->cw, cw_min);
+	uint32_t current = MAX(MAX(state->cw, cw_min), DECT_PHY_MAC_RACH_CW_STEP);
 
 	if (current < cw_max) {
 		state->cw = MIN(current * 2U, cw_max);

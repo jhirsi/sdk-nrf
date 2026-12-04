@@ -245,6 +245,20 @@ void dect_phy_mac_mesh_parent_associated(uint32_t peer)
 	}
 }
 
+void dect_phy_mac_mesh_parent_heard(uint16_t short_id)
+{
+	int64_t now = k_uptime_get();
+	k_spinlock_key_t key = k_spin_lock(&mesh_lock);
+
+	for (int i = 0; mesh.enabled && mesh.parent && i < ARRAY_SIZE(mesh.candidates); i++) {
+		if (mesh.candidates[i].used && mesh.candidates[i].peer == mesh.parent &&
+		    mesh.candidates[i].short_id == short_id) {
+			mesh.candidates[i].seen = now;
+		}
+	}
+	k_spin_unlock(&mesh_lock, key);
+}
+
 bool dect_phy_mac_mesh_parent_route_usable(uint32_t peer)
 {
 	k_spinlock_key_t key = k_spin_lock(&mesh_lock);
@@ -343,6 +357,9 @@ void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_i
 	bool feasible = false;
 	bool cooling_down = false;
 	bool wake = false;
+	bool withdrawn = false;
+	uint32_t bound_sink = 0;
+	uint8_t bound_cost = 0;
 	bool quality_sufficient = mesh_radio_quality_is_sufficient(rssi_2, min_quality);
 	k_spinlock_key_t key = k_spin_lock(&mesh_lock);
 	const dect_phy_mac_route_info_t *route = mesh.config_enabled ? info : &direct_route;
@@ -414,11 +431,19 @@ void dect_phy_mac_mesh_observe(uint32_t network, uint32_t peer, uint16_t short_i
 	if (peer == mesh.parent &&
 	    mesh.config_enabled &&
 	    (route->sink != mesh.feasible.sink || route->cost >= mesh.feasible.cost)) {
+		withdrawn = mesh.reachable;
+		bound_sink = mesh.feasible.sink;
+		bound_cost = mesh.feasible.cost;
 		mesh.reachable = false;
 	}
 	wake = feasible && !cooling_down;
 exit:
 	k_spin_unlock(&mesh_lock, key);
+	if (withdrawn) {
+		dect_mac_warn("Mesh parent %u withdrew its route: sink %u, cost %u "
+			      "(bound: sink %u, cost below %u)", peer, route->sink, route->cost,
+			      bound_sink, bound_cost);
+	}
 	if (wake) {
 		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &mesh_work, K_NO_WAIT);
 	}
@@ -1012,6 +1037,9 @@ static void mesh_run(void)
 	bool feasible_seen = false;
 	bool sink_hold_started = false;
 	bool sink_hold_expired = false;
+	bool was_reachable = false;
+	int64_t lost_age = 0;
+	uint8_t lost_cost = 0;
 
 	if (trace) {
 		dect_mac_connect_trace("Mesh worker: parent snapshot begin");
@@ -1152,6 +1180,7 @@ static void mesh_run(void)
 		}
 		return;
 	}
+	was_reachable = mesh.reachable;
 	mesh.reachable = false;
 	mesh.parent = count == 1 ? parents[0] : 0;
 	bound = mesh.feasible;
@@ -1251,6 +1280,17 @@ static void mesh_run(void)
 	}
 	bool reachable = mesh.reachable;
 
+	if (was_reachable && !reachable) {
+		/* The route is advertised as unreachable until the next evaluation finds it */
+		lost_age = -1;
+		for (int i = 0; count == 1 && i < ARRAY_SIZE(mesh.candidates); i++) {
+			if (mesh.candidates[i].used && mesh.candidates[i].peer == parents[0]) {
+				lost_age = now - mesh.candidates[i].seen;
+				lost_cost = mesh.candidates[i].route.cost;
+			}
+		}
+	}
+
 	/* Project-specific hold-down: a parentless node keeps its sink while no feasible
 	 * neighbor advertises it, then drops the bound so another sink can be selected.
 	 * A node serving children first completes one bounded recovery discovery.
@@ -1271,6 +1311,11 @@ static void mesh_run(void)
 		}
 	}
 	k_spin_unlock(&mesh_lock, key);
+	if (was_reachable && !reachable) {
+		dect_mac_warn("Mesh route to sink %u lost: %d parents, parent beacon seen %d ms ago "
+			      "(cost %u), parent withdrawn %d", bound.sink, count, (int)lost_age,
+			      lost_cost, parent_withdrawn);
+	}
 	if (bound_follow) {
 		int ret = dect_common_settings_mesh_feasible_set(&bound);
 

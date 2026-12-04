@@ -143,6 +143,13 @@ void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *c
 /******************************************************************************/
 
 bool dect_phy_mac_client_associated_by_target_short_rd_id(uint16_t target_short_rd_id);
+/* Highest fill of the DLC queues to the associated parents, in percent of SDUs or bytes */
+uint8_t dect_phy_mac_client_parent_queue_fill_percent(void);
+/* Radio Device Status IE (ETSI TS 103 636-4 V2.2.1, clause 6.4.3.13) from the FT with the given
+ * short RD ID: the PT holds new MAC PDUs while the FT reports memory full.
+ */
+void dect_phy_mac_client_radio_status_rx(uint16_t short_rd_id,
+					 const dect_phy_mac_radio_device_status_ie_t *status);
 bool dect_phy_mac_client_associated_by_target_long_rd_id(uint32_t target_long_rd_id);
 /* Includes a pending association, so dissociation can still cancel acquisition. */
 bool dect_phy_mac_client_association_exists(uint32_t target_long_rd_id);

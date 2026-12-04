@@ -120,6 +120,9 @@ bool dect_phy_mac_nbr_info_store_n_update(uint64_t const *rcv_time, uint16_t cha
 					  bool print_update)
 {
 	bool done = true;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+	bool beacon_time_changed = false;
+#endif
 	struct dect_phy_mac_nbr_info_list_item *nbr_ptr;
 
 	k_mutex_lock(&nbr_list_mutex, K_FOREVER);
@@ -171,10 +174,7 @@ bool dect_phy_mac_nbr_info_store_n_update(uint64_t const *rcv_time, uint16_t cha
 		nbr_ptr->nw_id_32bit = ((nw_id_24msb << 8) | nw_id_8lsb);
 		nbr_ptr->time_rcvd_mdm_ticks = *rcv_time;
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
-		if (prev_time_rcvd_mdm_ticks != *rcv_time &&
-		    dect_phy_mac_client_association_exists(long_rd_id)) {
-			dect_phy_mac_client_parent_beacon_timing_updated(long_rd_id);
-		}
+		beacon_time_changed = prev_time_rcvd_mdm_ticks != *rcv_time;
 #endif
 		nbr_ptr->time_rcvd_shift_mdm_ticks = time_shift_mdm_ticks;
 		dect_phy_mac_nbr_bg_scan_rcv_time_shift_update(
@@ -194,6 +194,15 @@ bool dect_phy_mac_nbr_info_store_n_update(uint64_t const *rcv_time, uint16_t cha
 		}
 	}
 	k_mutex_unlock(&nbr_list_mutex);
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+	/* The client lock is taken after the neighbor list lock is released: the client takes the
+	 * neighbor list lock while it holds its own lock (for example when it builds a data PDU),
+	 * so the opposite order here would be a deadlock.
+	 */
+	if (beacon_time_changed && dect_phy_mac_client_association_exists(long_rd_id)) {
+		dect_phy_mac_client_parent_beacon_timing_updated(long_rd_id);
+	}
+#endif
 	return done;
 }
 

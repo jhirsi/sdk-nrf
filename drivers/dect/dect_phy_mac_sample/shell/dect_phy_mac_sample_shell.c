@@ -41,6 +41,7 @@
 #include "dect_phy_mac_security.h"
 #include "dect_phy_mac_rd_id.h"
 #include "dect_phy_mac_dlc_rx.h"
+#include "../dect_phy_mac_l2_tx_stats.h"
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO)
 #include "dect_phy_mac_sec.h"
 #if defined(CONFIG_PSA_WANT_KEY_TYPE_AES) && defined(CONFIG_PSA_WANT_ALG_CTR) && \
@@ -227,8 +228,10 @@ static const char dect_phy_mac_beacon_start_cmd_usage_str[] =
 	"                              free/possible channel on a set band.\n"
 	"  --cluster_beacon_period <ms>, Beacon period: 500,1000,1500,2000,4000 ms.\n"
 	"                              Default: persistent sett value; minimum: 500 ms.\n"
-	"  -p, --tx_pwr <dbm>,         Set beacon broadcast power (dBm).\n"
-	"                              Default: from common tx settings.\n"
+	"  -p, --tx_pwr <dbm>,         Set beacon broadcast power (dBm). It also limits the\n"
+	"                              unicast TX power in the cluster.\n"
+	"                              Default: the cluster beacon TX power and the cluster\n"
+	"                              maximum power of the settings.\n"
 	"                              [-40,-30,-20,-16,-12,-8,-4,0,4,7,10,13,16,19,21,23]\n";
 
 /* Specifying the expected options (both long and short): */
@@ -263,7 +266,8 @@ static void dect_phy_mac_beacon_start_cmd(const struct shell *shell, size_t argc
 {
 	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
 	struct dect_phy_mac_beacon_start_params params = {
-		.tx_power_dbm = current_settings->tx.power_dbm,
+		.tx_power_dbm = dect_common_settings_mac_cluster_beacon_tx_power_get(),
+		.cluster_max_tx_power_dbm = dect_common_settings_mac_cluster_max_tx_power_get(),
 		.beacon_channel = 0,
 	};
 	int ret;
@@ -287,6 +291,8 @@ static void dect_phy_mac_beacon_start_cmd(const struct shell *shell, size_t argc
 		}
 		case 'p': {
 			params.tx_power_dbm = atoi(sys_getopt_optarg);
+			/* An explicit beacon power also limits the unicast TX in the cluster */
+			params.cluster_max_tx_power_dbm = params.tx_power_dbm;
 			break;
 		}
 		case 'h':
@@ -302,8 +308,6 @@ static void dect_phy_mac_beacon_start_cmd(const struct shell *shell, size_t argc
 		shell_error(shell, "Arguments without '-' not supported: %s", argv[argc - 1]);
 		goto show_usage;
 	}
-	/* Standalone beacons limit the unicast TX in the cluster to the beacon TX power */
-	params.cluster_max_tx_power_dbm = params.tx_power_dbm;
 
 	if (params.beacon_channel != 0 &&
 	    !dect_common_utils_channel_is_supported(current_settings->common.band_nbr,
@@ -1082,6 +1086,8 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	struct dect_phy_mac_radio_status radio;
 	struct dect_phy_mac_mem_stats mem;
+	struct dect_phy_mac_sample_l2_tx_stats l2_tx;
+	struct dect_phy_mac_route_stats route;
 
 	dect_phy_mac_radio_status_get(&radio);
 	dect_phy_mac_mem_stats_get(&mem);
@@ -1103,6 +1109,18 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 			   mem.alloc_failures);
 	}
 
+	dect_phy_mac_sample_l2_tx_stats_get(&l2_tx);
+	shell_print(shell, "  L2 TX: %u sends waited for MAC queue room (up to %u ms), %u gave up; "
+		   "TX data buffers %u of %u free, %u at most in use",
+		   l2_tx.waits, l2_tx.max_wait_ms, l2_tx.giveups, l2_tx.tx_bufs_free,
+		   l2_tx.tx_bufs_total, l2_tx.tx_bufs_max_used);
+
+	dect_phy_mac_route_stats_get(&route);
+	shell_print(shell, "  Relay: %u SDUs forwarded, dropped after ACK: %u queue full, "
+		   "%u memory, %u other; flow control (memory full) sent %u times",
+		   route.forwarded, route.dropped_queue_full, route.dropped_memory,
+		   route.dropped_other, route.flow_control_sent);
+
 	dect_phy_mac_rd_id_status_print(status_print, shell);
 	dect_phy_mac_security_status_print(status_print, shell);
 	dect_phy_mac_cluster_beacon_status_print(status_print, shell);
@@ -1123,7 +1141,7 @@ static int dect_phy_mac_stats_cmd(const struct shell *shell, size_t argc, char *
 {
 	if (argc == 2 && !strcmp(argv[1], "reset")) {
 		dect_phy_mac_stats_reset();
-		shell_print(shell, "Error statistics cleared");
+		shell_print(shell, "Statistics cleared");
 		return 0;
 	}
 	if (argc != 1) {

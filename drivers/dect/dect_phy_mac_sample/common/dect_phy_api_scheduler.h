@@ -220,6 +220,16 @@ void dect_phy_api_scheduler_list_item_pdu_payload_update_by_phy_handle(
 void dect_phy_api_scheduler_list_item_sched_config_frame_time_update_by_phy_op_handle(
 	uint32_t handle, int64_t frame_time_diff);
 
+/* Moves the queued occurrences of the items with handles in the range by shift modem ticks:
+ * the frame time, the start of the interval period and the start time of an RSSI item.
+ * Occurrences already in the modem keep their time. The move is checked first and nothing
+ * changes when any matching item would be, before or after the move, earlier than not_before
+ * (-EBUSY) or the move would wrap the time (-ERANGE). With apply false only the check is
+ * made. Returns the number of matching items, or a negative error.
+ */
+int dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
+	uint32_t range_start, uint32_t range_end, int64_t shift, uint64_t not_before, bool apply);
+
 /* Moves queued items to another channel; RSSI items also get the new carrier. Occurrences
  * already submitted to the modem keep their channel. Returns the number of updated items and
  * stores the earliest queued frame time of them, or UINT64_MAX when none was queued.

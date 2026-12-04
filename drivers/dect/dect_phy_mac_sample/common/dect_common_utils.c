@@ -419,6 +419,33 @@ uint16_t dect_common_utils_channel_count_on_band(uint16_t band_nbr, bool use_har
 	return max_channel - min_channel + 1;
 }
 
+int dect_common_utils_channel_guards_add(uint16_t band_nbr, const uint16_t *centres,
+					 int centre_count, uint16_t *list, int count, int max)
+{
+	if (band_nbr != 1) {
+		return count;
+	}
+	for (int i = 0; i < centre_count; i++) {
+		for (int side = -1; side <= 1; side += 2) {
+			int channel = (int)centres[i] +
+				      side * DECT_COMMON_UTILS_CHANNEL_GUARD_STEP;
+			bool listed = false;
+
+			if (channel <= 0 || channel > UINT16_MAX ||
+			    !dect_common_utils_channel_is_supported(band_nbr, channel, true)) {
+				continue;
+			}
+			for (int j = 0; j < count; j++) {
+				listed |= list[j] == channel;
+			}
+			if (!listed && count < max) {
+				list[count++] = channel;
+			}
+		}
+	}
+	return count;
+}
+
 uint16_t dect_common_utils_channel_min_on_band(uint16_t band_nbr)
 {
 	if (band_nbr == 1) {

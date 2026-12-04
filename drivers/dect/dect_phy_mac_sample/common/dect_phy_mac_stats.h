@@ -62,6 +62,55 @@ enum dect_phy_mac_stats_counter {
 	DECT_PHY_MAC_STATS_COUNTER_COUNT,
 };
 
+/** Spans of the scheduler thread, of which the counters keep the longest. */
+enum dect_phy_mac_stats_sched_span {
+	/** An event waited in the queue until the scheduler thread took it. */
+	DECT_PHY_MAC_STATS_SCHED_SPAN_EVENT_WAIT,
+	/** The thread waited for the lock of the operation list. */
+	DECT_PHY_MAC_STATS_SCHED_SPAN_LIST_LOCK_WAIT,
+	/** The thread handled a next frame event, which dispatches the due operations. */
+	DECT_PHY_MAC_STATS_SCHED_SPAN_PASS,
+	/** The thread handled any other event. */
+	DECT_PHY_MAC_STATS_SCHED_SPAN_OTHER_EVENT,
+	/** The thread submitted one operation to the modem. */
+	DECT_PHY_MAC_STATS_SCHED_SPAN_MODEM_SUBMIT,
+	DECT_PHY_MAC_STATS_SCHED_SPAN_COUNT,
+};
+
+/** Reasons why a dispatch pass of the scheduler ends before all due operations are handled. */
+enum dect_phy_mac_stats_sched_deferral {
+	DECT_PHY_MAC_STATS_SCHED_DEFERRAL_NONE,
+	/** The dynamic limit of operations sent to the modem in one pass was reached. */
+	DECT_PHY_MAC_STATS_SCHED_DEFERRAL_OP_LIMIT,
+	/** The pool of in-flight operation records is empty. */
+	DECT_PHY_MAC_STATS_SCHED_DEFERRAL_POOL,
+	/** Too many operations are pending in the modem for an operation that is not urgent. */
+	DECT_PHY_MAC_STATS_SCHED_DEFERRAL_FLOW_CONTROL,
+	DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT,
+};
+
+/** What the scheduler thread did before it dispatched an operation late. */
+struct dect_phy_mac_stats_sched_context {
+	/** Time the event of this pass waited in the queue. */
+	uint32_t event_wait_us;
+	/** Time the thread waited for the lock of the operation list in this pass. */
+	uint32_t list_lock_wait_us;
+	/** Time from the start of this pass to the late dispatch. */
+	uint32_t pass_us;
+	/** Longest modem submission of this pass so far. */
+	uint32_t modem_submit_max_us;
+	/** Time the previous event took in the thread. */
+	uint32_t previous_event_us;
+	/** Time since the previous event ended, when this pass started. */
+	uint32_t previous_end_ago_us;
+	/** Operations that were pending in the modem. */
+	uint16_t pending_ops;
+	/** Identifier of the previous event. */
+	uint8_t previous_event_id;
+	/** Why the previous pass ended early. */
+	enum dect_phy_mac_stats_sched_deferral previous_deferral;
+};
+
 /** Reasons why the security layer holds back the TX of a PDU with -EAGAIN. */
 enum dect_phy_mac_stats_sec_gate {
 	DECT_PHY_MAC_STATS_SEC_GATE_NONE,
@@ -118,8 +167,31 @@ uint32_t dect_phy_mac_stats_get(enum dect_phy_mac_stats_counter counter);
 uint32_t dect_phy_mac_stats_op_failures_get(enum dect_phy_mac_stats_op_class op_class,
 					    enum dect_phy_mac_stats_op_failure failure);
 
-/** Record how late the scheduler dispatched an operation, in microseconds. */
-void dect_phy_mac_stats_sched_late(uint32_t late_us);
+/**
+ * Record the radio time that the scheduler reserved for an operation, for the airtime
+ * statistics. The time is the whole reservation of the operation, which also covers the
+ * listen before talk period and the HARQ feedback or the response window that belongs to a TX.
+ *
+ * @param handle PHY operation handle.
+ * @param duration_ticks Duration of the reservation in modem time ticks.
+ */
+void dect_phy_mac_stats_airtime(uint32_t handle, uint64_t duration_ticks);
+
+/**
+ * Record how late the scheduler dispatched an operation.
+ *
+ * @param late_us Delay in microseconds.
+ * @param context What the scheduler thread did before. The counters keep it for the longest
+ *	delay.
+ */
+void dect_phy_mac_stats_sched_late(uint32_t late_us,
+				   const struct dect_phy_mac_stats_sched_context *context);
+
+/** Record the time that the scheduler thread spent in a span, in microseconds. */
+void dect_phy_mac_stats_sched_span(enum dect_phy_mac_stats_sched_span span, uint32_t us);
+
+/** Count a dispatch pass of the scheduler that ended early. */
+void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral reason);
 
 /**
  * Count a frame that failed the CRC check.
@@ -209,9 +281,30 @@ static inline uint32_t dect_phy_mac_stats_op_failures_get(
 	return 0;
 }
 
-static inline void dect_phy_mac_stats_sched_late(uint32_t late_us)
+static inline void dect_phy_mac_stats_airtime(uint32_t handle, uint64_t duration_ticks)
+{
+	(void)handle;
+	(void)duration_ticks;
+}
+
+static inline void
+dect_phy_mac_stats_sched_late(uint32_t late_us,
+			      const struct dect_phy_mac_stats_sched_context *context)
 {
 	(void)late_us;
+	(void)context;
+}
+
+static inline void dect_phy_mac_stats_sched_span(enum dect_phy_mac_stats_sched_span span,
+						 uint32_t us)
+{
+	(void)span;
+	(void)us;
+}
+
+static inline void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral reason)
+{
+	(void)reason;
 }
 
 static inline void dect_phy_mac_stats_rx_crc(bool pdc, uint16_t transmitter_short_rd_id)

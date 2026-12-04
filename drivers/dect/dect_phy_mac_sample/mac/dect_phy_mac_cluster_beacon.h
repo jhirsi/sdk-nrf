@@ -67,6 +67,11 @@ struct dect_phy_commmon_op_pdc_rcv_params;
 /* Largest slot count supported by the MAC TBS table (slot length type). */
 #define DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS 8U
 
+/* Smallest response window in subslots that the HARQ response is fitted to: the response starts
+ * one subslot after the nominal window start and a slot is two subslots.
+ */
+#define DECT_PHY_MAC_CLUSTER_BEACON_HARQ_RESP_MIN_WINDOW (2)
+
 /* Slot budget for one FT RA response carrying child downlink (including CDD). */
 #define DECT_PHY_MAC_CLUSTER_BEACON_TX_DATA_MAX_SLOTS (4)
 
@@ -267,6 +272,11 @@ void dect_phy_mac_cluster_beacon_keep_alive_handle(
 	dect_phy_mac_common_header_t *common_header);
 
 /******************************************************************************/
+
+/* A PT-FT follows the clock drift of its parent: the shift of the parent beacon time is
+ * accumulated and the own cluster moves by it in bounded steps.
+ */
+void dect_phy_mac_cluster_beacon_relay_follow(int64_t parent_shift);
 
 int64_t dect_phy_mac_cluster_beacon_rcv_time_shift_calculate(
 	dect_phy_mac_cluster_beacon_period_t interval,

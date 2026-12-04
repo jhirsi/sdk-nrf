@@ -65,8 +65,10 @@ static struct {
 	int8_t best_rssi;
 	uint16_t window_count;
 	bool window_has_free;
-	/* The channels that the survey leaves out: the parents and the clusters of the network */
-	uint16_t parents[DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX];
+	/* The channels that the survey leaves out: the parents, the clusters of the network and
+	 * the Network Beacon channel, with the channels next to them
+	 */
+	uint16_t parents[DECT_PHY_MAC_CHANNEL_EXCLUDED_MAX];
 	int parent_count;
 	uint16_t previous_channel;
 	/* The channel dwell can span several frame-aligned measurement windows. */

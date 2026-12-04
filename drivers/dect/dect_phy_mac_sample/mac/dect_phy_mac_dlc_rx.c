@@ -40,6 +40,7 @@ static struct {
 	struct k_spinlock lock;
 	uint32_t generation;
 	uint32_t completed_reclaims;
+	uint32_t incomplete_reclaims;
 	uint16_t reject_enobufs;
 	uint16_t timeouts;
 	struct dlc_rx_context contexts[DECT_PHY_MAC_DLC_RX_CONTEXTS];
@@ -279,6 +280,7 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 	struct dlc_rx_context *context = NULL;
 	struct dlc_rx_context *unused = NULL;
 	struct dlc_rx_context *completed = NULL;
+	struct dlc_rx_context *incomplete = NULL;
 
 	key = k_spin_lock(&rx.lock);
 	if (generation != rx.generation) {
@@ -302,11 +304,24 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 		    (!completed || candidate->created < completed->created)) {
 			completed = candidate;
 		}
+		if (candidate->used && !candidate->delivered &&
+		    (!incomplete || candidate->created < incomplete->created)) {
+			incomplete = candidate;
+		}
 	}
 	if (!context) {
 		if (!unused && completed) {
 			unused = completed;
 			rx.completed_reclaims++;
+		}
+		/* Project-specific: an SDU whose sender gave up (for example after a HARQ discard
+		 * or a collision) never completes and would hold its context until the timeout.
+		 * Every context taken by such SDUs rejects all new data, so the oldest incomplete
+		 * SDU, which is the most likely to be dead, is dropped instead.
+		 */
+		if (!unused && incomplete) {
+			unused = incomplete;
+			rx.incomplete_reclaims++;
 		}
 		if (!unused) {
 			k_spin_unlock(&rx.lock, key);
@@ -355,6 +370,7 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	uint16_t reject_enobufs;
 	uint16_t timeouts;
 	uint32_t completed_reclaims;
+	uint32_t incomplete_reclaims;
 	int64_t now = dect_phy_mac_dlc_rx_time_get();
 	k_spinlock_key_t key = k_spin_lock(&rx.lock);
 
@@ -363,6 +379,7 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	reject_enobufs = rx.reject_enobufs;
 	timeouts = rx.timeouts;
 	completed_reclaims = rx.completed_reclaims;
+	incomplete_reclaims = rx.incomplete_reclaims;
 	for (int i = 0; i < ARRAY_SIZE(rx.contexts); i++) {
 		if (!rx.contexts[i].used) {
 			continue;
@@ -375,8 +392,9 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	print(context, "DLC service 1 RX:");
 	print(context, "  Contexts: %u/%u in use (%u awaiting L2 release)",
 	      slots_in_use, DECT_PHY_MAC_DLC_RX_CONTEXTS, slots_awaiting_release);
-	print(context, "  No-buffer rejects: %u, timeouts: %u, completed slot reclaims: %u",
-	      reject_enobufs, timeouts, completed_reclaims);
+	print(context, "  No-buffer rejects: %u, timeouts: %u, completed slot reclaims: %u, "
+		       "incomplete SDUs dropped for new data: %u",
+	      reject_enobufs, timeouts, completed_reclaims, incomplete_reclaims);
 	print(context, "  (Other reject reasons: log DLC service 1 RX rejected)");
 
 	for (int i = 0; i < ARRAY_SIZE(rx.contexts); i++) {

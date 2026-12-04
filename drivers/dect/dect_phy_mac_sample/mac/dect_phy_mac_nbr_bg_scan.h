@@ -72,6 +72,11 @@ void dect_phy_mac_nbr_bg_scan_rcv_time_shift_update(uint32_t nbr_long_rd_id, uin
 void dect_phy_mac_nbr_bg_scan_parent_channel_set(uint32_t long_rd_id, uint16_t channel);
 /* Copies the first admitted parent tracking reservation; false when there is none. */
 bool dect_phy_mac_nbr_bg_scan_tracking_window_get(struct dect_phy_mac_radio_window *window);
+/* The random access resource of the tracked parent after its latest received beacon: the first
+ * frame start and the length of the frames in which it receives. False when the parent is not
+ * tracked or its resource is not announced in frames.
+ */
+bool dect_phy_mac_nbr_bg_scan_parent_ra_block_get(uint64_t *start, uint64_t *length);
 
 void dect_phy_mac_nbr_bg_scan_status_print_for_target_long_rd_id(
 	uint32_t long_rd_id, dect_phy_mac_print_fn print, const void *context);

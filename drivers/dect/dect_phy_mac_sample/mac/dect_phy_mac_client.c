@@ -42,6 +42,7 @@
 #include "dect_phy_mac_client.h"
 #include "dect_phy_mac_sample_events.h"
 #include "dect_phy_mac_route.h"
+#include "dect_phy_mac_ft_assoc.h"
 #include "dect_phy_mac_radio.h"
 #include "dect_phy_mac_ctrl.h"
 #include "dect_phy_mac_security.h"
@@ -89,10 +90,18 @@ struct client_harq_process {
 	uint8_t process;
 	uint32_t harq_tx_phy_handle;
 	uint32_t harq_rx_phy_handle;
+	/* The exchange is over for the MAC: the feedback was handled and the RX was cancelled. The
+	 * handle stays only to match the completion of the cancelled RX.
+	 */
+	bool harq_rx_released;
 	uint8_t harq_not_sent_count;
 	uint8_t harq_retx_sched_fail_count;
 	/* The feedback for the last TX is missing: the retransmission waits for the retry delay */
 	bool harq_feedback_missed;
+	/* The RX for the response of the last TX is limited to the minimum, see
+	 * client_rach_fb_short_wanted()
+	 */
+	bool harq_fb_short;
 	struct k_work_delayable harq_watchdog_work;
 	int64_t harq_watchdog_deadline_ms;
 	struct {
@@ -151,6 +160,14 @@ struct dect_phy_mac_client_association_data {
 	uint64_t waiting_parent_beacon_time;
 	struct dect_phy_mac_dlc_tx_queue dlc_queue;
 	struct dect_phy_mac_rach_tx_params *dlc_pending;
+	uint32_t dlc_packed; /* PDUs that carry two SDUs or segments */
+	/* Flow control by the FT (Radio Device Status IE): no new PDUs before this uptime */
+	int64_t fc_hold_until_ms;
+	uint32_t fc_holds;
+	/* Relay: downlink polls wait while the queues to the children are full */
+	bool dl_hold_active;
+	int64_t dl_hold_since_ms;
+	uint32_t dl_holds;
 	struct {
 		uint32_t queue_full;
 		uint32_t queue_mem;
@@ -187,9 +204,12 @@ struct dect_phy_mac_client_association_data {
 	} rach_refill;
 	uint64_t rach_chain_tx_start;
 	uint8_t rach_chain_slot_count;
+	/* The exchange at rach_chain_tx_start has the minimum response RX */
+	bool rach_chain_fb_short;
 	struct client_rach_exchange_plan_slot {
 		uint64_t tx_start;
 		uint8_t slot_count;
+		bool fb_short;
 		uint64_t parent_beacon_time;
 	} rach_plan_slots[2];
 	uint8_t rach_plan_count;
@@ -316,6 +336,58 @@ static void client_dlc_wake(struct dect_phy_mac_client_association_data *associa
 	k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->dlc_work, K_NO_WAIT);
 }
 
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+/* Step of the downlink hold, in ms */
+#define CLIENT_DL_HOLD_STEP_MS 20
+
+/* The standard has no Memory Full status from a PT to an FT, so a relay that has its queues to
+ * the children full delays the Keep Alives that make its parent send downlink data, for a
+ * bounded time. The HARQ process of the parent waits for the feedback in the meantime. After
+ * the time one Keep Alive is allowed, and the hold starts again if the queues are still full.
+ */
+static bool client_dl_hold(struct dect_phy_mac_client_association_data *association)
+{
+	int64_t now;
+
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL) ||
+	    !CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_DL_HOLD_MS) {
+		return false;
+	}
+	if (dect_phy_mac_ft_assoc_tx_queue_fill_percent() <
+	    CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HIGH_PERCENT) {
+		association->dl_hold_active = false;
+		return false;
+	}
+	now = k_uptime_get();
+	if (!association->dl_hold_active) {
+		association->dl_hold_active = true;
+		association->dl_hold_since_ms = now;
+		association->dl_holds++;
+		return true;
+	}
+	if (now - association->dl_hold_since_ms >=
+	    CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_DL_HOLD_MS) {
+		association->dl_hold_active = false;
+		return false;
+	}
+	return true;
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_HARQ */
+
+/* Remaining time of a memory full status from the FT, 0 when sending is allowed */
+static int64_t client_fc_hold_remaining(
+	const struct dect_phy_mac_client_association_data *association)
+{
+	int64_t remaining;
+
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL) ||
+	    !association->fc_hold_until_ms) {
+		return 0;
+	}
+	remaining = association->fc_hold_until_ms - k_uptime_get();
+	return remaining > 0 ? remaining : 0;
+}
+
 static int dect_phy_mac_client_dissociate_locked(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr,
 	struct dect_phy_mac_associate_params *params, dect_phy_mac_association_rel_cause_t cause);
@@ -326,15 +398,68 @@ static void dect_phy_mac_client_mode_change_complete(
 	struct dect_phy_mac_client_association_data *association,
 	enum dect_phy_mac_client_mode_result result);
 
-static int dect_phy_mac_client_parent_occasion_check(
-	const struct dect_phy_mac_nbr_info_list_item *target, uint64_t start, uint64_t duration)
+/* ETSI TS 103 636-4 V2.2.1, clause 6.4.3.4: the response window starts 3 subslots after the
+ * RA TX and lasts response_win + 1 subslots. The RX of the HARQ response starts
+ * DECT_PHY_MAC_CLIENT_HARQ_RESP_DELAY_SUBSLOTS after the TX, so it covers the window with
+ * response_win + 2 subslots. One more subslot is left for the drift between the devices.
+ */
+#define DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MARGIN_SUBSLOTS 3
+
+/* The FT answers 4 subslots after the TX with one slot. The RX starts 2 subslots after the TX
+ * and this minimum covers the response with a margin. A second exchange in the same RA window
+ * starts after the reservation margins of the first one, which is later than the moment (8.3
+ * subslots after the TX end, measured on nRF9151) when the FT RA RX is open again.
+ */
+#define DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MIN_SUBSLOTS 6
+
+/* Length in subslots of the RX for the HARQ response of a parent: the response window that
+ * the parent advertises, at most the configured harq_feedback_rx_subslot_count. The default
+ * of 18 subslots equals the window of the default response_win 15, so a smaller advertised
+ * window shortens the exchange and the RX time of the PT.
+ */
+static uint8_t client_harq_feedback_subslots(const struct dect_phy_mac_nbr_info_list_item *target)
 {
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint8_t count = settings->harq.harq_feedback_rx_subslot_count;
+
+	if (target && target->ra_ie.max_rach_length) {
+		/* The FT answers a HARQ exchange with a fixed delay after the TX, also when the
+		 * resource announces the delayed response window for other responses.
+		 */
+		count = MIN(count, (uint8_t)MAX(target->ra_ie.response_win +
+						DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MARGIN_SUBSLOTS,
+						DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MIN_SUBSLOTS));
+	}
+	return count;
+}
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+/* Length in subslots of the RX for the HARQ response of one exchange. A short RX is limited to
+ * DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MIN_SUBSLOTS: it holds the response without data, but not
+ * data of the FT in the response, which the FT sends up to the advertised response window.
+ */
+static uint8_t client_harq_exchange_feedback_subslots(
+	const struct dect_phy_mac_nbr_info_list_item *target, bool fb_short)
+{
+	uint8_t count = client_harq_feedback_subslots(target);
+
+	if (fb_short) {
+		count = MIN(count, (uint8_t)DECT_PHY_MAC_CLIENT_HARQ_FEEDBACK_MIN_SUBSLOTS);
+	}
+	return count;
+}
+#endif
+
+static int dect_phy_mac_client_parent_occasion_check(
+	const struct dect_phy_mac_nbr_info_list_item *target, uint64_t start, uint64_t duration,
+	bool harq_exchange)
+{
 	uint64_t margin = MAX(dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
 			      dect_phy_ctrl_modem_latency_tx_to_rx_idle_get());
-	uint64_t response = MAX(2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
-		(uint64_t)settings->harq.harq_feedback_rx_subslot_count *
-			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+	uint64_t feedback = (uint64_t)client_harq_feedback_subslots(target) *
+			    DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	uint64_t response = harq_exchange ? feedback :
+		MAX(2 * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS, feedback);
 
 	if (margin > UINT32_MAX - NRF_MODEM_DECT_LBT_PERIOD_MIN) {
 		dect_mac_error("Parent transaction transition margin overflow");
@@ -358,6 +483,11 @@ static int dect_phy_mac_client_parent_occasion_check(
 
 static inline uint64_t dect_phy_mac_client_next_rach_tx_time_get(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count);
+static uint64_t client_rach_tx_time_select(
+	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
+	uint64_t not_before, bool service_probe, uint32_t *refill_skipped, int *error,
+	uint64_t *chain_last_tx, uint8_t chain_slot_count, bool chain_short);
+
 static uint64_t dect_phy_mac_client_next_rach_tx_time_from(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
 	uint64_t not_before, bool service_probe, int *error);
@@ -378,7 +508,7 @@ static void client_rach_exchange_plan_topup(
 static bool client_rach_exchange_plan_take(
 	struct dect_phy_mac_client_association_data *association,
 	struct dect_phy_mac_nbr_info_list_item *target, uint8_t slot_count,
-	uint64_t not_before, uint64_t *tx_start_out);
+	uint64_t not_before, uint64_t *tx_start_out, bool *fb_short_out);
 #endif
 
 static bool dect_phy_mac_client_waiting_parent_beacon(
@@ -546,12 +676,18 @@ static void dect_phy_mac_client_harq_watchdog_worker(struct k_work *work_item);
 
 /**************************************************************************************************/
 
+/* Smallest room that is worth a second SDU in a PDU: mux header, a DLC header with offset and a
+ * few data bytes
+ */
+#define CLIENT_DLC_PACK_MIN_BYTES 16
+
 static size_t client_tx_params_data_bound(const struct dect_phy_mac_rach_tx_params *params)
 {
 	if (!params->dlc_data_length) {
 		return DECT_DATA_MAX_LEN;
 	}
-	return MIN(params->dlc_data_length, (uint16_t)DECT_DATA_MAX_LEN);
+	return MIN(params->dlc_data_length + params->dlc2_data_length,
+		   (uint16_t)DECT_DATA_MAX_LEN);
 }
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
@@ -559,7 +695,8 @@ static size_t client_tx_params_data_bound(const struct dect_phy_mac_rach_tx_para
 static size_t dect_phy_mac_client_tx_params_size(const struct dect_phy_mac_rach_tx_params *params)
 {
 	size_t bound = client_tx_params_data_bound(params);
-	size_t data_size = params->dlc_data_length;
+	size_t data_size = params->dlc_data_length ?
+		(size_t)params->dlc_data_length + params->dlc2_data_length : 0;
 
 	if (!data_size) {
 		const char *end = memchr(params->tx_data_str, '\0', bound);
@@ -587,11 +724,19 @@ static size_t dect_phy_mac_client_tx_params_size(const struct dect_phy_mac_rach_
 
 /* Keep dynamically assigned HARQ operation handles outside the fixed MAC handle ranges. */
 
+/* The RX of a HARQ process still decides the use of the process and the radio. A released RX
+ * only waits for the completion event of its cancel.
+ */
+static bool client_harq_rx_pending(const struct client_harq_process *slot)
+{
+	return slot->harq_rx_phy_handle && !slot->harq_rx_released;
+}
+
 static int client_harq_free_process(struct dect_phy_mac_client_association_data *association)
 {
 	for (int i = 0; i < MAX(association->harq_tx_limit, 1); i++) {
 		if (!association->harq[i].harq_tx_phy_handle &&
-		    !association->harq[i].harq_rx_phy_handle &&
+		    !client_harq_rx_pending(&association->harq[i]) &&
 		    dect_phy_mac_harq_tx_process_state_get(association->target_long_rd_id, i) ==
 			    DECT_PHY_MAC_HARQ_TX_STATE_FREE) {
 			return i;
@@ -608,7 +753,7 @@ static uint64_t client_harq_radio_available(void)
 		for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
 			struct client_harq_process *slot = &client_data.associations[i].harq[p];
 
-			if (slot->harq_rx_phy_handle) {
+			if (client_harq_rx_pending(slot)) {
 				available = MAX(available, slot->harq_timing.rx_end);
 			}
 		}
@@ -638,6 +783,7 @@ static void dect_phy_mac_client_harq_attempt_retire(
 	/* Invalidate before canceling: cancellation also produces completion events. */
 	association_data->harq[process].harq_tx_phy_handle = 0;
 	association_data->harq[process].harq_rx_phy_handle = 0;
+	association_data->harq[process].harq_rx_released = false;
 	association_data->harq[process].harq_watchdog_deadline_ms = 0;
 	k_work_cancel_delayable(&association_data->harq[process].harq_watchdog_work);
 	if (!cancel_ops) {
@@ -799,8 +945,6 @@ static void
 dect_phy_mac_client_harq_rx_prepare(struct dect_phy_mac_client_association_data *association_data,
 				    uint64_t tx_time, uint8_t tx_slot_count, uint8_t process)
 {
-	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
-
 	memset(&association_data->harq[process].harq_timing, 0,
 	       sizeof(association_data->harq[process].harq_timing));
 	association_data->harq[process].harq_timing.tx_start = tx_time;
@@ -812,8 +956,11 @@ dect_phy_mac_client_harq_rx_prepare(struct dect_phy_mac_client_association_data 
 			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	association_data->harq[process].harq_timing.rx_end =
 		association_data->harq[process].harq_timing.rx_start +
-		current_settings->harq.harq_feedback_rx_subslot_count *
+		client_harq_exchange_feedback_subslots(
+			association_data->target_nbr,
+			association_data->harq[process].harq_fb_short) *
 			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	association_data->harq[process].harq_rx_released = false;
 	association_data->harq[process].harq_rx_phy_handle =
 		dect_phy_mac_client_harq_phy_op_handle_alloc();
 }
@@ -845,7 +992,8 @@ dect_phy_mac_client_harq_rx_schedule(struct dect_phy_mac_client_association_data
 	/* A response with data has header format 000, which continuous RX doesn't receive */
 	rx_conf->rx.mode = NRF_MODEM_DECT_PHY_RX_MODE_SINGLE_SHOT;
 	rx_conf->rx.expected_rssi_level = current_settings->rx.expected_rssi_level;
-	rx_conf->duration = current_settings->harq.harq_feedback_rx_subslot_count *
+	rx_conf->duration = client_harq_exchange_feedback_subslots(
+				    target_nbr, association_data->harq[process].harq_fb_short) *
 			       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	rx_conf->rx.network_id = target_nbr->nw_id_32bit;
 	rx_conf->rx.filter.is_short_network_id_used = true;
@@ -872,14 +1020,14 @@ static int dect_phy_mac_client_harq_parent_exchange_enqueue(
 	struct dect_phy_mac_nbr_info_list_item *target, uint64_t tx_time, uint8_t slot_count,
 	uint8_t process)
 {
-	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	int ret;
 
 	dect_phy_mac_client_harq_rx_prepare(association, tx_time, slot_count, process);
 	ret = dect_phy_mac_client_parent_tx_enqueue(
 		item, target, association->harq[process].harq_rx_phy_handle,
 		NRF_MODEM_DECT_PHY_RX_MODE_SINGLE_SHOT,
-		settings->harq.harq_feedback_rx_subslot_count *
+		client_harq_exchange_feedback_subslots(
+			target, association->harq[process].harq_fb_short) *
 			DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS,
 		DECT_PHY_MAC_CLIENT_HARQ_RESP_DELAY_SUBSLOTS);
 	if (ret) {
@@ -998,9 +1146,11 @@ static int dect_phy_mac_client_harq_retx_schedule(uint32_t ft_long_rd_id, uint8_
 		dect_phy_mac_client_harq_phy_op_handle_alloc();
 	sched_list_item->phy_op_handle = association_data->harq[process].harq_tx_phy_handle;
 
+	bool fb_short = false;
+
 	if (client_rach_refill_enabled(association_data) &&
 	    client_rach_exchange_plan_take(association_data, target_nbr, slot_count,
-					   not_before, &ra_start_mdm_ticks)) {
+					   not_before, &ra_start_mdm_ticks, &fb_short)) {
 		ret = 0;
 	} else {
 		ra_start_mdm_ticks = dect_phy_mac_client_next_rach_tx_time_from(
@@ -1013,6 +1163,7 @@ static int dect_phy_mac_client_harq_retx_schedule(uint32_t ft_long_rd_id, uint8_
 		return ret;
 	}
 	tx_conf->frame_time = ra_start_mdm_ticks;
+	association_data->harq[process].harq_fb_short = fb_short;
 	ret = dect_phy_mac_client_harq_tx_enqueue(sched_list_item, association_data, target_nbr);
 	if (ret) {
 		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
@@ -1264,6 +1415,17 @@ static void dect_phy_mac_client_harq_occasion_worker_locked(struct k_work *work_
 		association_data->harq_occasion_pending = false;
 		client_dlc_wake(association_data);
 		return;
+	} else if (!association_data->maintenance_keep_alive_pending &&
+		   (association_data->paging_keep_alive_pending ||
+		    dect_phy_mac_harq_rx_feedback_pending(ft_long_rd_id) ||
+		    dect_phy_mac_client_ft_buffer_poll_needed(association_data) ||
+		    association_data->reply_poll_count != 0) &&
+		   client_dl_hold(association_data)) {
+		/* Only downlink is waiting: the queues to the children are full */
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q,
+					    &association_data->harq_occasion_work,
+					    K_MSEC(CLIENT_DL_HOLD_STEP_MS));
+		return;
 	} else if (association_data->paging_keep_alive_pending) {
 		ret = dect_phy_mac_client_keep_alive_tx(association_data, "Paged by");
 		if (!ret) {
@@ -1472,6 +1634,10 @@ static void client_liveness_worker(struct k_work *work_item)
 
 /**************************************************************************************************/
 
+static void
+dect_phy_mac_client_harq_tx_continue(struct dect_phy_mac_client_association_data *association_data,
+				     uint8_t process);
+
 static void dect_phy_mac_client_harq_pcc_handle_locked(
 	struct dect_phy_common_op_pcc_rcv_params *params)
 {
@@ -1501,13 +1667,16 @@ static void dect_phy_mac_client_harq_pcc_handle_locked(
 	}
 	ft_long_rd_id = association_data->target_long_rd_id;
 
-	bool owned = false;
+	int process = -1;
 
 	for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
-		owned |= params->pcc_status.handle != 0 &&
-			 params->pcc_status.handle == association_data->harq[p].harq_rx_phy_handle;
+		if (params->pcc_status.handle != 0 &&
+		    params->pcc_status.handle == association_data->harq[p].harq_rx_phy_handle &&
+		    !association_data->harq[p].harq_rx_released) {
+			process = p;
+		}
 	}
-	if (!owned) {
+	if (process < 0) {
 		return;
 	}
 	client_liveness_response(association_data);
@@ -1532,6 +1701,17 @@ static void dect_phy_mac_client_harq_pcc_handle_locked(
 		dect_phy_mac_harq_tx_result_print(
 			ft_long_rd_id, result,
 			dect_phy_mac_harq_tx_feedback_is_valid(&header->feedback));
+		if (result != DECT_PHY_MAC_HARQ_TX_RESULT_NONE &&
+		    header->format != DECT_PHY_HEADER_FORMAT_000) {
+			/* A response without data has no PDC to follow: end the RX of the
+			 * exchange here and release the HARQ process without waiting for the
+			 * completion of the RX, so that the next exchange is planned at once.
+			 * The completion of the cancelled RX only matches the released handle.
+			 */
+			association_data->harq[process].harq_rx_released = true;
+			(void)nrf_modem_dect_phy_cancel(params->pcc_status.handle);
+			dect_phy_mac_client_harq_tx_continue(association_data, process);
+		}
 	}
 }
 
@@ -1574,7 +1754,7 @@ dect_phy_mac_client_harq_tx_continue(struct dect_phy_mac_client_association_data
 	}
 	if (dect_phy_mac_harq_tx_process_state_get(ft_long_rd_id, process) ==
 		    DECT_PHY_MAC_HARQ_TX_STATE_FREE &&
-	    !association_data->harq[process].harq_rx_phy_handle) {
+	    !client_harq_rx_pending(&association_data->harq[process])) {
 		k_work_cancel_delayable(&association_data->harq[process].harq_watchdog_work);
 		association_data->harq[process].harq_tx_phy_handle = 0;
 		dect_phy_mac_client_harq_occasion_check(association_data);
@@ -1832,6 +2012,13 @@ static int dect_phy_mac_client_data_packet_length_get(uint16_t data_len, uint8_t
 					dect_phy_mac_security_overhead(), mcs);
 }
 
+/* DLC service type 1 header of a segment: a complete SDU or the first segment has no offset */
+static uint8_t client_dlc_header_size(uint8_t seg_info)
+{
+	return (seg_info == DECT_PHY_MAC_DLC_SI_MIDDLE_SEGMENT ||
+		seg_info == DECT_PHY_MAC_DLC_SI_LAST_SEGMENT) ? 4 : 2;
+}
+
 static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_params *params,
 					       uint32_t nw_id_24msb, uint8_t nw_id_8lsb,
 					       uint16_t target_short_rd_id,
@@ -1854,8 +2041,18 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 	uint8_t dlc_header_size = params->dlc_serv_1 ?
 		(params->dlc_seg_info == DECT_PHY_MAC_DLC_SI_MIDDLE_SEGMENT ||
 		 params->dlc_seg_info == DECT_PHY_MAC_DLC_SI_LAST_SEGMENT ? 4 : 2) : 1;
+	/* The second SDU of a packed PDU has a mux header (3 bytes) and a DLC header too */
+	uint16_t packed_len = 0;
+
+	if (params->dlc2_data_length) {
+		if (!params->dlc_serv_1 || !params->dlc_data_length) {
+			return -EINVAL;
+		}
+		packed_len = 3 + client_dlc_header_size(params->dlc2_seg_info) +
+			     params->dlc2_data_length;
+	}
 	int packet_length = params->dlc_serv_1 ? client_packet_length_get(
-		DECT_PHY_MAC_PDU_HEADER_SIZE + 3 + dlc_header_size + dlc_payload_len +
+		DECT_PHY_MAC_PDU_HEADER_SIZE + 3 + dlc_header_size + dlc_payload_len + packed_len +
 			dect_phy_mac_security_overhead(), params->mcs) :
 		dect_phy_mac_client_data_packet_length_get(dlc_payload_len, params->mcs);
 
@@ -1924,6 +2121,31 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 	pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux_header1, pdu_ptr);
 	pdu_ptr = dect_phy_mac_pdu_data_sdu_encode(pdu_ptr, &mux_header1, &data_sdu,
 						 (const uint8_t *)params->tx_data_str);
+
+	if (params->dlc2_data_length) {
+		dect_phy_mac_mux_header_t mux_header2 = {
+			.mac_ext = DECT_PHY_MAC_EXT_16BIT_LEN,
+			.ie_type = DECT_PHY_MAC_CLIENT_DATA_FLOW_IE_TYPE,
+			.payload_length = client_dlc_header_size(params->dlc2_seg_info) +
+					  params->dlc2_data_length,
+		};
+		dect_phy_mac_data_sdu_t data_sdu2 = {
+			.data_length = params->dlc2_data_length,
+			.seg_info = params->dlc2_seg_info,
+			.seq_nbr = params->dlc2_sequence,
+			.seg_offset = params->dlc2_offset,
+			.dlc_ie_type = params->dlc2_extension ?
+				DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION :
+				(params->dlc2_routed ?
+					 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING :
+					 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING),
+		};
+
+		pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux_header2, pdu_ptr);
+		pdu_ptr = dect_phy_mac_pdu_data_sdu_encode(
+			pdu_ptr, &mux_header2, &data_sdu2,
+			(const uint8_t *)params->tx_data_str + dlc_payload_len);
+	}
 
 	/* Length so far  */
 	uint16_t encoded_pdu_length = pdu_ptr - *target_ptr + dect_phy_mac_security_overhead();
@@ -2131,25 +2353,32 @@ int dect_phy_mac_client_tx_raw(struct dect_phy_mac_nbr_info_list_item *target_nb
 }
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
-static uint64_t client_harq_exchange_rx_end(uint64_t tx_start, uint8_t slot_count);
+static uint64_t client_harq_exchange_rx_end(const struct dect_phy_mac_nbr_info_list_item *target,
+					    uint64_t tx_start, uint8_t slot_count, bool fb_short);
 
 static bool client_rach_window_pack_enabled(
 	struct dect_phy_mac_client_association_data *association, uint32_t *refill_skipped,
-	uint64_t *chain_last_tx, uint8_t chain_slot_count)
+	uint8_t last_slot_count)
 {
 	return IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ_PIPELINE) && refill_skipped &&
-	       chain_last_tx && chain_slot_count && association &&
-	       client_rach_refill_enabled(association);
+	       last_slot_count && association && client_rach_refill_enabled(association);
 }
 
-static uint64_t client_rach_packed_tx_start(uint64_t prev_tx_start, uint8_t prev_slot_count,
-					    uint8_t slot_count, uint64_t response_room,
-					    uint64_t window_end, uint64_t first_possible_tx)
+static uint64_t client_rach_packed_tx_start(
+	const struct dect_phy_mac_nbr_info_list_item *target, uint64_t prev_tx_start,
+	uint8_t prev_slot_count, bool prev_short, uint8_t slot_count, uint64_t response_room,
+	uint64_t window_end, uint64_t first_possible_tx)
 {
 	uint64_t unit = 2 * NRF_MODEM_DECT_SYMBOL_DURATION;
 	uint64_t duration = slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
-	uint64_t candidate = client_harq_exchange_rx_end(prev_tx_start, prev_slot_count) +
-			     NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	/* The radio reservations of two exchanges keep the transition margin apart: the one
+	 * after the first exchange, and the one before the second.
+	 */
+	uint64_t margin = MAX(dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
+			      dect_phy_ctrl_modem_latency_tx_to_rx_idle_get());
+	uint64_t candidate = client_harq_exchange_rx_end(target, prev_tx_start, prev_slot_count,
+							 prev_short) +
+			     2 * margin + NRF_MODEM_DECT_LBT_PERIOD_MIN;
 
 	if (candidate < first_possible_tx) {
 		candidate += DIV_ROUND_UP(first_possible_tx - candidate, unit) * unit;
@@ -2172,12 +2401,19 @@ static uint64_t client_rach_packed_tx_commit(
 }
 #endif
 
+/* Scheduling delay for the refill of the RA windows, when it is shorter than the configured one:
+ * the refill is planned from the end of an exchange and has to reach the next RA window.
+ */
+#define DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US 3500
+
 static uint64_t client_rach_tx_earliest_start(uint64_t not_before, bool refill)
 {
 	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
 	uint64_t first_possible_tx = dect_app_modem_time_now() +
 		dect_phy_ctrl_modem_latency_for_next_op_get(true) +
-		US_TO_MODEM_TICKS(current_settings->scheduler.scheduling_delay_us);
+		US_TO_MODEM_TICKS(refill ? MIN(current_settings->scheduler.scheduling_delay_us,
+					       DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US) :
+					   current_settings->scheduler.scheduling_delay_us);
 
 	if (refill) {
 		first_possible_tx += NRF_MODEM_DECT_LBT_PERIOD_MIN;
@@ -2192,7 +2428,7 @@ static uint64_t client_rach_tx_earliest_start(uint64_t not_before, bool refill)
 static uint64_t client_rach_tx_time_select(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
 	uint64_t not_before, bool service_probe, uint32_t *refill_skipped, int *error,
-	uint64_t *chain_last_tx, uint8_t chain_slot_count)
+	uint64_t *chain_last_tx, uint8_t chain_slot_count, bool chain_short)
 {
 	uint64_t time_now = dect_app_modem_time_now();
 	uint64_t beacon_received = target_nbr->time_rcvd_mdm_ticks;
@@ -2267,7 +2503,8 @@ static uint64_t client_rach_tx_time_select(
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 		if (chain_last_tx && chain_slot_count && refill_skipped) {
 			uint64_t chain_ready =
-				client_harq_exchange_rx_end(last_tx, chain_slot_count) +
+				client_harq_exchange_rx_end(target_nbr, last_tx, chain_slot_count,
+							    chain_short) +
 				NRF_MODEM_DECT_LBT_PERIOD_MIN;
 
 			if (chain_ready > first_possible_tx) {
@@ -2440,14 +2677,32 @@ static uint64_t client_rach_tx_time_select(
 			uint64_t last_tx = chain_last_tx ? *chain_last_tx
 						      : client_data.last_tx_time_mdm_ticks;
 
+			/* The newest exchange of the association may be newer than the chain. */
+			last_tx = MAX(last_tx, client_data.last_tx_time_mdm_ticks);
+
 			if (refill_skipped && last_tx >= window_start && last_tx < end) {
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+				/* A chained exchange is planned from the end of the previous one. A
+				 * single refill after the previous exchange has completed continues
+				 * from the last exchange of the association.
+				 */
+				uint8_t last_slots = chain_last_tx ? chain_slot_count :
+					(association ? association->rach_chain_slot_count : 0);
+				/* The short response RX of an exchange is known only for the
+				 * exchange of the chain. A later poll or retransmission has the
+				 * full RX.
+				 */
+				uint64_t chain_base = chain_last_tx ? *chain_last_tx :
+					(association ? association->rach_chain_tx_start : 0);
+				bool last_short = last_tx == chain_base &&
+					(chain_last_tx ? chain_short : (association &&
+						association->rach_chain_fb_short));
+
 				if (client_rach_window_pack_enabled(association, refill_skipped,
-								    chain_last_tx,
-								    chain_slot_count)) {
+								    last_slots)) {
 					uint64_t packed = client_rach_packed_tx_start(
-						last_tx, chain_slot_count, slot_count,
-						response_room, end, first_possible_tx);
+						target_nbr, last_tx, last_slots, last_short,
+						slot_count, response_room, end, first_possible_tx);
 
 					if (packed) {
 						return client_rach_packed_tx_commit(association,
@@ -2456,8 +2711,11 @@ static uint64_t client_rach_tx_time_select(
 					}
 				}
 #endif
-				/* Multi-repetition length: skip the full RA window. */
-				window_start = end;
+				/* Skip the RA window that holds the exchange, to the next one. With
+				 * a repetition shorter than the window (subslots) that is the
+				 * window end.
+				 */
+				window_start += MAX(ra_interval_mdm_ticks, length);
 				continue;
 			}
 		}
@@ -2497,7 +2755,8 @@ static uint64_t client_rach_tx_time_select(
 				if (dect_common_settings_mac_device_type_get() ==
 				    DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
 					int ret = dect_phy_mac_client_parent_occasion_check(
-						target_nbr, selected, duration);
+						target_nbr, selected, duration,
+						refill_skipped != NULL);
 
 					if (ret == -EBUSY) {
 						window_start += ra_interval_mdm_ticks;
@@ -2527,7 +2786,7 @@ static uint64_t dect_phy_mac_client_next_rach_tx_time_from(
 	uint64_t not_before, bool service_probe, int *error)
 {
 	return client_rach_tx_time_select(target_nbr, slot_count, not_before, service_probe,
-					  NULL, error, NULL, 0);
+					  NULL, error, NULL, 0, false);
 }
 
 static inline uint64_t dect_phy_mac_client_next_rach_tx_time_get(
@@ -2848,19 +3107,32 @@ static bool client_rach_refill_enabled(
 	const struct dect_phy_mac_client_association_data *association)
 {
 	return association->harq_tx_limit > 1 && association->target_nbr &&
-	       dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT &&
 	       association->target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
 	       association->target_nbr->ra_ie.repetition == 1;
 }
 
-static uint64_t client_harq_exchange_rx_end(uint64_t tx_start, uint8_t slot_count)
+/* A data exchange of the refill listens to the minimum response RX, when more data of the
+ * association is queued behind it and the FT has no data for the PT (buffer status in its last
+ * response). The RA window then holds two exchanges also with a long response window, which the
+ * FT advertises for its data. Without the pipeline, or with data at the FT, the RX covers the
+ * response window.
+ */
+static bool client_rach_fb_short_wanted(struct dect_phy_mac_client_association_data *association)
 {
-	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	return IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ_PIPELINE) &&
+	       client_rach_refill_enabled(association) && association->ft_buffer_status == 0 &&
+	       dect_phy_mac_dlc_tx_queue_sdu_count(&association->dlc_queue) > 0;
+}
+
+static uint64_t client_harq_exchange_rx_end(
+	const struct dect_phy_mac_nbr_info_list_item *target, uint64_t tx_start, uint8_t slot_count,
+	bool fb_short)
+{
 	uint64_t tx_end = tx_start + slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
 	uint64_t rx_start = tx_end + DECT_PHY_MAC_CLIENT_HARQ_RESP_DELAY_SUBSLOTS *
 					    DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 
-	return rx_start + settings->harq.harq_feedback_rx_subslot_count *
+	return rx_start + client_harq_exchange_feedback_subslots(target, fb_short) *
 				     DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 }
 
@@ -2870,6 +3142,7 @@ static void client_rach_exchange_plan_clear(
 	association->rach_plan_count = 0;
 	association->rach_chain_tx_start = 0;
 	association->rach_chain_slot_count = 0;
+	association->rach_chain_fb_short = false;
 }
 
 static int client_rach_exchange_free_process_count(
@@ -2879,7 +3152,7 @@ static int client_rach_exchange_free_process_count(
 
 	for (int i = 0; i < MAX(association->harq_tx_limit, 1); i++) {
 		if (!association->harq[i].harq_tx_phy_handle &&
-		    !association->harq[i].harq_rx_phy_handle &&
+		    !client_harq_rx_pending(&association->harq[i]) &&
 		    dect_phy_mac_harq_tx_process_state_get(association->target_long_rd_id, i) ==
 			    DECT_PHY_MAC_HARQ_TX_STATE_FREE) {
 			count++;
@@ -2895,6 +3168,8 @@ static void client_rach_exchange_plan_rebuild(
 	int plan_slots;
 	uint64_t cursor_not_before = not_before;
 	uint64_t chain = 0;
+	bool chain_short = false;
+	bool fb_short = client_rach_fb_short_wanted(association);
 
 	client_rach_exchange_plan_clear(association);
 	if (!client_rach_refill_enabled(association) || !client_dlc_has_data(association) ||
@@ -2915,18 +3190,22 @@ static void client_rach_exchange_plan_rebuild(
 
 		selected = client_rach_tx_time_select(target, slot_count, cursor_not_before, false,
 						      &skipped, &err, chain_ptr,
-						      chain_ptr ? slot_count : 0);
+						      chain_ptr ? slot_count : 0, chain_short);
 		if (!selected) {
 			break;
 		}
 		association->rach_plan_slots[i].tx_start = selected;
 		association->rach_plan_slots[i].slot_count = slot_count;
+		association->rach_plan_slots[i].fb_short = fb_short;
 		association->rach_plan_slots[i].parent_beacon_time = target->time_rcvd_mdm_ticks;
 		association->rach_plan_count++;
 		if (i + 1 < plan_slots) {
 			chain = selected;
-			cursor_not_before = client_harq_exchange_rx_end(selected, slot_count) +
-					    NRF_MODEM_DECT_LBT_PERIOD_MIN;
+			chain_short = fb_short;
+			cursor_not_before =
+				client_harq_exchange_rx_end(target, selected, slot_count,
+							    fb_short) +
+				NRF_MODEM_DECT_LBT_PERIOD_MIN;
 		}
 	}
 }
@@ -2938,6 +3217,8 @@ static void client_rach_exchange_plan_topup(
 	int plan_slots;
 	uint64_t cursor_not_before = not_before;
 	uint64_t chain = 0;
+	bool chain_short = false;
+	bool fb_short;
 	int start;
 
 	if (!client_rach_refill_enabled(association) || !client_dlc_has_data(association) ||
@@ -2962,12 +3243,16 @@ static void client_rach_exchange_plan_topup(
 			return;
 		}
 		chain = last->tx_start;
-		cursor_not_before = client_harq_exchange_rx_end(last->tx_start, last->slot_count) +
-				    NRF_MODEM_DECT_LBT_PERIOD_MIN;
+		chain_short = last->fb_short;
+		cursor_not_before =
+			client_harq_exchange_rx_end(target, last->tx_start, last->slot_count,
+						    last->fb_short) +
+			NRF_MODEM_DECT_LBT_PERIOD_MIN;
 	} else {
 		client_rach_exchange_plan_rebuild(association, target, slot_count, not_before);
 		return;
 	}
+	fb_short = client_rach_fb_short_wanted(association);
 	for (int i = start; i < plan_slots; i++) {
 		uint32_t skipped = 0;
 		int err = 0;
@@ -2976,16 +3261,19 @@ static void client_rach_exchange_plan_topup(
 
 		selected = client_rach_tx_time_select(target, slot_count, cursor_not_before, false,
 						      &skipped, &err, chain_ptr,
-						      chain_ptr ? slot_count : 0);
+						      chain_ptr ? slot_count : 0, chain_short);
 		if (!selected) {
 			break;
 		}
 		association->rach_plan_slots[i].tx_start = selected;
 		association->rach_plan_slots[i].slot_count = slot_count;
+		association->rach_plan_slots[i].fb_short = fb_short;
 		association->rach_plan_slots[i].parent_beacon_time = target->time_rcvd_mdm_ticks;
 		association->rach_plan_count++;
 		chain = selected;
-		cursor_not_before = client_harq_exchange_rx_end(selected, slot_count) +
+		chain_short = fb_short;
+		cursor_not_before = client_harq_exchange_rx_end(target, selected, slot_count,
+								fb_short) +
 				    NRF_MODEM_DECT_LBT_PERIOD_MIN;
 	}
 }
@@ -2993,7 +3281,7 @@ static void client_rach_exchange_plan_topup(
 static bool client_rach_exchange_plan_take(
 	struct dect_phy_mac_client_association_data *association,
 	struct dect_phy_mac_nbr_info_list_item *target, uint8_t slot_count,
-	uint64_t not_before, uint64_t *tx_start_out)
+	uint64_t not_before, uint64_t *tx_start_out, bool *fb_short_out)
 {
 	uint64_t earliest_start;
 
@@ -3038,6 +3326,7 @@ static bool client_rach_exchange_plan_take(
 				(association->rach_plan_count - 1));
 		association->rach_plan_count--;
 		*tx_start_out = head.tx_start;
+		*fb_short_out = head.fb_short;
 		association->rach_refill.plan_used++;
 		return true;
 	}
@@ -3128,13 +3417,32 @@ prepare:
 		dect_phy_mac_sdu_t *sdu =
 			CONTAINER_OF(sys_dlist_get(&list), dect_phy_mac_sdu_t, dnode);
 		dect_phy_mac_data_sdu_t *data = &sdu->message.data_sdu;
+		dect_phy_mac_sdu_t *sdu2 = NULL;
+		dect_phy_mac_data_sdu_t *data2 = NULL;
+
+		if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_PT_DLC_PACKING) &&
+		    capacity - ret >= CLIENT_DLC_PACK_MIN_BYTES) {
+			sys_dlist_t list2 = SYS_DLIST_STATIC_INIT(&list2);
+
+			/* The remainder of this SDU and the start of the next one share the PDU */
+			if (dect_phy_mac_dlc_tx_fragment(&association->dlc_queue,
+							 DECT_PHY_MAC_CLIENT_DATA_FLOW_IE_TYPE,
+							 capacity - ret, &list2) > 0) {
+				sdu2 = CONTAINER_OF(sys_dlist_get(&list2), dect_phy_mac_sdu_t,
+						    dnode);
+				data2 = &sdu2->message.data_sdu;
+			}
+		}
 		size_t params_size = offsetof(struct dect_phy_mac_rach_tx_params, tx_data_str) +
-				     data->data_length;
+				     data->data_length + (data2 ? data2->data_length : 0);
 		struct dect_phy_mac_rach_tx_params *params =
 			dect_phy_mac_mem_calloc(1, params_size);
 
 		if (!params) {
 			dect_phy_mac_mem_free(sdu);
+			if (sdu2) {
+				dect_phy_mac_mem_free(sdu2);
+			}
 			association->dlc_admit.fragment_mem++;
 			ret = -ENOMEM;
 			goto failed;
@@ -3153,6 +3461,20 @@ prepare:
 		params->dlc_sequence = data->seq_nbr;
 		params->dlc_offset = data->seg_offset;
 		memcpy(params->tx_data_str, data->data, data->data_length);
+		if (data2) {
+			params->dlc2_data_length = data2->data_length;
+			params->dlc2_routed = data2->dlc_ie_type ==
+				DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING;
+			params->dlc2_extension = data2->dlc_ie_type ==
+				DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION;
+			params->dlc2_seg_info = data2->seg_info;
+			params->dlc2_sequence = data2->seq_nbr;
+			params->dlc2_offset = data2->seg_offset;
+			memcpy(params->tx_data_str + data->data_length, data2->data,
+			       data2->data_length);
+			association->dlc_packed++;
+			dect_phy_mac_mem_free(sdu2);
+		}
 		dect_phy_mac_mem_free(sdu);
 		association->dlc_pending = params;
 	}
@@ -3170,6 +3492,16 @@ prepare:
 		goto exit;
 	}
 #endif
+	int64_t fc_remaining = client_fc_hold_remaining(association);
+
+	if (fc_remaining) {
+		/* The FT reported memory full: the data waits in the queue. The queue fills up
+		 * and the sender is stopped there, instead of the data being lost in the FT.
+		 */
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->dlc_work,
+					    K_MSEC(fc_remaining));
+		goto exit;
+	}
 	ret = dect_phy_mac_client_rach_tx_send(association->target_nbr, association->dlc_pending);
 	if (ret) {
 		goto failed;
@@ -3406,7 +3738,7 @@ static int client_parent_data_tx(uint32_t id, const uint8_t *data, uint16_t leng
 			ret = capacity;
 		} else if (refill || length + DECT_PHY_MAC_DLC_SINGLE_SDU_OVERHEAD > capacity ||
 			   length > sizeof(params.tx_data_str) ||
-			   association->dlc_pending ||
+			   association->dlc_pending || client_fc_hold_remaining(association) ||
 			   dect_phy_mac_dlc_tx_queue_sdu_count(&association->dlc_queue)) {
 			association->tx_mcs = params.mcs;
 			association->tx_power_dbm = params.tx_power_dbm;
@@ -3573,6 +3905,9 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 
 	uint64_t earliest = 0;
 	uint32_t *refill_skipped = NULL;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+	bool fb_short = false;
+#endif
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	earliest = client_harq_radio_available();
@@ -3586,13 +3921,14 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	if (harq_used && association_data != NULL && params == association_data->dlc_pending &&
 	    client_rach_exchange_plan_take(association_data, target_nbr, slot_count, earliest,
-					   &ra_start_mdm_ticks)) {
+					   &ra_start_mdm_ticks, &fb_short)) {
 		ret = 0;
 	} else
 #endif
 	{
 		uint64_t *chain_ptr = NULL;
 		uint8_t chain_slots = 0;
+		bool chain_short = false;
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 		if (harq_used && association_data != NULL &&
@@ -3600,11 +3936,16 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 		    association_data->rach_chain_slot_count) {
 			chain_ptr = &association_data->rach_chain_tx_start;
 			chain_slots = association_data->rach_chain_slot_count;
+			chain_short = association_data->rach_chain_fb_short;
+		}
+		if (harq_used && association_data != NULL &&
+		    params == association_data->dlc_pending) {
+			fb_short = client_rach_fb_short_wanted(association_data);
 		}
 #endif
 		ra_start_mdm_ticks = client_rach_tx_time_select(target_nbr, slot_count, earliest,
 							      false, refill_skipped, &ret,
-							      chain_ptr, chain_slots);
+							      chain_ptr, chain_slots, chain_short);
 	}
 	if (ra_start_mdm_ticks == 0) {
 		if (ret != -EAGAIN) {
@@ -3652,6 +3993,7 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 	ret = 0;
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	if (harq_used) {
+		association_data->harq[harq_process].harq_fb_short = fb_short;
 		ret = dect_phy_mac_client_harq_tx_enqueue(sched_list_item,
 			dect_phy_mac_client_association_data_get(params->target_long_rd_id),
 			target_nbr);
@@ -3705,6 +4047,7 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 	if (harq_used && association_data != NULL && client_rach_refill_enabled(association_data)) {
 		association_data->rach_chain_tx_start = ra_start_mdm_ticks;
 		association_data->rach_chain_slot_count = slot_count;
+		association_data->rach_chain_fb_short = fb_short;
 	}
 	if (harq_used && association_data != NULL && params == association_data->dlc_pending &&
 	    client_rach_refill_enabled(association_data)) {
@@ -4153,6 +4496,11 @@ static void dect_phy_mac_client_association_data_init(void)
 				     dect_phy_mac_client_associate_resp_timeout_worker);
 		dect_phy_mac_dlc_tx_queue_init(&association_data->dlc_queue);
 		memset(&association_data->dlc_admit, 0, sizeof(association_data->dlc_admit));
+		association_data->dlc_packed = 0;
+		association_data->fc_hold_until_ms = 0;
+		association_data->fc_holds = 0;
+		association_data->dl_hold_active = false;
+		association_data->dl_holds = 0;
 		association_data->dlc_pending = NULL;
 		association_data->dlc_generation++;
 		association_data->dlc_retries = 0;
@@ -5405,6 +5753,14 @@ static int dect_phy_mac_client_paging_handle_locked(uint32_t ft_long_rd_id)
 					    &association_data->harq_occasion_work, K_NO_WAIT);
 		return 0;
 	}
+	if (client_dl_hold(association_data)) {
+		/* The queues to the children are full: the occasion worker answers later */
+		association_data->harq_occasion_pending = true;
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q,
+					    &association_data->harq_occasion_work,
+					    K_MSEC(CLIENT_DL_HOLD_STEP_MS));
+		return 0;
+	}
 #endif
 	ret = dect_phy_mac_client_keep_alive_tx(association_data, "Paged by");
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
@@ -5524,6 +5880,7 @@ static int dect_phy_mac_client_keep_alive_tx(
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	if (harq_used) {
+		association_data->harq[harq_process].harq_fb_short = false;
 		ret = dect_phy_mac_client_harq_tx_enqueue(sched_list_item, association_data,
 							target_nbr);
 	} else {
@@ -5673,6 +6030,11 @@ static void dect_phy_mac_client_status_print_locked(dect_phy_mac_print_fn print,
 				      association->dlc_admit.sched_busy,
 				      association->dlc_admit.radio_reserve,
 				      association->dlc_admit.rach_slot);
+				print(context, "    DLC packing: %u PDUs with two SDUs",
+				      association->dlc_packed);
+				print(context, "    Flow control: %u holds (FT memory full), "
+				      "%u downlink holds (child queues full)",
+				      association->fc_holds, association->dl_holds);
 			}
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 			if (associated) {
@@ -5733,6 +6095,69 @@ bool dect_phy_mac_client_associated_by_target_short_rd_id(uint16_t target_short_
 	result = dect_phy_mac_client_associated_by_target_short_rd_id_locked(target_short_rd_id);
 	k_mutex_unlock(&client_lock);
 	return result;
+}
+
+/* Called from the HARQ response encoding of the radio callbacks, so it must not wait for the
+ * client lock. The state and the queue counters are read without it: the DLC queue functions
+ * are safe in any context and a stale value only moves the decision by one response.
+ */
+uint8_t dect_phy_mac_client_parent_queue_fill_percent(void)
+{
+	uint32_t fill = 0;
+
+	for (int i = 0; i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+		uint32_t sdus, bytes;
+
+		if (association->state != DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED) {
+			continue;
+		}
+		sdus = dect_phy_mac_dlc_tx_queue_sdu_count(&association->dlc_queue) * 100U /
+		       CONFIG_DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_SDUS;
+		bytes = dect_phy_mac_dlc_tx_queue_byte_count(&association->dlc_queue) * 100U /
+			CONFIG_DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_BYTES;
+		fill = MAX(fill, MAX(sdus, bytes));
+	}
+	return MIN(fill, 100U);
+}
+
+void dect_phy_mac_client_radio_status_rx(uint16_t short_rd_id,
+					 const dect_phy_mac_radio_device_status_ie_t *status)
+{
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL)) {
+		return;
+	}
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+
+		if (association->state != DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED ||
+		    association->target_nbr->short_rd_id != short_rd_id) {
+			continue;
+		}
+		if (status->status == DECT_PHY_MAC_RADIO_DEVICE_STATUS_MEMORY_FULL) {
+			uint32_t ms = dect_phy_mac_pdu_radio_device_status_duration_ms(
+				status->duration);
+
+			/* Clause 6.4.3.13: with an unknown duration the PT waits for the
+			 * normal status. Hold for a bounded time in that case.
+			 */
+			ms = ms ? ms : 1000;
+			if (!client_fc_hold_remaining(association)) {
+				association->fc_holds++;
+			}
+			association->fc_hold_until_ms = k_uptime_get() + ms;
+		} else {
+			association->fc_hold_until_ms = 0;
+			if (client_dlc_has_data(association)) {
+				client_dlc_wake(association);
+			}
+		}
+		break;
+	}
+	k_mutex_unlock(&client_lock);
 }
 
 void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *context)

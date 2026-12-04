@@ -86,7 +86,8 @@ config DECT_PHY_MAC_SAMPLE_STATS
 	help
 	  Count failed radio operations by kind and operation, frames that fail
 	  the CRC check by transmitter, scheduler delays and overlaps, PDUs that
-	  the security layer holds back, and discarded HARQ data. The counters
+	  the security layer holds back, discarded HARQ data, and the radio time
+	  that the scheduler reserved by operation class. The counters
 	  are printed by "dect mac status" and "dect mac stats", and "dect mac
 	  stats reset" clears them. Repeated warnings of one kind are logged at
 	  most once in two seconds, and the next logged warning tells how many
@@ -189,6 +190,15 @@ config DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_SHARE_PERCENT
 	  that is free between those windows. The rest stays free for the relay's own upstream
 	  traffic to the parent. The configured RACH fill percentage still applies as an upper
 	  limit.
+
+config DECT_PHY_MAC_SAMPLE_RELAY_CLUSTER_FOLLOW
+	bool "PT-FT relay cluster follows the parent clock drift"
+	default y
+	help
+	  The beacon time of the parent is measured on the clock of the relay, so it drifts
+	  against the own cluster of the relay by the crystal difference of the two devices.
+	  With this option the own cluster moves in steps of at most 25 us to keep its place
+	  between the parent tracking windows. Without it the cluster stays where it started.
 
 config DECT_PHY_MAC_SAMPLE_PT_MAX_BEACON_RX_FAILURES
 	int "Parent beacon loss threshold"
@@ -423,6 +433,59 @@ config DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_SDUS
 	int "Maximum queued TX SDUs per peer"
 	range 1 64
 	default 16
+
+config DECT_PHY_MAC_SAMPLE_PT_DLC_PACKING
+	bool "Pack two DLC SDUs or segments into one uplink PDU"
+	default y
+	help
+	  The DLC of a PT or PT-FT puts the remainder of an SDU and the start of the next queued
+	  SDU into one MAC PDU, instead of one PDU for each. A 1220-byte SDU uses two PDUs of up to
+	  700 bytes, so without packing the second one is only about 75% full. The receiver handles
+	  several data IEs in one PDU, as it does for the downlink of an FT.
+
+config DECT_PHY_MAC_SAMPLE_FLOW_CONTROL
+	bool "MAC flow control with the Radio Device Status IE"
+	default y
+	help
+	  A PT-FT relay reports a full uplink queue to its child with the Radio Device Status IE
+	  (memory full, ETSI TS 103 636-4 V2.2.1 clause 6.4.3.13), and a PT stops sending new
+	  MAC PDUs to an FT for the duration of that IE. Without it a relay acknowledges data
+	  of its child and then drops it when the queue to its own parent is full.
+
+config DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HIGH_PERCENT
+	int "Queue fill that starts the flow control"
+	range 10 90
+	default 50
+	depends on DECT_PHY_MAC_SAMPLE_FLOW_CONTROL
+	help
+	  Percentage of the DLC queue to the parent (SDUs or bytes) at which the relay tells its
+	  children to stop. The rest of the queue takes the PDUs that are already on their way.
+
+config DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_DL_HOLD_MS
+	int "Time that a relay holds its downlink polls while its children are full"
+	range 0 2000
+	default 0
+	depends on DECT_PHY_MAC_SAMPLE_FLOW_CONTROL
+	help
+	  The standard has no Memory Full status from a PT to an FT. A relay (PT-FT) therefore
+	  delays the Keep Alives that answer paging, carry HARQ feedback or poll for data, for at
+	  most this time at once, while the DLC queue to one of its children is at or above
+	  DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HIGH_PERCENT. The parent then sends less data in
+	  downlink, because its HARQ process waits for the feedback. After the time the relay
+	  sends one Keep Alive and holds again if the queue is still high. Association
+	  maintenance Keep Alives are not held. 0 disables the hold. The hold is off by default:
+	  on the test bed it reduced the downlink through a relay by 25% (see DESIGN_mac.rst)
+	  and only moved the loss from the relay to the FT.
+
+config DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HOLD_MS
+	int "Time that the relay asks a child to hold"
+	range 50 4000
+	default 100
+	depends on DECT_PHY_MAC_SAMPLE_FLOW_CONTROL
+	help
+	  Duration of the memory full status in a response. It is rounded up to a duration of
+	  Table 6.4.3.13-1. The child sends again when the time has passed, so a longer time
+	  gives the relay more time to empty its queue but lowers the rate of the child.
 
 config DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_BYTES
 	int "Maximum queued TX bytes per peer"

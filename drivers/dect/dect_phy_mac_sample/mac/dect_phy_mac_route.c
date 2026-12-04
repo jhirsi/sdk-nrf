@@ -488,6 +488,36 @@ static bool route_ids_contain(const uint32_t *ids, int count, uint32_t id)
 	return false;
 }
 
+static struct dect_phy_mac_route_stats route_stats;
+
+void dect_phy_mac_route_stats_get(struct dect_phy_mac_route_stats *out)
+{
+	*out = route_stats;
+}
+
+void dect_phy_mac_route_flow_control_sent(void)
+{
+	route_stats.flow_control_sent++;
+}
+
+/* The MAC heap holds the DLC queues, so a nearly full heap also stops the children. */
+#define ROUTE_HEAP_CONGESTED_PERCENT 85U
+
+bool dect_phy_mac_route_upstream_congested(void)
+{
+	struct dect_phy_mac_mem_stats mem;
+
+	if (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL)) {
+		return false;
+	}
+	if (dect_phy_mac_client_parent_queue_fill_percent() >=
+	    CONFIG_DECT_PHY_MAC_SAMPLE_FLOW_CONTROL_HIGH_PERCENT) {
+		return true;
+	}
+	dect_phy_mac_mem_stats_get(&mem);
+	return mem.usage_valid && mem.allocated * 100U >= mem.size * ROUTE_HEAP_CONGESTED_PERCENT;
+}
+
 static int route_next_hop_tx(uint32_t peer, bool parent, bool routed, uint32_t ingress,
 			     const struct dect_phy_mac_route_header *header,
 			     const uint8_t *data, uint16_t length)
@@ -521,8 +551,33 @@ static int route_next_hop_tx(uint32_t peer, bool parent, bool routed, uint32_t i
 							settings->tx.power_dbm);
 	}
 
+	if (ingress) {
+		/* An SDU of another RD that this RD relays: the MAC has acknowledged it already */
+		if (!ret) {
+			route_stats.forwarded++;
+		} else if (ret == -ENOBUFS) {
+			route_stats.dropped_queue_full++;
+		} else if (ret == -ENOMEM) {
+			route_stats.dropped_memory++;
+		} else {
+			route_stats.dropped_other++;
+		}
+	}
 	if (ret) {
-		dect_mac_error("Routed data to next hop %u failed: %d", peer, ret);
+		/* A full queue makes a network stack sender retry every few milliseconds, so
+		 * print the first failure of each second with the count of the others.
+		 */
+		static uint32_t failures;
+		static int64_t failure_logged;
+		int64_t now = k_uptime_get();
+
+		failures++;
+		if (now - failure_logged >= MSEC_PER_SEC || !failure_logged) {
+			dect_mac_error("Routed data to next hop %u failed: %d (%u failures)", peer,
+				       ret, failures);
+			failures = 0;
+			failure_logged = now;
+		}
 	} else if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_VERBOSE_LOGS)) {
 		dect_mac_print("Routed SDU from %u to %u: type %u, %u bytes, "
 			       "queued to next hop %u (ingress %u)%s",

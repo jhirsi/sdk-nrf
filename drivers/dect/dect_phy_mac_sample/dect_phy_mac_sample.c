@@ -1295,6 +1295,39 @@ static uint32_t relay_source_get(struct net_pkt *pkt)
 	return dect_phy_mac_ft_assoc_pt_is_associated(source) ? source : 0;
 }
 
+/* A full TX queue or MAC heap is a short overload of the radio. The sender is a network stack
+ * thread, so it waits for room, which lets the TX packet pools of the stack fill and the
+ * application feel the radio limit. MAC threads must not wait and get the error at once.
+ */
+extern struct k_work_q dect_phy_ctrl_work_q;
+
+#define L2_TX_WAIT_COUNT 40U
+#define L2_TX_WAIT_MS 5U
+
+static struct {
+	uint32_t waits;
+	uint32_t giveups;
+	uint32_t max_wait_ms;
+} l2_tx_stats;
+
+void dect_phy_mac_sample_l2_tx_stats_get(struct dect_phy_mac_sample_l2_tx_stats *out)
+{
+	struct net_buf_pool *tx_data = NULL;
+
+	out->waits = l2_tx_stats.waits;
+	out->giveups = l2_tx_stats.giveups;
+	out->max_wait_ms = l2_tx_stats.max_wait_ms;
+	net_pkt_get_info(NULL, NULL, NULL, &tx_data);
+	out->tx_bufs_total = tx_data ? tx_data->buf_count : 0;
+#if defined(CONFIG_NET_BUF_POOL_USAGE)
+	out->tx_bufs_free = tx_data ? net_buf_get_available(tx_data) : 0;
+	out->tx_bufs_max_used = tx_data ? net_buf_get_max_used(tx_data) : 0;
+#else
+	out->tx_bufs_free = out->tx_bufs_total;
+	out->tx_bufs_max_used = 0;
+#endif
+}
+
 static int send(const struct device *dev, struct net_pkt *pkt)
 {
 	uint8_t *buf;
@@ -1304,6 +1337,7 @@ static int send(const struct device *dev, struct net_pkt *pkt)
 	size_t length;
 	int ret;
 	bool direct_parent;
+	uint32_t attempt = 0U;
 
 	ARG_UNUSED(dev);
 	if (!pkt) {
@@ -1319,6 +1353,7 @@ static int send(const struct device *dev, struct net_pkt *pkt)
 	}
 	source = relay_source_get(pkt);
 
+again:
 	k_mutex_lock(&driver_lock, K_FOREVER);
 	/* With CONFIG_DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER only a parent without Mesh
 	 * support gets data without a routing header. A Mesh parent gets the routing header of
@@ -1368,6 +1403,20 @@ static int send(const struct device *dev, struct net_pkt *pkt)
 exit:
 	dect_phy_mac_mem_free(buf);
 	k_mutex_unlock(&driver_lock);
+	if ((ret == -ENOBUFS || ret == -ENOMEM) && !k_is_in_isr() &&
+	    k_current_get() != k_work_queue_thread_get(&dect_phy_ctrl_work_q)) {
+		if (attempt == 0U) {
+			l2_tx_stats.waits++;
+		}
+		if (attempt < L2_TX_WAIT_COUNT) {
+			attempt++;
+			k_sleep(K_MSEC(L2_TX_WAIT_MS));
+			l2_tx_stats.max_wait_ms = MAX(l2_tx_stats.max_wait_ms,
+						      attempt * L2_TX_WAIT_MS);
+			goto again;
+		}
+		l2_tx_stats.giveups++;
+	}
 	return ret;
 }
 

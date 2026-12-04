@@ -717,6 +717,28 @@ uint32_t dect_phy_mac_ft_assoc_tx_buffered_bytes_get(uint32_t long_rd_id)
 }
 #endif
 
+uint8_t dect_phy_mac_ft_assoc_tx_queue_fill_percent(void)
+{
+	uint32_t fill = 0;
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+
+	for (int i = 0; i < DECT_PHY_MAC_FT_ASSOC_MAX_PTS; i++) {
+		struct dect_phy_mac_ft_assoc_pt *pt = &ft_assoc_data.pts[i];
+		uint32_t sdus, bytes;
+
+		if (!pt->in_use || pt->releasing) {
+			continue;
+		}
+		sdus = dect_phy_mac_dlc_tx_queue_sdu_count(&pt->tx_queue) * 100U /
+		       CONFIG_DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_SDUS;
+		bytes = dect_phy_mac_dlc_tx_queue_byte_count(&pt->tx_queue) * 100U /
+			CONFIG_DECT_PHY_MAC_SAMPLE_DLC_TX_QUEUE_MAX_BYTES;
+		fill = MAX(fill, MAX(sdus, bytes));
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	return MIN(fill, 100U);
+}
+
 void dect_phy_mac_ft_assoc_paging_reset(uint32_t long_rd_id)
 {
 	struct dect_phy_mac_ft_assoc_pt *pt;

@@ -31,6 +31,17 @@ uint16_t dect_common_utils_get_next_channel_in_band_range(uint16_t band_nbr,
 							  bool use_harmonize_std);
 uint16_t dect_common_utils_channel_count_on_band(uint16_t band_nbr, bool use_harmonize_std);
 
+/* Distance in channel numbers to the next carrier in band #1 */
+#define DECT_COMMON_UTILS_CHANNEL_GUARD_STEP 2
+
+/* Adds the channels next to each centre, one carrier below and above, to the list. Only band #1
+ * has guard channels, so the list is unchanged on other bands. A channel that is not on the band
+ * or is in the list already is skipped. Returns the new count of the list, which holds max
+ * entries at most.
+ */
+int dect_common_utils_channel_guards_add(uint16_t band_nbr, const uint16_t *centres,
+					 int centre_count, uint16_t *list, int count, int max);
+
 void dect_common_utils_fill_with_repeating_pattern(void *out, size_t outsize);
 
 /******************************************************************************/

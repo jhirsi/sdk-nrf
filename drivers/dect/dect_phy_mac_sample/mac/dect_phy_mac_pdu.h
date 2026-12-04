@@ -176,6 +176,7 @@ typedef enum {
 	DECT_PHY_MAC_MESSAGE_KEEP_ALIVE_IE,
 	DECT_PHY_MAC_MESSAGE_RD_CAPABILITY_IE,
 	DECT_PHY_MAC_MESSAGE_ASSOCIATION_CONTROL_IE,
+	DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE,
 	DECT_PHY_MAC_MESSAGE_ESCAPE,
 
 	DECT_PHY_MAC_MESSAGE_PADDING,
@@ -322,6 +323,23 @@ typedef struct {
 	uint8_t dl_data_reception;
 	uint8_t ul_period;
 } dect_phy_mac_association_control_ie_t;
+
+/* ETSI TS 103 636-4 V2.2.1, clause 6.4.3.13: Radio Device Status IE. An RD in FT mode reports
+ * memory full or the return to normal operation. One byte, Figure 6.4.3.13-1: bit 0 (the most
+ * significant bit) reserved, bit 1 Association, bits 2 and 3 Status flag, bits 4 to 7 Duration.
+ * As byte values the Status flag is in bits 5 and 4 and the Duration in bits 3 to 0, as the modem
+ * MAC encodes it. The Association bit (0x40, a PT shall initiate (re-)association, clause 5.8.3)
+ * is not supported here: it is written as 0 and ignored on reception.
+ */
+#define DECT_PHY_MAC_RADIO_DEVICE_STATUS_IE_LEN 1
+#define DECT_PHY_MAC_RADIO_DEVICE_STATUS_MEMORY_FULL 1
+#define DECT_PHY_MAC_RADIO_DEVICE_STATUS_NORMAL 2
+/* Duration code 11 is "unknown", the rest is reserved */
+#define DECT_PHY_MAC_RADIO_DEVICE_STATUS_DURATION_UNKNOWN 11
+typedef struct {
+	uint8_t status;
+	uint8_t duration;
+} dect_phy_mac_radio_device_status_ie_t;
 
 #define DECT_PHY_MAC_ASSOCIATION_REQ_MIN_LEN (4)
 typedef struct {
@@ -560,6 +578,7 @@ typedef union {
 	dect_phy_mac_broadcast_ind_ie_t broadcast_ind;
 	dect_phy_mac_rd_capability_ie_t rd_capability;
 	dect_phy_mac_association_control_ie_t association_control;
+	dect_phy_mac_radio_device_status_ie_t radio_status;
 	dect_phy_mac_association_req_t association_req;
 	dect_phy_mac_association_resp_t association_resp;
 	dect_phy_mac_association_rel_t association_rel;
@@ -588,6 +607,7 @@ typedef union {
 	dect_phy_mac_broadcast_ind_ie_t broadcast_ind;
 	dect_phy_mac_rd_capability_ie_t rd_capability;
 	dect_phy_mac_association_control_ie_t association_control;
+	dect_phy_mac_radio_device_status_ie_t radio_status;
 	dect_phy_mac_association_req_t association_req;
 	dect_phy_mac_association_resp_t association_resp;
 	dect_phy_mac_association_rel_t association_rel;
@@ -660,6 +680,18 @@ dect_phy_mac_pdu_sdu_association_resp_encode(const dect_phy_mac_association_resp
  */
 uint8_t *dect_phy_mac_pdu_association_control_ie_encode(
 	const dect_phy_mac_association_control_ie_t *ie_in, uint8_t *target_ptr);
+uint8_t *dect_phy_mac_pdu_radio_device_status_ie_encode(
+	const dect_phy_mac_radio_device_status_ie_t *ie_in, uint8_t *target_ptr);
+/* Returns false for a reserved status flag or duration code */
+bool dect_phy_mac_pdu_radio_device_status_ie_decode(const uint8_t *payload_ptr,
+						    uint32_t payload_len,
+						    dect_phy_mac_radio_device_status_ie_t *ie_out);
+/* Duration code of Table 6.4.3.13-1 for at least the given time in milliseconds (the code for
+ * the largest duration when it is longer), and the duration of a code in milliseconds
+ * (0 for unknown).
+ */
+uint8_t dect_phy_mac_pdu_radio_device_status_duration_code(uint32_t ms);
+uint32_t dect_phy_mac_pdu_radio_device_status_duration_ms(uint8_t code);
 /* Returns false for a reserved ULPeriod or DLdataReception value */
 bool dect_phy_mac_pdu_association_control_ie_decode(const uint8_t *payload_ptr,
 						    uint32_t payload_len,

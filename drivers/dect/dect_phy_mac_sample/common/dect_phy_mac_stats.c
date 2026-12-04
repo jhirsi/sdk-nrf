@@ -61,6 +61,13 @@ static const char *const sec_gate_names[DECT_PHY_MAC_STATS_SEC_GATE_COUNT] = {
 	[DECT_PHY_MAC_STATS_SEC_GATE_WINDOW] = "HARQ PDU in flight is outside the replay window",
 };
 
+static const char *const sched_deferral_names[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT] = {
+	[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_NONE] = "no reason",
+	[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_OP_LIMIT] = "the operation limit",
+	[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_POOL] = "an empty in-flight pool",
+	[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_FLOW_CONTROL] = "flow control",
+};
+
 static atomic_t op_failures[DECT_PHY_MAC_STATS_OP_COUNT][DECT_PHY_MAC_STATS_FAIL_COUNT];
 static atomic_t counters[DECT_PHY_MAC_STATS_COUNTER_COUNT];
 static atomic_t sec_gates[DECT_PHY_MAC_STATS_SEC_GATE_COUNT];
@@ -71,7 +78,14 @@ static struct k_spinlock stats_lock;
 static struct stats_crc_peer crc_peers[STATS_CRC_PEER_COUNT];
 static uint32_t crc_unknown;
 static uint32_t sched_late_max_us;
+static struct dect_phy_mac_stats_sched_context sched_late_context;
+static uint32_t sched_span_max_us[DECT_PHY_MAC_STATS_SCHED_SPAN_COUNT];
+static uint32_t sched_deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT];
 static struct stats_log_limit log_limits[DECT_PHY_MAC_STATS_LOG_COUNT];
+/* Radio time reserved by the scheduler, by operation class, since boot or the latest reset */
+static uint64_t airtime_ticks[DECT_PHY_MAC_STATS_OP_COUNT];
+static uint32_t airtime_ops[DECT_PHY_MAC_STATS_OP_COUNT];
+static int64_t airtime_start_ms;
 
 enum dect_phy_mac_stats_op_class dect_phy_mac_stats_op_class_get(uint32_t handle)
 {
@@ -180,11 +194,52 @@ uint32_t dect_phy_mac_stats_op_failures_get(enum dect_phy_mac_stats_op_class op_
 	return (uint32_t)atomic_get(&op_failures[op_class][failure]);
 }
 
-void dect_phy_mac_stats_sched_late(uint32_t late_us)
+void dect_phy_mac_stats_airtime(uint32_t handle, uint64_t duration_ticks)
+{
+	enum dect_phy_mac_stats_op_class op_class = dect_phy_mac_stats_op_class_get(handle);
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+	airtime_ticks[op_class] += duration_ticks;
+	airtime_ops[op_class]++;
+	k_spin_unlock(&stats_lock, key);
+}
+
+void dect_phy_mac_stats_sched_late(uint32_t late_us,
+				   const struct dect_phy_mac_stats_sched_context *context)
 {
 	k_spinlock_key_t key = k_spin_lock(&stats_lock);
 
-	sched_late_max_us = MAX(sched_late_max_us, late_us);
+	if (late_us > sched_late_max_us) {
+		sched_late_max_us = late_us;
+		if (context) {
+			sched_late_context = *context;
+		}
+	}
+	k_spin_unlock(&stats_lock, key);
+}
+
+void dect_phy_mac_stats_sched_span(enum dect_phy_mac_stats_sched_span span, uint32_t us)
+{
+	k_spinlock_key_t key;
+
+	if (span >= DECT_PHY_MAC_STATS_SCHED_SPAN_COUNT) {
+		return;
+	}
+	key = k_spin_lock(&stats_lock);
+	sched_span_max_us[span] = MAX(sched_span_max_us[span], us);
+	k_spin_unlock(&stats_lock, key);
+}
+
+void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral reason)
+{
+	k_spinlock_key_t key;
+
+	if (reason <= DECT_PHY_MAC_STATS_SCHED_DEFERRAL_NONE ||
+	    reason >= DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT) {
+		return;
+	}
+	key = k_spin_lock(&stats_lock);
+	sched_deferrals[reason]++;
 	k_spin_unlock(&stats_lock, key);
 }
 
@@ -284,6 +339,12 @@ void dect_phy_mac_stats_reset(void)
 	memset(log_limits, 0, sizeof(log_limits));
 	crc_unknown = 0;
 	sched_late_max_us = 0;
+	memset(&sched_late_context, 0, sizeof(sched_late_context));
+	memset(sched_span_max_us, 0, sizeof(sched_span_max_us));
+	memset(sched_deferrals, 0, sizeof(sched_deferrals));
+	memset(airtime_ticks, 0, sizeof(airtime_ticks));
+	memset(airtime_ops, 0, sizeof(airtime_ops));
+	airtime_start_ms = k_uptime_get();
 	k_spin_unlock(&stats_lock, key);
 }
 
@@ -308,6 +369,51 @@ static void stats_op_class_print(dect_phy_mac_print_fn print, const void *contex
 	}
 }
 
+/* Radio time that the scheduler reserved, by operation class, in milliseconds and in percent of
+ * the time since boot or the reset. The time of a TX includes its HARQ feedback or response
+ * window. The rest is time that nothing reserved.
+ */
+static void stats_airtime_print(dect_phy_mac_print_fn print, const void *context)
+{
+	uint64_t ticks[DECT_PHY_MAC_STATS_OP_COUNT];
+	uint32_t ops[DECT_PHY_MAC_STATS_OP_COUNT];
+	uint64_t total_ticks = 0;
+	int64_t elapsed_ms;
+	uint64_t elapsed_x10;
+	uint64_t ms_x10;
+	uint32_t pct_x10;
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+	memcpy(ticks, airtime_ticks, sizeof(ticks));
+	memcpy(ops, airtime_ops, sizeof(ops));
+	elapsed_ms = k_uptime_get() - airtime_start_ms;
+	k_spin_unlock(&stats_lock, key);
+
+	for (int c = 0; c < DECT_PHY_MAC_STATS_OP_COUNT; c++) {
+		total_ticks += ticks[c];
+	}
+	if (!total_ticks || elapsed_ms <= 0) {
+		return;
+	}
+	elapsed_x10 = (uint64_t)elapsed_ms * 10U;
+	print(context, "  Radio time reserved by the scheduler in %u.%03u s:",
+	      (uint32_t)(elapsed_ms / 1000), (uint32_t)(elapsed_ms % 1000));
+	for (int c = 0; c < DECT_PHY_MAC_STATS_OP_COUNT; c++) {
+		if (!ops[c]) {
+			continue;
+		}
+		ms_x10 = ticks[c] * 10U / NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ;
+		pct_x10 = (uint32_t)(ms_x10 * 1000U / elapsed_x10);
+		print(context, "    %s: %u operations, %u.%u ms, %u.%u%%", op_class_names[c],
+		      ops[c], (uint32_t)(ms_x10 / 10U), (uint32_t)(ms_x10 % 10U), pct_x10 / 10U,
+		      pct_x10 % 10U);
+	}
+	ms_x10 = total_ticks * 10U / NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ;
+	pct_x10 = (uint32_t)MIN(ms_x10 * 1000U / elapsed_x10, 1000U);
+	print(context, "    Total reserved %u.%u%%, not reserved %u.%u%%", pct_x10 / 10U,
+	      pct_x10 % 10U, (1000U - pct_x10) / 10U, (1000U - pct_x10) % 10U);
+}
+
 void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 {
 	uint32_t crc_pcc = dect_phy_mac_stats_rx_crc_get(false);
@@ -316,6 +422,9 @@ void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 	uint32_t delayed = 0;
 	uint32_t late_us;
 	uint32_t unknown;
+	uint32_t span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_COUNT];
+	uint32_t deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT];
+	struct dect_phy_mac_stats_sched_context late_context;
 	struct stats_crc_peer peers[STATS_CRC_PEER_COUNT];
 	k_spinlock_key_t key;
 	bool any_operation = false;
@@ -334,8 +443,12 @@ void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 	memcpy(peers, crc_peers, sizeof(peers));
 	unknown = crc_unknown;
 	late_us = sched_late_max_us;
+	late_context = sched_late_context;
+	memcpy(span_us, sched_span_max_us, sizeof(span_us));
+	memcpy(deferrals, sched_deferrals, sizeof(deferrals));
 	k_spin_unlock(&stats_lock, key);
 
+	stats_airtime_print(print, context);
 	print(context, "Error statistics (counted since boot or since the latest reset):");
 	if (!any_operation && !crc_pcc && !crc_pdc && !gate_total &&
 	    !dect_phy_mac_stats_get(DECT_PHY_MAC_STATS_SCHED_OVERLAP) &&
@@ -353,6 +466,41 @@ void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 	if (delayed) {
 		print(context, "  Scheduler dispatched %u operations late, at most %u.%03u ms",
 		      delayed, late_us / 1000, late_us % 1000);
+		/* The longest spans tell whether the scheduler thread itself stalled. */
+		print(context, "    Longest spans of the scheduler thread, in ms:");
+		print(context, "      event wait %u.%03u, list lock wait %u.%03u, dispatch pass "
+		      "%u.%03u, other event %u.%03u, modem submit %u.%03u",
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_EVENT_WAIT] / 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_EVENT_WAIT] % 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_LIST_LOCK_WAIT] / 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_LIST_LOCK_WAIT] % 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_PASS] / 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_PASS] % 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_OTHER_EVENT] / 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_OTHER_EVENT] % 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_MODEM_SUBMIT] / 1000,
+		      span_us[DECT_PHY_MAC_STATS_SCHED_SPAN_MODEM_SUBMIT] % 1000);
+		print(context, "    Dispatch passes that ended early: operation limit %u, "
+		      "in-flight pool empty %u, flow control %u",
+		      deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_OP_LIMIT],
+		      deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_POOL],
+		      deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_FLOW_CONTROL]);
+		print(context, "    Longest late dispatch, in ms: event wait %u.%03u, list lock "
+		      "wait %u.%03u, pass %u.%03u, modem submit %u.%03u",
+		      late_context.event_wait_us / 1000, late_context.event_wait_us % 1000,
+		      late_context.list_lock_wait_us / 1000,
+		      late_context.list_lock_wait_us % 1000,
+		      late_context.pass_us / 1000, late_context.pass_us % 1000,
+		      late_context.modem_submit_max_us / 1000,
+		      late_context.modem_submit_max_us % 1000);
+		print(context, "      Previous event %u took %u.%03u ms, ended %u.%03u ms earlier",
+		      late_context.previous_event_id, late_context.previous_event_us / 1000,
+		      late_context.previous_event_us % 1000,
+		      late_context.previous_end_ago_us / 1000,
+		      late_context.previous_end_ago_us % 1000);
+		print(context, "      %u operations pending in the modem, previous pass ended "
+		      "early for %s", late_context.pending_ops,
+		      sched_deferral_names[late_context.previous_deferral]);
 	}
 	if (dect_phy_mac_stats_get(DECT_PHY_MAC_STATS_SCHED_OVERLAP)) {
 		print(context, "  Scheduler dropped %u overlapping operations",

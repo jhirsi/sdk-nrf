@@ -9,6 +9,8 @@
 
 #include <net/dect/dect_net_l2.h>
 
+#include "dect_phy_mac_l2_tx_stats.h"
+
 int dect_phy_mac_sample_settings_init(struct dect_settings *settings);
 int dect_phy_mac_sample_settings_prepare(const struct dect_settings *current,
 					 struct dect_settings *requested,

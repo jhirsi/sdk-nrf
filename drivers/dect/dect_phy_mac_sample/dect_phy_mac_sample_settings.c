@@ -205,9 +205,47 @@ static void profile_apply(struct dect_settings *s)
 		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_500MS;
 		s->rach.fill_percentage = 100;
 		s->rach.repetition = 1;
+		/* The values of a PT. The FT and the relay below set their own. */
+		s->rach.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT;
+		s->rach.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG;
 		s->rach.length_slots = dect_phy_mac_rach_max_length_slots(s->rach.start_subslot);
 		s->rach.max_transmission_length_slots = MIN(
 			DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
+		if (s->device_type == DECT_DEVICE_TYPE_FT) {
+			/* An FT is the sink of the uplink data and sends the downlink data in the
+			 * response window. Measured with one PT, 1220-byte datagrams: the RA window
+			 * from the first subslots with 22 slots (two exchanges of a PT fit into the
+			 * window of a frame) and no random back-off of the PT give 975 kbit/s of
+			 * uplink with the response window 2, but only 49 kbit/s of downlink.
+			 * With the response window 8 the uplink is about 500 kbit/s and the
+			 * downlink 325 kbit/s, and the windows 8 and 15 give the same. With the
+			 * back-off of the default cw_min 1 the uplink is 577 kbit/s. The beacon
+			 * period of 1000 ms gives 6% more than 500 ms, because the RA window is
+			 * free of the beacon more often.
+			 */
+			s->cluster.rach_conf_resp_win_length = 8;
+			s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_1000MS;
+			s->rach.start_subslot = 2;
+			s->rach.length_slots = 22;
+			s->rach.max_transmission_length_slots = MIN(
+				DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
+			s->rach.cw_min_sig = 0;
+		} else if (s->device_type == (DECT_DEVICE_TYPE_FT | DECT_DEVICE_TYPE_PT)) {
+			/* A relay serves its children and its parent in turns. Measured on a
+			 * chain of FT, two relays and PT with the short feedback RX of the PT
+			 * (band 2, 1220-byte datagrams): with the relay response window 8 the
+			 * uplink is 203 kbit/s and the downlink 50 kbit/s without loss, with the
+			 * window 4 the uplink is 187 and the downlink fails at 50 kbit/s, and
+			 * with the window 2 the downlink also fails at 50 kbit/s. With 22 slots
+			 * two exchanges of a PT fit into one RA window of a frame.
+			 */
+			s->cluster.rach_conf_resp_win_length = 8;
+			s->rach.start_subslot = 2;
+			s->rach.length_slots = 22;
+			s->rach.max_transmission_length_slots = MIN(
+				DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
+			s->rach.cw_min_sig = 0;
+		}
 		break;
 	case DECT_SETTINGS_PROFILE_CUSTOM:
 		break;
@@ -436,9 +474,14 @@ int dect_phy_mac_sample_settings_prepare(const struct dect_settings *current,
 					DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE;
 				return -EINVAL;
 			}
-			if (next->performance_profile != current->performance_profile) {
+			if (next->performance_profile != current->performance_profile ||
+			    next->device_type != current->device_type) {
 				profile_apply(next);
 			}
+		} else if ((scope & DECT_SETTINGS_WRITE_SCOPE_DEVICE_TYPE) &&
+			   next->device_type != current->device_type) {
+			/* The profile values depend on the device type */
+			profile_apply(next);
 		}
 		if (scope & DECT_SETTINGS_WRITE_SCOPE_RACH_CONFIGURATION) {
 			next->rach = requested->rach;

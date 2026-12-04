@@ -1023,6 +1023,49 @@ bool dect_phy_mac_pdu_association_control_ie_decode(const uint8_t *payload_ptr,
 	       ie_out->ul_period <= DECT_PHY_MAC_ASSOCIATION_CONTROL_UL_PERIOD_MAX;
 }
 
+static const uint16_t radio_device_status_durations_ms[] = {
+	50, 100, 200, 400, 600, 800, 1000, 1500, 2000, 3000, 4000,
+};
+
+uint8_t dect_phy_mac_pdu_radio_device_status_duration_code(uint32_t ms)
+{
+	for (uint8_t i = 0; i < ARRAY_SIZE(radio_device_status_durations_ms); i++) {
+		if (ms <= radio_device_status_durations_ms[i]) {
+			return i;
+		}
+	}
+	return ARRAY_SIZE(radio_device_status_durations_ms) - 1;
+}
+
+uint32_t dect_phy_mac_pdu_radio_device_status_duration_ms(uint8_t code)
+{
+	return code < ARRAY_SIZE(radio_device_status_durations_ms) ?
+		       radio_device_status_durations_ms[code] : 0;
+}
+
+uint8_t *dect_phy_mac_pdu_radio_device_status_ie_encode(
+	const dect_phy_mac_radio_device_status_ie_t *ie_in, uint8_t *target_ptr)
+{
+	*target_ptr++ = ((ie_in->status & DECT_COMMON_UTILS_BIT_MASK_2BIT) << 4) +
+			(ie_in->duration & DECT_COMMON_UTILS_BIT_MASK_4BIT);
+	return target_ptr;
+}
+
+bool dect_phy_mac_pdu_radio_device_status_ie_decode(const uint8_t *payload_ptr,
+						    uint32_t payload_len,
+						    dect_phy_mac_radio_device_status_ie_t *ie_out)
+{
+	if (payload_len < DECT_PHY_MAC_RADIO_DEVICE_STATUS_IE_LEN) {
+		return false;
+	}
+	ie_out->status = (*payload_ptr >> 4) & DECT_COMMON_UTILS_BIT_MASK_2BIT;
+	ie_out->duration = *payload_ptr & DECT_COMMON_UTILS_BIT_MASK_4BIT;
+	/* Reserved: status flags 0 and 3, and duration codes above 11 */
+	return (ie_out->status == DECT_PHY_MAC_RADIO_DEVICE_STATUS_MEMORY_FULL ||
+		ie_out->status == DECT_PHY_MAC_RADIO_DEVICE_STATUS_NORMAL) &&
+	       ie_out->duration <= DECT_PHY_MAC_RADIO_DEVICE_STATUS_DURATION_UNKNOWN;
+}
+
 uint8_t *dect_phy_mac_pdu_sdu_association_rel_encode(const dect_phy_mac_association_rel_t *req_in,
 						     uint8_t *target_ptr)
 {
@@ -1480,6 +1523,10 @@ uint8_t *dect_phy_mac_pdu_sdus_encode(uint8_t *target_ptr, sys_dlist_t *sdu_inpu
 				target_ptr = dect_phy_mac_pdu_association_control_ie_encode(
 					&sdu_list_item->message.association_control, target_ptr);
 				break;
+			case DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE:
+				target_ptr = dect_phy_mac_pdu_radio_device_status_ie_encode(
+					&sdu_list_item->message.radio_status, target_ptr);
+				break;
 			case DECT_PHY_MAC_MESSAGE_PADDING:
 				/* Encode the padding,
 				 * shall be encoded when needed to end separately
@@ -1580,6 +1627,19 @@ bool dect_phy_mac_pdu_sdus_decode(uint8_t *payload_ptr, uint32_t payload_len, sy
 				}
 				sdu_list_item->message_type =
 					DECT_PHY_MAC_MESSAGE_ASSOCIATION_CONTROL_IE;
+				goto sdu_decoded;
+			}
+			if (mux_header.payload_length == 1 &&
+			    mux_header.ie_type == DECT_PHY_MAC_IE_TYPE_1BYTE_RADIO_DEV_STATUS_IE) {
+				if (!dect_phy_mac_pdu_radio_device_status_ie_decode(
+					    mux_header.payload_ptr, mux_header.payload_length,
+					    &sdu_list_item->message.radio_status)) {
+					printk("Failed to decode Radio Device Status IE\n");
+					dect_phy_mac_mem_free(sdu_list_item);
+					return false;
+				}
+				sdu_list_item->message_type =
+					DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE;
 				goto sdu_decoded;
 			}
 			if (mux_header.payload_length == 0 &&

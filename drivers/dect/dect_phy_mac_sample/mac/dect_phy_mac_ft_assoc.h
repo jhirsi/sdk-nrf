@@ -124,6 +124,8 @@ uint32_t dect_phy_mac_ft_assoc_tx_queue_bytes_get(uint32_t long_rd_id);
  */
 uint32_t dect_phy_mac_ft_assoc_tx_buffered_bytes_get(uint32_t long_rd_id);
 #endif
+/* Highest fill of the DLC queues to the associated children, in percent of SDUs or bytes */
+uint8_t dect_phy_mac_ft_assoc_tx_queue_fill_percent(void);
 
 /* The PT has responded to paging, e.g. with a HARQ retransmission as the response */
 void dect_phy_mac_ft_assoc_paging_reset(uint32_t long_rd_id);

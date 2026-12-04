@@ -26,6 +26,7 @@
 #include "dect_phy_ctrl.h"
 #include "dect_phy_mac_nbr.h"
 #include "dect_phy_mac_nbr_bg_scan.h"
+#include "dect_phy_mac_cluster_beacon.h"
 #include "dect_phy_mac_radio.h"
 
 #define DECT_PHY_MAC_NBR_BG_SCAN_DURATION_SLOTS 15
@@ -740,6 +741,7 @@ void dect_phy_mac_nbr_bg_scan_rcv_time_shift_update(uint32_t nbr_long_rd_id, uin
 			}
 			bg_scan_data->reservation_window = updated;
 			k_mutex_unlock(&scan_channel_mutex);
+			dect_phy_mac_cluster_beacon_relay_follow(time_shift_mdm_ticks);
 		}
 		dect_phy_api_scheduler_list_item_sched_config_frame_time_update_by_phy_op_handle(
 			bg_scan_data->params.phy_op_handle, time_shift_mdm_ticks);
@@ -792,6 +794,52 @@ bool dect_phy_mac_nbr_bg_scan_tracking_window_get(struct dect_phy_mac_radio_wind
 	}
 	k_mutex_unlock(&scan_channel_mutex);
 	return found;
+}
+
+bool dect_phy_mac_nbr_bg_scan_parent_ra_block_get(uint64_t *start, uint64_t *length)
+{
+	uint32_t long_rd_id = 0;
+	bool found = false;
+
+	k_mutex_lock(&scan_channel_mutex, K_FOREVER);
+	for (int i = 0; i < ARRAY_SIZE(nbr_bg_scan_data); i++) {
+		if (nbr_bg_scan_data[i].running && nbr_bg_scan_data[i].reservation) {
+			long_rd_id = nbr_bg_scan_data[i].params.target_long_rd_id;
+			found = true;
+			break;
+		}
+	}
+	k_mutex_unlock(&scan_channel_mutex);
+	if (!found) {
+		return false;
+	}
+
+	const struct dect_phy_mac_nbr_info_list_item *parent =
+		dect_phy_mac_nbr_info_get_by_long_rd_id(long_rd_id);
+	uint64_t frames;
+
+	if (!parent || !parent->time_rcvd_mdm_ticks) {
+		return false;
+	}
+	switch (parent->ra_ie.repeat) {
+	case DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE:
+		frames = 1;
+		break;
+	case DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES:
+	case DECT_PHY_MAC_RA_REPEAT_TYPE_SUBSLOTS:
+		/* The last RA window starts in the frame validity frames after the first one */
+		frames = (uint64_t)parent->ra_ie.validity + 1;
+		break;
+	default:
+		return false;
+	}
+	*start = parent->time_rcvd_mdm_ticks;
+	if (parent->ra_ie.sfn_included) {
+		*start += (uint64_t)parent->ra_ie.system_frame_number *
+			  DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	}
+	*length = frames * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	return true;
 }
 
 void dect_phy_mac_nbr_bg_scan_status_print_for_target_long_rd_id(

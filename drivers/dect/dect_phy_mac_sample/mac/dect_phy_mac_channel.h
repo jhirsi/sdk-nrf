@@ -11,6 +11,13 @@
 #include <stdint.h>
 #include <nrf_modem_dect_phy.h>
 
+/* Most channels that a start survey leaves out: the parents, the clusters of the network and
+ * the Network Beacon channel, each with the channel one carrier below and above in band #1. The
+ * user includes dect_phy_mac_nbr.h and dect_phy_mac_nwb.h.
+ */
+#define DECT_PHY_MAC_CHANNEL_EXCLUDED_MAX \
+	(3 * (DECT_PHY_MAC_MAX_NEIGBORS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1))
+
 /* Completion runs on the DECT control queue. A zero channel indicates failure.
  * The dwell per channel is the configured RSSI scan time, raised to min_dwell_ms when that is
  * longer. A cluster survey passes its beacon period plus one frame, so that the periodic

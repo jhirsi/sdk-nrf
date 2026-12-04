@@ -77,6 +77,20 @@ int dect_phy_mac_route_header_decode(const uint8_t *data, uint16_t length,
 int dect_phy_mac_route_header_len(const struct dect_phy_mac_route_header *header);
 int dect_phy_mac_route_header_encode(uint8_t *data, uint16_t size,
 				     const struct dect_phy_mac_route_header *header);
+/* Counters of the SDUs that this RD forwards for others (relay), and of the flow control. */
+struct dect_phy_mac_route_stats {
+	uint32_t forwarded;
+	uint32_t dropped_queue_full;
+	uint32_t dropped_memory;
+	uint32_t dropped_other;
+	uint32_t flow_control_sent;
+};
+void dect_phy_mac_route_stats_get(struct dect_phy_mac_route_stats *out);
+/* True while the queue to a parent is above the flow control watermark or the MAC heap is
+ * nearly full: a relay then asks its children to hold new MAC PDUs.
+ */
+bool dect_phy_mac_route_upstream_congested(void);
+void dect_phy_mac_route_flow_control_sent(void);
 /* Send locally originated data. A sink uses the backend as the source. */
 int dect_phy_mac_route_tx(uint32_t destination, const uint8_t *data, uint16_t length,
 			  uint8_t hop_limit);

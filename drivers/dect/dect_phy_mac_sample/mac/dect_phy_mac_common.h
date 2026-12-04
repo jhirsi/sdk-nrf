@@ -47,6 +47,15 @@ struct dect_phy_mac_rach_tx_params {
 	uint8_t dlc_seg_info;
 	uint16_t dlc_sequence;
 	uint16_t dlc_offset;
+	/* Optional second DLC SDU or segment in the same PDU (PT DLC packing). Its data follows the
+	 * data of the first in tx_data_str.
+	 */
+	uint16_t dlc2_data_length;
+	bool dlc2_routed;
+	bool dlc2_extension;
+	uint8_t dlc2_seg_info;
+	uint16_t dlc2_sequence;
+	uint16_t dlc2_offset;
 	char tx_data_str[DECT_DATA_MAX_LEN]; /* Note: cannot be that much on payload */
 };
 
