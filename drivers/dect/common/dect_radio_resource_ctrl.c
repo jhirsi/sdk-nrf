@@ -91,7 +91,7 @@ static bool window_valid(const struct dect_radio_resource_ctrl_window *window)
 {
 	if (!window || window->owner.generation == 0 || window->channel == 0 ||
 	    window->owner.role < DECT_RADIO_RESOURCE_CTRL_PARENT ||
-	    window->owner.role > DECT_RADIO_RESOURCE_CTRL_API ||
+	    window->owner.role > DECT_RADIO_RESOURCE_CTRL_SCHEDULED ||
 	    window->duration == 0 || window->start < window->before ||
 	    window->duration > UINT64_MAX - window->start ||
 	    window->after > UINT64_MAX - window->start - window->duration ||

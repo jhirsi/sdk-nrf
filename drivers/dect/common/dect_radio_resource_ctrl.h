@@ -25,6 +25,11 @@ enum dect_radio_resource_ctrl_role {
 	DECT_RADIO_RESOURCE_CTRL_RAW,
 	DECT_RADIO_RESOURCE_CTRL_DRIVER,
 	DECT_RADIO_RESOURCE_CTRL_API,
+	/* Scheduled access resources of one peer (link_id is the long RD ID of the peer),
+	 * ETSI TS 103 636-4 V2.2.1 clause 5.4. Only added at the end, so the values of the
+	 * other roles do not change.
+	 */
+	DECT_RADIO_RESOURCE_CTRL_SCHEDULED,
 };
 
 struct dect_radio_resource_ctrl_owner {

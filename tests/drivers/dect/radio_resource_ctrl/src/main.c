@@ -274,4 +274,67 @@ ZTEST(radio_resource_ctrl, test_adapter_handle_claim_uses_token_not_generated_ha
 	zassert_false(dect_radio_resource_ctrl_available(&work));
 }
 
+ZTEST(radio_resource_ctrl, test_scheduled_role_is_admitted_and_conflicts)
+{
+	struct dect_radio_resource_ctrl_window scheduled = window(1000, 50, 5000);
+	struct dect_radio_resource_ctrl_window cluster = window(1020, 10, 4000);
+	struct dect_radio_resource_ctrl_window next = window(1000, 50, 5000);
+	dect_radio_resource_ctrl_token_t token;
+
+	scheduled.owner.role = DECT_RADIO_RESOURCE_CTRL_SCHEDULED;
+	scheduled.owner.link_id = 0x12345678;
+	zassert_false(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_SCHEDULED));
+	reserve(scheduled);
+
+	/* The comparison of the periodic windows uses the greatest common divisor of the
+	 * periods, so a window of another role with another period meets the scheduled one
+	 */
+	zassert_equal(dect_radio_resource_ctrl_reserve(&cluster, &token), -EBUSY);
+	zassert_false(dect_radio_resource_ctrl_available(&cluster));
+	cluster.start = 1100;
+	zassert_true(dect_radio_resource_ctrl_available(&cluster));
+	cluster.owner.role = DECT_RADIO_RESOURCE_CTRL_CLUSTER;
+	cluster.period = 5000;
+	zassert_ok(dect_radio_resource_ctrl_reserve(&cluster, &token));
+	track(token);
+
+	/* The first free place after the scheduled window and the cluster window */
+	next.owner.role = DECT_RADIO_RESOURCE_CTRL_SCHEDULED;
+	next.owner.link_id = 0x9abcdef0;
+	next.period = 5000;
+	next.duration = 60;
+	zassert_ok(dect_radio_resource_ctrl_reserve_next(&next, 1000 + 4000, 10, &token));
+	track(token);
+	/* The gap between the two windows is 50 ticks, so the 60 ticks start after the cluster */
+	zassert_equal(next.start, 1110, "start %llu", (unsigned long long)next.start);
+	zassert_false(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_SCHEDULED),
+		      "A reservation is not an active operation");
+}
+
+ZTEST(radio_resource_ctrl, test_scheduled_role_occurrence_is_acquired_like_other_roles)
+{
+	struct dect_radio_resource_ctrl_window envelope = window(2000, 100, 5000);
+	struct dect_radio_resource_ctrl_window occurrence = window(2000, 40, 0);
+	dect_radio_resource_ctrl_token_t reservation;
+	dect_radio_resource_ctrl_token_t operation;
+
+	envelope.owner.role = DECT_RADIO_RESOURCE_CTRL_SCHEDULED;
+	envelope.owner.link_id = 0x12345678;
+	occurrence.owner = envelope.owner;
+	reservation = reserve(envelope);
+	zassert_ok(dect_radio_resource_ctrl_acquire(reservation, &occurrence, &operation));
+	track(operation);
+	zassert_true(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_SCHEDULED));
+
+	/* The role does not clash with the roles that are already in use */
+	zassert_false(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_CLUSTER));
+	zassert_false(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_API));
+	zassert_ok(dect_radio_resource_ctrl_cancel(operation));
+	zassert_false(dect_radio_resource_ctrl_role_active(DECT_RADIO_RESOURCE_CTRL_SCHEDULED));
+
+	/* A role after the last one is still refused */
+	envelope.owner.role = DECT_RADIO_RESOURCE_CTRL_SCHEDULED + 1;
+	zassert_equal(dect_radio_resource_ctrl_reserve(&envelope, &reservation), -EINVAL);
+}
+
 ZTEST_SUITE(radio_resource_ctrl, NULL, NULL, NULL, after, NULL);
