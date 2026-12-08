@@ -269,7 +269,10 @@ static const char dect_shell_sett_dlc_usage_str[] =
 	"                                     data flow. enum dect_dlc_sdu_lifetime value:\n"
 	"                                     1..31 = 0.5 ms..60 s (e.g. 31 = 60 s),\n"
 	"                                     255 = infinity.\n"
-	"                                     Default: 31 = 60 s (from Kconfig).\n";
+	"                                     Default: 31 = 60 s (from Kconfig).\n"
+	"      --harq <on|off>,               HARQ for the user data. Off is supported only by the\n"
+	"                                     MAC sample with scheduled access (burst mode).\n"
+	"                                     Default: on.\n";
 
 /* The following do not have short options: */
 enum {
@@ -301,6 +304,7 @@ enum {
 	DECT_SHELL_SETT_CMD_SEC_CIPHER_KEY,
 	DECT_SHELL_SETT_CMD_DLC_DISCARD_RELEASE_ASSOC_COUNT,
 	DECT_SHELL_SETT_CMD_DLC_SDU_LIFETIME,
+	DECT_SHELL_SETT_CMD_HARQ,
 	DECT_SHELL_SETT_CMD_PERFORMANCE_PROFILE,
 	DECT_SHELL_SETT_CMD_RACH_START_SUBSLOT,
 	DECT_SHELL_SETT_CMD_RACH_LENGTH_SLOTS,
@@ -375,6 +379,7 @@ static struct sys_getopt_option long_options_sett_cmd[] = {
 	 DECT_SHELL_SETT_CMD_DLC_DISCARD_RELEASE_ASSOC_COUNT},
 	{"dlc_sdu_lifetime", sys_getopt_required_argument, 0,
 	 DECT_SHELL_SETT_CMD_DLC_SDU_LIFETIME},
+	{"harq", sys_getopt_required_argument, 0, DECT_SHELL_SETT_CMD_HARQ},
 	{0, 0, 0, 0}};
 
 	static const char dect_shell_cluster_reconfig_usage_str[] =
@@ -2317,6 +2322,8 @@ static void dect_shell_sett_cmd_print(struct dect_settings *dect_sett)
 		dect_l2_shell_print("   Discard timer expiries before assoc release: %u",
 				    dect_sett->dlc.discard_timer_release_assoc_count);
 	}
+	dect_l2_shell_print("   HARQ for the user data:              %s",
+			    dect_sett->dlc.harq_disabled ? "off" : "on");
 	{
 		/* The same setting drives the local node's default user-data
 		 * TX flow on both roles - direction differs:
@@ -2882,6 +2889,19 @@ static void dect_shell_sett_cmd_impl(const struct shell *shell, size_t argc, cha
 				return;
 			}
 			newsettings.dlc.sdu_lifetime = (enum dect_dlc_sdu_lifetime)tmp_value;
+			newsettings.cmd_params.write_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_DLC;
+			break;
+		}
+		case DECT_SHELL_SETT_CMD_HARQ: {
+			if (!strcmp(sys_getopt_optarg, "on")) {
+				newsettings.dlc.harq_disabled = false;
+			} else if (!strcmp(sys_getopt_optarg, "off")) {
+				newsettings.dlc.harq_disabled = true;
+			} else {
+				dect_l2_shell_error("Invalid harq value: %s (valid: on, off)",
+						    sys_getopt_optarg);
+				return;
+			}
 			newsettings.cmd_params.write_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_DLC;
 			break;
 		}

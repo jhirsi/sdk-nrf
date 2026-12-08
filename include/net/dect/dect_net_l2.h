@@ -1072,6 +1072,14 @@ struct dect_settings_dlc {
 	 */
 	uint8_t discard_timer_release_assoc_count;
 
+	/** Do not use HARQ for the user data. Zero (the default) is HARQ on.
+	 *  Supported only by the MAC sample with scheduled access, where the user data goes in
+	 *  bursts without feedback. The modem MAC (dect_mdm) rejects the value true.
+	 *  The field uses the padding after the previous field, so the size of the settings and
+	 *  the stored settings are the same as before.
+	 */
+	bool harq_disabled;
+
 	/** DLC SDU discard-timer (lifetime) used for the PT->FT data flow on
 	 *  association. Boot default from CONFIG_DECT_MDM_NRF_DLC_SDU_LIFETIME.
 	 */

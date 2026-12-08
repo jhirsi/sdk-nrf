@@ -199,6 +199,10 @@ static uint16_t dect_mdm_settings_write_validate(const struct dect_settings *set
 		      lt == DECT_DLC_SDU_LIFETIME_INFINITY)) {
 			failure_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_DLC;
 		}
+		/* The modem MAC always uses HARQ for the user data */
+		if (settings_in->dlc.harq_disabled) {
+			failure_scope_bitmap |= DECT_SETTINGS_WRITE_SCOPE_DLC;
+		}
 	}
 	if (((settings_in->cmd_params.write_scope_bitmap &
 	      DECT_SETTINGS_WRITE_SCOPE_PERFORMANCE_PROFILE) ||
