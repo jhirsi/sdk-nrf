@@ -185,7 +185,11 @@ static int cvg_hc_rx_to_ipv6(struct net_if *iface, struct net_pkt *pkt,
 		pkt->buffer = NULL;
 	}
 
-	wrk = net_pkt_rx_alloc_with_buffer(iface, hc_len, AF_INET6, 0, K_NO_WAIT);
+	/* SDUs that the MAC delivers one after the other can take all the RX buffers until the
+	 * stack has passed the first ones on, so wait for a short while for the buffers.
+	 */
+	wrk = net_pkt_rx_alloc_with_buffer(iface, hc_len, AF_INET6, 0,
+					   k_is_in_isr() ? K_NO_WAIT : K_MSEC(30));
 	if (wrk == NULL) {
 		return -ENOMEM;
 	}
