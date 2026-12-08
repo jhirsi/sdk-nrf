@@ -1050,6 +1050,7 @@ int dect_phy_api_scheduler_mdm_op_completed(
 	atomic_val_t old_val, new_val;
 	int ret = 0;
 
+	dect_phy_mac_stats_mdm_op_completed(params->handle);
 	do {
 		old_val = atomic_get(&pending_mdm_op_count);
 		if (old_val == 0) {
@@ -1389,6 +1390,8 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 			tx_op.lbt_rssi_threshold_max =
 				list_item->sched_config.tx.phy_lbt_rssi_threshold_max;
 
+			uint32_t combined_rx_handle = 0;
+
 			/* Also HARQ feedback RX is using combined tx_rx */
 			if (list_item->sched_config.tx.combined_tx_rx_use ||
 			    list_item->sched_config.tx.harq_feedback_requested) {
@@ -1443,6 +1446,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 
 				tx_rx_param.tx = tx_op;
 				tx_rx_param.rx = rx_op;
+				combined_rx_handle = rx_op.handle;
 
 				/* Use combined tx_rx */
 				err = nrf_modem_dect_phy_tx_rx(&tx_rx_param);
@@ -1459,6 +1463,10 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 					list_item->sched_config.tx.harq_feedback_requested;
 
 				dect_phy_mac_capture_tx(&tx_op);
+				dect_phy_mac_stats_mdm_op_submitted(tx_op.handle, tx_op.data_size);
+				if (combined) {
+					dect_phy_mac_stats_mdm_op_submitted(combined_rx_handle, 0);
+				}
 
 				atomic_add(&pending_mdm_op_count, combined ? 2 : 1);
 #if defined(CONFIG_DK_LIBRARY)
@@ -1476,6 +1484,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 					(__func__), err);
 			} else {
 				/* Operation successfully sent to modem - increment counter */
+				dect_phy_mac_stats_mdm_op_submitted(rssi_params.handle, 0);
 				atomic_inc(&pending_mdm_op_count);
 			}
 		} else {

@@ -19,6 +19,9 @@
 #include "mac/dect_phy_mac_mesh.h"
 #include "mac/dect_phy_mac_nwb.h"
 #include "mac/dect_phy_mac_security.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "mac/dect_phy_mac_sa.h"
+#endif
 
 #define STORAGE_TREE "dect_phy_mac_sample_l2"
 #define STORAGE_KEY_V1 STORAGE_TREE "/config_v1"
@@ -351,9 +354,13 @@ static void apply(const struct dect_settings *s)
 	runtime.common.network_id = s->identities.network_id;
 	runtime.common.transmitter_id = s->identities.transmitter_long_rd_id;
 	runtime.common.band_nbr = s->band_nbr;
-	/* In standby, startup latency makes an FT miss a normal-timing random access response. */
+	/* Only a PT that does not serve children uses standby. In standby, startup latency makes
+	 * an FT miss a normal-timing random access response, and the modem asserts when an FT or
+	 * a relay sends HARQ feedback in standby (observed on nRF9151 DK).
+	 */
 	runtime.common.startup_radio_mode =
-		s->performance_profile == DECT_SETTINGS_PROFILE_POWER
+		(s->performance_profile == DECT_SETTINGS_PROFILE_POWER &&
+		 s->device_type == DECT_DEVICE_TYPE_PT)
 			? NRF_MODEM_DECT_PHY_RADIO_MODE_LOW_LATENCY_WITH_STANDBY
 			: NRF_MODEM_DECT_PHY_RADIO_MODE_LOW_LATENCY;
 	runtime.rach.start_subslot = s->rach.start_subslot;
@@ -385,6 +392,9 @@ static void apply(const struct dect_settings *s)
 	dect_phy_mac_nwb_channel_set(s->nw_beacon.channel);
 	dect_common_settings_mac_pt_ul_period_apply(s->performance_profile ==
 						    DECT_SETTINGS_PROFILE_POWER);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_sa_profile_set(s->performance_profile == DECT_SETTINGS_PROFILE_THROUGHPUT);
+#endif
 	dect_common_settings_mac_neighbor_inactivity_apply(
 		s->cluster.neighbor_inactivity_disconnect_timer_ms);
 	dect_common_settings_dlc_apply(s->dlc.sdu_lifetime,

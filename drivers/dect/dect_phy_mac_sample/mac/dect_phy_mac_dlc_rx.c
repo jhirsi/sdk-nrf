@@ -41,6 +41,7 @@ static struct {
 	uint32_t generation;
 	uint32_t completed_reclaims;
 	uint32_t incomplete_reclaims;
+	uint32_t stale_restarts;
 	uint16_t reject_enobufs;
 	uint16_t timeouts;
 	struct dlc_rx_context contexts[DECT_PHY_MAC_DLC_RX_CONTEXTS];
@@ -170,6 +171,21 @@ static int dlc_rx_peer_get(const dect_phy_mac_type_header_t *type,
 static bool dlc_rx_present(const struct dlc_rx_context *context, uint16_t offset)
 {
 	return (context->present[offset / 8] & BIT(offset % 8)) != 0;
+}
+
+static void dlc_rx_context_init(struct dlc_rx_context *context, uint32_t network,
+				uint32_t local, uint32_t peer, uint8_t flow,
+				const dect_phy_mac_data_sdu_t *segment, int64_t now)
+{
+	memset(context, 0, sizeof(*context));
+	context->used = true;
+	context->network = network;
+	context->local = local;
+	context->peer = peer;
+	context->flow = flow;
+	context->sequence = segment->seq_nbr;
+	context->type = segment->dlc_ie_type;
+	context->created = now;
 }
 
 static int dlc_rx_store(struct dlc_rx_context *context,
@@ -309,6 +325,8 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 			incomplete = candidate;
 		}
 	}
+	bool existing = context != NULL;
+
 	if (!context) {
 		if (!unused && completed) {
 			unused = completed;
@@ -329,17 +347,20 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 			goto rejected;
 		}
 		context = unused;
-		memset(context, 0, sizeof(*context));
-		context->used = true;
-		context->network = network;
-		context->local = local;
-		context->peer = peer;
-		context->flow = flow;
-		context->sequence = segment->seq_nbr;
-		context->type = segment->dlc_ie_type;
-		context->created = now;
+	}
+	if (!existing) {
+		dlc_rx_context_init(context, network, local, peer, flow, segment, now);
 	}
 	ret = dlc_rx_store(context, segment, result);
+	if (ret == -EBADMSG && existing && !context->delivered) {
+		/* Project-specific: the sequence number wrapped around while the context of an SDU
+		 * with a lost fragment was waiting. The segment belongs to a new SDU, so the stale
+		 * context is dropped and a new one is started.
+		 */
+		dlc_rx_context_init(context, network, local, peer, flow, segment, now);
+		rx.stale_restarts++;
+		ret = dlc_rx_store(context, segment, result);
+	}
 	if (ret < 0) {
 		context->used = false;
 	}
@@ -371,6 +392,7 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	uint16_t timeouts;
 	uint32_t completed_reclaims;
 	uint32_t incomplete_reclaims;
+	uint32_t stale_restarts;
 	int64_t now = dect_phy_mac_dlc_rx_time_get();
 	k_spinlock_key_t key = k_spin_lock(&rx.lock);
 
@@ -380,6 +402,7 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	timeouts = rx.timeouts;
 	completed_reclaims = rx.completed_reclaims;
 	incomplete_reclaims = rx.incomplete_reclaims;
+	stale_restarts = rx.stale_restarts;
 	for (int i = 0; i < ARRAY_SIZE(rx.contexts); i++) {
 		if (!rx.contexts[i].used) {
 			continue;
@@ -395,6 +418,8 @@ void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *c
 	print(context, "  No-buffer rejects: %u, timeouts: %u, completed slot reclaims: %u, "
 		       "incomplete SDUs dropped for new data: %u",
 	      reject_enobufs, timeouts, completed_reclaims, incomplete_reclaims);
+	print(context, "  Stale incomplete SDUs replaced by a new SDU of the same sequence: %u",
+	      stale_restarts);
 	print(context, "  (Other reject reasons: log DLC service 1 RX rejected)");
 
 	for (int i = 0; i < ARRAY_SIZE(rx.contexts); i++) {

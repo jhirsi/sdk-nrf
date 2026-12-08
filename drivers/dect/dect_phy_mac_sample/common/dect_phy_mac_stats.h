@@ -194,6 +194,18 @@ void dect_phy_mac_stats_sched_span(enum dect_phy_mac_stats_sched_span span, uint
 void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral reason);
 
 /**
+ * Record an operation that was submitted to the modem, for the statistics of the operations
+ * that are in flight in the modem and of the TX data that the modem holds.
+ *
+ * @param handle PHY operation handle.
+ * @param tx_bytes Bytes of the TX data of the operation, zero for an RX or an RSSI operation.
+ */
+void dect_phy_mac_stats_mdm_op_submitted(uint32_t handle, uint32_t tx_bytes);
+
+/** Record that the modem completed the operation of the handle. */
+void dect_phy_mac_stats_mdm_op_completed(uint32_t handle);
+
+/**
  * Count a frame that failed the CRC check.
  *
  * @param pdc The data part failed. The control part failed otherwise.
@@ -305,6 +317,17 @@ static inline void dect_phy_mac_stats_sched_span(enum dect_phy_mac_stats_sched_s
 static inline void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral reason)
 {
 	(void)reason;
+}
+
+static inline void dect_phy_mac_stats_mdm_op_submitted(uint32_t handle, uint32_t tx_bytes)
+{
+	(void)handle;
+	(void)tx_bytes;
+}
+
+static inline void dect_phy_mac_stats_mdm_op_completed(uint32_t handle)
+{
+	(void)handle;
 }
 
 static inline void dect_phy_mac_stats_rx_crc(bool pdc, uint16_t transmitter_short_rd_id)

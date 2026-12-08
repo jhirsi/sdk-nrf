@@ -1420,6 +1420,12 @@ exit:
 	return ret;
 }
 
+/* Time that the delivery of a received SDU waits for the network buffers. SDUs that were held for
+ * the in-order delivery, for example behind a retransmitted PDU, come out together, and the
+ * network stack frees the buffers of the first ones while the next one waits.
+ */
+#define L2_RX_ALLOC_WAIT_MS 30U
+
 void dect_phy_mac_sample_recv(uint32_t source, uint32_t destination, const uint8_t *data,
 			      uint16_t length)
 {
@@ -1429,7 +1435,8 @@ void dect_phy_mac_sample_recv(uint32_t source, uint32_t destination, const uint8
 	if (!driver.ready || !driver.activated || !length || length > DECT_L2_SDU_MAX) {
 		return;
 	}
-	pkt = net_pkt_rx_alloc_with_buffer(driver.iface, length, AF_UNSPEC, 0, K_NO_WAIT);
+	pkt = net_pkt_rx_alloc_with_buffer(driver.iface, length, AF_UNSPEC, 0,
+					   k_is_in_isr() ? K_NO_WAIT : K_MSEC(L2_RX_ALLOC_WAIT_MS));
 	if (!pkt) {
 		return;
 	}

@@ -2101,26 +2101,24 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 		.ie_type = DECT_PHY_MAC_CLIENT_DATA_FLOW_IE_TYPE,
 		.payload_length = payload_data_len,
 	};
-	dect_phy_mac_data_sdu_t data_sdu = {
-		.data_length = dlc_payload_len,
-		.seg_info = params->dlc_seg_info,
-		.seq_nbr = params->dlc_sequence,
-		.seg_offset = params->dlc_offset,
-	};
-
-	data_sdu.dlc_ie_type = params->dlc_serv_1 ?
+	uint8_t dlc_ie_type = params->dlc_serv_1 ?
 		(params->dlc_routed ? DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING :
 				     DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING) :
 		(params->dlc_routed ? DECT_PHY_MAC_DLC_IE_TYPE_SERV_0_WITH_ROUTING :
 				     DECT_PHY_MAC_DLC_IE_TYPE_SERV_0_WITHOUT_ROUTING);
+
 	if (params->dlc_extension) {
-		data_sdu.dlc_ie_type = params->dlc_serv_1 ?
+		dlc_ie_type = params->dlc_serv_1 ?
 			DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION :
 			DECT_PHY_MAC_DLC_IE_TYPE_SERV_0_EXTENSION;
 	}
 	pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux_header1, pdu_ptr);
-	pdu_ptr = dect_phy_mac_pdu_data_sdu_encode(pdu_ptr, &mux_header1, &data_sdu,
-						 (const uint8_t *)params->tx_data_str);
+	/* The DLC header fields are encoded without dect_phy_mac_data_sdu_t, whose data buffer is
+	 * too big for the stack of the network socket service thread, which can send from here.
+	 */
+	pdu_ptr = dect_phy_mac_pdu_data_sdu_fields_encode(
+		pdu_ptr, dlc_ie_type, params->dlc_seg_info, params->dlc_sequence,
+		params->dlc_offset, (const uint8_t *)params->tx_data_str, dlc_payload_len);
 
 	if (params->dlc2_data_length) {
 		dect_phy_mac_mux_header_t mux_header2 = {
@@ -2129,22 +2127,17 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 			.payload_length = client_dlc_header_size(params->dlc2_seg_info) +
 					  params->dlc2_data_length,
 		};
-		dect_phy_mac_data_sdu_t data_sdu2 = {
-			.data_length = params->dlc2_data_length,
-			.seg_info = params->dlc2_seg_info,
-			.seq_nbr = params->dlc2_sequence,
-			.seg_offset = params->dlc2_offset,
-			.dlc_ie_type = params->dlc2_extension ?
-				DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION :
-				(params->dlc2_routed ?
-					 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING :
-					 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING),
-		};
+		uint8_t dlc2_ie_type = params->dlc2_extension ?
+			DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION :
+			(params->dlc2_routed ?
+				 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING :
+				 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING);
 
 		pdu_ptr = dect_phy_mac_mux_header_header_encode(&mux_header2, pdu_ptr);
-		pdu_ptr = dect_phy_mac_pdu_data_sdu_encode(
-			pdu_ptr, &mux_header2, &data_sdu2,
-			(const uint8_t *)params->tx_data_str + dlc_payload_len);
+		pdu_ptr = dect_phy_mac_pdu_data_sdu_fields_encode(
+			pdu_ptr, dlc2_ie_type, params->dlc2_seg_info, params->dlc2_sequence,
+			params->dlc2_offset, (const uint8_t *)params->tx_data_str + dlc_payload_len,
+			params->dlc2_data_length);
 	}
 
 	/* Length so far  */

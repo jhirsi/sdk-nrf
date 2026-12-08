@@ -1066,6 +1066,242 @@ bool dect_phy_mac_pdu_radio_device_status_ie_decode(const uint8_t *payload_ptr,
 	       ie_out->duration <= DECT_PHY_MAC_RADIO_DEVICE_STATUS_DURATION_UNKNOWN;
 }
 
+/* Table 6.4.3.3-2: dectScheduledResourceFailure timer, codes 0, 1 and 12 to 15 are reserved */
+static const uint16_t resource_alloc_failure_timer_ms[] = {
+	0, 0, 20, 50, 100, 200, 500, 1000, 1500, 3000, 4000, 5000,
+};
+
+uint32_t dect_phy_mac_pdu_resource_alloc_failure_timer_ms(uint8_t code)
+{
+	return code < ARRAY_SIZE(resource_alloc_failure_timer_ms) ?
+		       resource_alloc_failure_timer_ms[code] : 0;
+}
+
+static bool resource_alloc_has_dl(dect_phy_mac_resource_alloc_type_t type)
+{
+	return type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL ||
+	       type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL;
+}
+
+static bool resource_alloc_has_ul(dect_phy_mac_resource_alloc_type_t type)
+{
+	return type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_UL ||
+	       type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL;
+}
+
+static bool resource_alloc_repeats(dect_phy_mac_resource_alloc_repeat_t repeat)
+{
+	return repeat != DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_NONE;
+}
+
+static uint16_t resource_alloc_res_len(bool subslot_9bit)
+{
+	/* Start subslot (8 bits, or 9 bits with an extra octet) and the length type and length */
+	return subslot_9bit ? 3 : 2;
+}
+
+uint16_t dect_phy_mac_pdu_resource_alloc_ie_length_get(const dect_phy_mac_resource_alloc_ie_t *ie,
+						       bool subslot_9bit)
+{
+	uint16_t len = DECT_PHY_MAC_RESOURCE_ALLOC_RELEASE_IE_LEN;
+
+	if (ie->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE) {
+		return len;
+	}
+	len++; /* Second bitmap octet */
+	len += resource_alloc_has_dl(ie->alloc_type) ? resource_alloc_res_len(subslot_9bit) : 0;
+	len += resource_alloc_has_ul(ie->alloc_type) ? resource_alloc_res_len(subslot_9bit) : 0;
+	len += ie->short_rd_id_present ? 2 : 0;
+	len += resource_alloc_repeats(ie->repeat) ? 2 : 0;
+	len += ie->sfn_present ? 1 : 0;
+	len += ie->channel_present ? 2 : 0;
+	len += ie->failure_timer_present ? 1 : 0;
+
+	return len;
+}
+
+static uint8_t *resource_alloc_res_encode(const dect_phy_mac_resource_alloc_res_t *res,
+					  bool subslot_9bit, uint8_t *target_ptr)
+{
+	if (subslot_9bit) {
+		*target_ptr++ = (res->start_subslot >> 8) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	}
+	*target_ptr++ = res->start_subslot & DECT_COMMON_UTILS_BIT_MASK_8BIT;
+	*target_ptr++ = ((res->length_in_slots ? 1 : 0) << 7) |
+			(res->length & DECT_COMMON_UTILS_BIT_MASK_7BIT);
+
+	return target_ptr;
+}
+
+static bool resource_alloc_res_valid(const dect_phy_mac_resource_alloc_res_t *res,
+				     bool subslot_9bit)
+{
+	return res->start_subslot <= (subslot_9bit ? 511 : 255) && res->length > 0 &&
+	       res->length <= DECT_PHY_MAC_RESOURCE_ALLOC_MAX_LENGTH;
+}
+
+uint8_t *dect_phy_mac_pdu_resource_alloc_ie_encode(const dect_phy_mac_resource_alloc_ie_t *ie_in,
+						   bool subslot_9bit, uint8_t *target_ptr)
+{
+	/* Octets: bits are numbered from the most significant one (Figure 6.4.3.3-1) */
+	if (ie_in->alloc_type > DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL) {
+		return NULL;
+	}
+	if (ie_in->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE) {
+		*target_ptr++ = 0;
+		return target_ptr;
+	}
+	if (ie_in->repeat > DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_GROUP_SUBSLOTS ||
+	    (resource_alloc_repeats(ie_in->repeat) && ie_in->repetition == 0) ||
+	    (resource_alloc_has_dl(ie_in->alloc_type) &&
+	     !resource_alloc_res_valid(&ie_in->dl, subslot_9bit)) ||
+	    (resource_alloc_has_ul(ie_in->alloc_type) &&
+	     !resource_alloc_res_valid(&ie_in->ul, subslot_9bit)) ||
+	    (ie_in->channel_present && ie_in->channel > 0x1fff) ||
+	    (ie_in->failure_timer_present &&
+	     dect_phy_mac_pdu_resource_alloc_failure_timer_ms(ie_in->failure_timer) == 0)) {
+		return NULL;
+	}
+
+	*target_ptr++ = (ie_in->alloc_type << 6) | ((ie_in->add ? 1 : 0) << 5) |
+			((ie_in->short_rd_id_present ? 1 : 0) << 4) | (ie_in->repeat << 1) |
+			(ie_in->sfn_present ? 1 : 0);
+	*target_ptr++ = ((ie_in->channel_present ? 1 : 0) << 7) |
+			((ie_in->failure_timer_present ? 1 : 0) << 6);
+	if (resource_alloc_has_dl(ie_in->alloc_type)) {
+		target_ptr = resource_alloc_res_encode(&ie_in->dl, subslot_9bit, target_ptr);
+	}
+	if (resource_alloc_has_ul(ie_in->alloc_type)) {
+		target_ptr = resource_alloc_res_encode(&ie_in->ul, subslot_9bit, target_ptr);
+	}
+	if (ie_in->short_rd_id_present) {
+		sys_put_be16(ie_in->short_rd_id, target_ptr);
+		target_ptr += 2;
+	}
+	if (resource_alloc_repeats(ie_in->repeat)) {
+		*target_ptr++ = ie_in->repetition;
+		*target_ptr++ = ie_in->validity;
+	}
+	if (ie_in->sfn_present) {
+		*target_ptr++ = ie_in->sfn_value;
+	}
+	if (ie_in->channel_present) {
+		sys_put_be16(ie_in->channel, target_ptr);
+		target_ptr += 2;
+	}
+	if (ie_in->failure_timer_present) {
+		*target_ptr++ = ie_in->failure_timer & DECT_COMMON_UTILS_BIT_MASK_4BIT;
+	}
+
+	return target_ptr;
+}
+
+bool dect_phy_mac_pdu_resource_alloc_ie_decode(const uint8_t *payload_ptr, uint32_t payload_len,
+					       bool subslot_9bit,
+					       dect_phy_mac_resource_alloc_ie_t *ie_out)
+{
+	const uint8_t *end = payload_ptr + payload_len;
+	dect_phy_mac_resource_alloc_res_t *res[2] = {NULL, NULL};
+	uint8_t res_count = 0;
+
+	memset(ie_out, 0, sizeof(*ie_out));
+	if (payload_len < DECT_PHY_MAC_RESOURCE_ALLOC_RELEASE_IE_LEN) {
+		return false;
+	}
+	ie_out->alloc_type = (payload_ptr[0] >> 6) & DECT_COMMON_UTILS_BIT_MASK_2BIT;
+	if (ie_out->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE) {
+		/* No other fields are present, the other bits are ignored */
+		return true;
+	}
+	if (payload_len < DECT_PHY_MAC_RESOURCE_ALLOC_MIN_IE_LEN) {
+		return false;
+	}
+	ie_out->add = (payload_ptr[0] >> 5) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	ie_out->short_rd_id_present = (payload_ptr[0] >> 4) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	ie_out->repeat = (payload_ptr[0] >> 1) & DECT_COMMON_UTILS_BIT_MASK_3BIT;
+	ie_out->sfn_present = payload_ptr[0] & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	ie_out->channel_present = (payload_ptr[1] >> 7) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	ie_out->failure_timer_present = (payload_ptr[1] >> 6) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+	if (ie_out->repeat > DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_GROUP_SUBSLOTS) {
+		return false;
+	}
+	if (resource_alloc_has_dl(ie_out->alloc_type)) {
+		res[res_count++] = &ie_out->dl;
+	}
+	if (resource_alloc_has_ul(ie_out->alloc_type)) {
+		res[res_count++] = &ie_out->ul;
+	}
+	if (payload_len < dect_phy_mac_pdu_resource_alloc_ie_length_get(ie_out, subslot_9bit)) {
+		return false;
+	}
+
+	payload_ptr += 2;
+	for (uint8_t i = 0; i < res_count; i++) {
+		res[i]->start_subslot = 0;
+		if (subslot_9bit) {
+			res[i]->start_subslot = (*payload_ptr++ & DECT_COMMON_UTILS_BIT_MASK_1BIT)
+						<< 8;
+		}
+		res[i]->start_subslot |= *payload_ptr++;
+		res[i]->length_in_slots = (*payload_ptr >> 7) & DECT_COMMON_UTILS_BIT_MASK_1BIT;
+		res[i]->length = *payload_ptr++ & DECT_COMMON_UTILS_BIT_MASK_7BIT;
+	}
+	if (ie_out->short_rd_id_present) {
+		ie_out->short_rd_id = sys_get_be16(payload_ptr);
+		payload_ptr += 2;
+	}
+	if (resource_alloc_repeats(ie_out->repeat)) {
+		ie_out->repetition = *payload_ptr++;
+		ie_out->validity = *payload_ptr++;
+		if (ie_out->repetition == 0) {
+			/* The value 0 is not defined */
+			return false;
+		}
+	}
+	if (ie_out->sfn_present) {
+		ie_out->sfn_value = *payload_ptr++;
+	}
+	if (ie_out->channel_present) {
+		ie_out->channel = sys_get_be16(payload_ptr) & 0x1fff;
+		payload_ptr += 2;
+	}
+	if (ie_out->failure_timer_present) {
+		ie_out->failure_timer = *payload_ptr++ & DECT_COMMON_UTILS_BIT_MASK_4BIT;
+		if (dect_phy_mac_pdu_resource_alloc_failure_timer_ms(ie_out->failure_timer) == 0) {
+			return false;
+		}
+	}
+
+	return payload_ptr <= end;
+}
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+dect_phy_mac_sdu_t *dect_phy_mac_pdu_resource_alloc_sdu_alloc(
+	const dect_phy_mac_resource_alloc_ie_t *ie)
+{
+	uint8_t payload[DECT_PHY_MAC_RESOURCE_ALLOC_MAX_IE_LEN];
+	dect_phy_mac_sdu_t *sdu;
+
+	if (!dect_phy_mac_pdu_resource_alloc_ie_encode(ie, false, payload)) {
+		return NULL;
+	}
+	sdu = dect_phy_mac_sdu_alloc(0);
+	if (!sdu) {
+		return NULL;
+	}
+	sdu->mux_header = (dect_phy_mac_mux_header_t){
+		.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN,
+		.ie_type = DECT_PHY_MAC_IE_TYPE_RESOURCE_ALLOCATION_IE,
+		.payload_length = dect_phy_mac_pdu_resource_alloc_ie_length_get(ie, false),
+	};
+	sdu->message_type = DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE;
+	sdu->message.resource_alloc = *ie;
+
+	return sdu;
+}
+
+#endif
+
 uint8_t *dect_phy_mac_pdu_sdu_association_rel_encode(const dect_phy_mac_association_rel_t *req_in,
 						     uint8_t *target_ptr)
 {
@@ -1382,31 +1618,42 @@ dect_phy_mac_sdu_t *dect_phy_mac_sdu_alloc(uint16_t data_length)
 	return dect_phy_mac_mem_calloc(1, offsetof(dect_phy_mac_sdu_t, message) + message_size);
 }
 
-uint8_t *dect_phy_mac_pdu_data_sdu_encode(uint8_t *target_ptr,
-					  const dect_phy_mac_mux_header_t *mux_header,
-					  const dect_phy_mac_data_sdu_t *data_sdu,
-					  const uint8_t *payload)
+uint8_t *dect_phy_mac_pdu_data_sdu_fields_encode(uint8_t *target_ptr, uint8_t dlc_ie_type,
+						 uint8_t seg_info, uint16_t seq_nbr,
+						 uint16_t seg_offset, const uint8_t *payload,
+						 uint16_t payload_length)
 {
-	bool segmented = data_sdu->dlc_ie_type ==
-			 DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING ||
-			 data_sdu->dlc_ie_type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING ||
-			 data_sdu->dlc_ie_type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION;
+	bool segmented = dlc_ie_type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING ||
+			 dlc_ie_type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING ||
+			 dlc_ie_type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION;
 
-	ARG_UNUSED(mux_header);
-	*target_ptr = data_sdu->dlc_ie_type << 4;
+	*target_ptr = dlc_ie_type << 4;
 	if (segmented) {
-		*target_ptr++ |= (data_sdu->seg_info << 2) | ((data_sdu->seq_nbr >> 8) & 3);
-		*target_ptr++ = data_sdu->seq_nbr;
-		if (data_sdu->seg_info == DECT_PHY_MAC_DLC_SI_MIDDLE_SEGMENT ||
-		    data_sdu->seg_info == DECT_PHY_MAC_DLC_SI_LAST_SEGMENT) {
-			sys_put_be16(data_sdu->seg_offset, target_ptr);
+		*target_ptr++ |= (seg_info << 2) | ((seq_nbr >> 8) & 3);
+		*target_ptr++ = seq_nbr;
+		if (seg_info == DECT_PHY_MAC_DLC_SI_MIDDLE_SEGMENT ||
+		    seg_info == DECT_PHY_MAC_DLC_SI_LAST_SEGMENT) {
+			sys_put_be16(seg_offset, target_ptr);
 			target_ptr += 2;
 		}
 	} else {
 		target_ptr++;
 	}
-	memcpy(target_ptr, payload != NULL ? payload : data_sdu->data, data_sdu->data_length);
-	return target_ptr + data_sdu->data_length;
+	memcpy(target_ptr, payload, payload_length);
+	return target_ptr + payload_length;
+}
+
+uint8_t *dect_phy_mac_pdu_data_sdu_encode(uint8_t *target_ptr,
+					  const dect_phy_mac_mux_header_t *mux_header,
+					  const dect_phy_mac_data_sdu_t *data_sdu,
+					  const uint8_t *payload)
+{
+	ARG_UNUSED(mux_header);
+	return dect_phy_mac_pdu_data_sdu_fields_encode(target_ptr, data_sdu->dlc_ie_type,
+						       data_sdu->seg_info, data_sdu->seq_nbr,
+						       data_sdu->seg_offset,
+						       payload != NULL ? payload : data_sdu->data,
+						       data_sdu->data_length);
 }
 
 uint8_t *dect_phy_mac_pdu_padding_encode(uint8_t *target_ptr, uint16_t padding_len)
@@ -1512,6 +1759,18 @@ uint8_t *dect_phy_mac_pdu_sdus_encode(uint8_t *target_ptr, sys_dlist_t *sdu_inpu
 				target_ptr = dect_phy_mac_pdu_broadcast_ind_ie_encode(
 					&sdu_list_item->message.broadcast_ind, target_ptr);
 				break;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			case DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE: {
+				uint8_t *end = dect_phy_mac_pdu_resource_alloc_ie_encode(
+					&sdu_list_item->message.resource_alloc, false, target_ptr);
+
+				/* The creator has checked the IE */
+				if (end) {
+					target_ptr = end;
+				}
+				break;
+			}
+#endif
 			case DECT_PHY_MAC_MESSAGE_KEEP_ALIVE_IE:
 				/* No payload: the MUX header carries the whole IE */
 				break;
@@ -1826,6 +2085,24 @@ bool dect_phy_mac_pdu_sdus_decode(uint8_t *payload_ptr, uint32_t payload_len, sy
 				sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_BROADCAST_IND_IE;
 			}
 			break;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		case DECT_PHY_MAC_IE_TYPE_RESOURCE_ALLOCATION_IE:
+			handled = dect_phy_mac_pdu_resource_alloc_ie_decode(
+				mux_header.payload_ptr, mux_header.payload_length, false,
+				&sdu_list_item->message.resource_alloc);
+			if (!handled) {
+				printk("Failed to decode Resource Allocation IE\n");
+				sdu_list_item->message_type = DECT_PHY_MAC_MESSAGE_TYPE_NONE;
+				sdu_list_item->message.common_msg.data_length =
+					mux_header.payload_length;
+				memcpy(sdu_list_item->message.common_msg.data,
+				       mux_header.payload_ptr, mux_header.payload_length);
+			} else {
+				sdu_list_item->message_type =
+					DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE;
+			}
+			break;
+#endif
 		case DECT_PHY_MAC_IE_TYPE_ASSOCIATION_REQ:
 			handled = dect_phy_mac_pdu_sdu_association_req_decode(
 				mux_header.payload_ptr, mux_header.payload_length,

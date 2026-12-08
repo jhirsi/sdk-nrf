@@ -177,6 +177,7 @@ typedef enum {
 	DECT_PHY_MAC_MESSAGE_RD_CAPABILITY_IE,
 	DECT_PHY_MAC_MESSAGE_ASSOCIATION_CONTROL_IE,
 	DECT_PHY_MAC_MESSAGE_RADIO_DEVICE_STATUS_IE,
+	DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE,
 	DECT_PHY_MAC_MESSAGE_ESCAPE,
 
 	DECT_PHY_MAC_MESSAGE_PADDING,
@@ -340,6 +341,74 @@ typedef struct {
 	uint8_t status;
 	uint8_t duration;
 } dect_phy_mac_radio_device_status_ie_t;
+
+/* Resource Allocation IE, ETSI TS 103 636-4 V2.2.1 clause 6.4.3.3, Figure 6.4.3.3-1 and
+ * Tables 6.4.3.3-1 and 6.4.3.3-2. The IE has the same layout in V2.1.1.
+ */
+#define DECT_PHY_MAC_RESOURCE_ALLOC_RELEASE_IE_LEN 1
+/* Type 00 is the release IE, the others have the two bitmap octets, the first resource and the
+ * optional parts.
+ */
+#define DECT_PHY_MAC_RESOURCE_ALLOC_MIN_IE_LEN 4
+/* Both resources and all the optional parts (the 8-bit start subslots) */
+#define DECT_PHY_MAC_RESOURCE_ALLOC_MAX_IE_LEN 14
+/* Validity 0xFF: permanent until explicitly removed */
+#define DECT_PHY_MAC_RESOURCE_ALLOC_VALIDITY_PERMANENT 0xFF
+/* Length field (7 bits) */
+#define DECT_PHY_MAC_RESOURCE_ALLOC_MAX_LENGTH 127
+
+/* Allocation Type, Table 6.4.3.3-1 */
+typedef enum {
+	DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE = 0, /* 0b00, no other fields */
+	DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL = 1,      /* 0b01 */
+	DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_UL = 2,      /* 0b10 */
+	DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL = 3,   /* 0b11, the first resource is the DL */
+} dect_phy_mac_resource_alloc_type_t;
+
+/* Repeat, Table 6.4.3.3-1 */
+typedef enum {
+	DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_NONE = 0,	       /* 0b000 */
+	DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_FRAMES = 1,	       /* 0b001 */
+	DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_SUBSLOTS = 2,       /* 0b010 */
+	DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_GROUP_FRAMES = 3,   /* 0b011, with Group Assignment IE */
+	DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_GROUP_SUBSLOTS = 4, /* 0b100, with Group Assignment IE */
+} dect_phy_mac_resource_alloc_repeat_t;
+
+typedef struct {
+	/* 8 bits, or 9 bits when the IE is coded for mu above 4 */
+	uint16_t start_subslot;
+	/* Length type: false is the length in subslots, true in slots */
+	bool length_in_slots;
+	/* 7 bits */
+	uint8_t length;
+} dect_phy_mac_resource_alloc_res_t;
+
+typedef struct {
+	dect_phy_mac_resource_alloc_type_t alloc_type;
+	/* Add: the allocation is an addition to the existing allocation */
+	bool add;
+	/* ID: Short RD ID is present, the IE is sent in a beacon */
+	bool short_rd_id_present;
+	uint16_t short_rd_id;
+	dect_phy_mac_resource_alloc_repeat_t repeat;
+	/* Repetition, 1 is the next frame or subslot. Present when repeat is not NONE */
+	uint8_t repetition;
+	/* Validity in frames, 0xFF permanent. Present when repeat is not NONE */
+	uint8_t validity;
+	/* SFN: the allocation is valid from the frame sfn_value onwards */
+	bool sfn_present;
+	uint8_t sfn_value;
+	/* Channel: carrier of the allocation (13 bits), the receiving channel when not present */
+	bool channel_present;
+	uint16_t channel;
+	/* RLF: dectScheduledResourceFailure timer, code of Table 6.4.3.3-2 */
+	bool failure_timer_present;
+	uint8_t failure_timer;
+	/* Used by the types DL and DL_UL */
+	dect_phy_mac_resource_alloc_res_t dl;
+	/* Used by the types UL and DL_UL */
+	dect_phy_mac_resource_alloc_res_t ul;
+} dect_phy_mac_resource_alloc_ie_t;
 
 #define DECT_PHY_MAC_ASSOCIATION_REQ_MIN_LEN (4)
 typedef struct {
@@ -579,6 +648,9 @@ typedef union {
 	dect_phy_mac_rd_capability_ie_t rd_capability;
 	dect_phy_mac_association_control_ie_t association_control;
 	dect_phy_mac_radio_device_status_ie_t radio_status;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_resource_alloc_ie_t resource_alloc;
+#endif
 	dect_phy_mac_association_req_t association_req;
 	dect_phy_mac_association_resp_t association_resp;
 	dect_phy_mac_association_rel_t association_rel;
@@ -608,6 +680,9 @@ typedef union {
 	dect_phy_mac_rd_capability_ie_t rd_capability;
 	dect_phy_mac_association_control_ie_t association_control;
 	dect_phy_mac_radio_device_status_ie_t radio_status;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_resource_alloc_ie_t resource_alloc;
+#endif
 	dect_phy_mac_association_req_t association_req;
 	dect_phy_mac_association_resp_t association_resp;
 	dect_phy_mac_association_rel_t association_rel;
@@ -692,6 +767,33 @@ bool dect_phy_mac_pdu_radio_device_status_ie_decode(const uint8_t *payload_ptr,
  */
 uint8_t dect_phy_mac_pdu_radio_device_status_duration_code(uint32_t ms);
 uint32_t dect_phy_mac_pdu_radio_device_status_duration_ms(uint8_t code);
+
+/* Payload length of the Resource Allocation IE. subslot_9bit is true when the start subslots are
+ * coded with 9 bits, which is the case for mu above 4 (clause 6.4.3.3).
+ */
+uint16_t dect_phy_mac_pdu_resource_alloc_ie_length_get(const dect_phy_mac_resource_alloc_ie_t *ie,
+						       bool subslot_9bit);
+/* Encodes the payload, the MUX header is encoded separately. The reserved bits are written as 0.
+ * Returns NULL for a field that does not fit in its bits, a zero length or repetition, or the
+ * reserved Repeat and timer values.
+ */
+uint8_t *dect_phy_mac_pdu_resource_alloc_ie_encode(const dect_phy_mac_resource_alloc_ie_t *ie_in,
+						   bool subslot_9bit, uint8_t *target_ptr);
+/* Returns false for a short payload and for the reserved Repeat and timer values */
+bool dect_phy_mac_pdu_resource_alloc_ie_decode(const uint8_t *payload_ptr, uint32_t payload_len,
+					       bool subslot_9bit,
+					       dect_phy_mac_resource_alloc_ie_t *ie_out);
+/* Allocates an SDU with the Resource Allocation IE, with the MUX header for the payload length
+ * of the IE (mu 1, the 8-bit start subslots). Returns NULL for an IE that the encoder rejects,
+ * or when the heap is full. The caller frees the SDU with dect_phy_mac_mem_free() or gives it to
+ * dect_phy_mac_pdu_sdus_encode().
+ */
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+dect_phy_mac_sdu_t *dect_phy_mac_pdu_resource_alloc_sdu_alloc(
+	const dect_phy_mac_resource_alloc_ie_t *ie);
+#endif
+/* Milliseconds of a dectScheduledResourceFailure code of Table 6.4.3.3-2, 0 for a reserved code */
+uint32_t dect_phy_mac_pdu_resource_alloc_failure_timer_ms(uint8_t code);
 /* Returns false for a reserved ULPeriod or DLdataReception value */
 bool dect_phy_mac_pdu_association_control_ie_decode(const uint8_t *payload_ptr,
 						    uint32_t payload_len,
@@ -727,6 +829,13 @@ uint8_t *dect_phy_mac_pdu_data_sdu_encode(uint8_t *target_ptr,
 					  const dect_phy_mac_mux_header_t *mux_header,
 					  const dect_phy_mac_data_sdu_t *data_sdu,
 					  const uint8_t *payload);
+/* Encodes a DLC data SDU from its header fields, without the data buffer of
+ * dect_phy_mac_data_sdu_t, which is too big for a small stack.
+ */
+uint8_t *dect_phy_mac_pdu_data_sdu_fields_encode(uint8_t *target_ptr, uint8_t dlc_ie_type,
+						 uint8_t seg_info, uint16_t seq_nbr,
+						 uint16_t seg_offset, const uint8_t *payload,
+						 uint16_t payload_length);
 uint8_t *dect_phy_mac_pdu_padding_encode(uint8_t *target_ptr, uint16_t padding_len);
 /* Frees every SDU of a list that was not encoded */
 void dect_phy_mac_pdu_sdu_list_free(sys_dlist_t *sdus);

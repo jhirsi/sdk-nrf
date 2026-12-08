@@ -283,4 +283,16 @@ int64_t dect_phy_mac_cluster_beacon_rcv_time_shift_calculate(
 	uint64_t last_rcv_time,
 	uint64_t now_rcv_time);
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Allocates the places of the scheduled access PTs that have none, in the map of the cycle of the
+ * running cluster. The association response only reads the places, because the allocation takes
+ * longer than its deadline allows.
+ */
+void dect_phy_mac_cluster_beacon_sa_allocate(void);
+/* The same in the ctrl work queue, for the callers that cannot wait or that run in the modem
+ * callback
+ */
+void dect_phy_mac_cluster_beacon_sa_allocate_request(void);
+#endif
+
 #endif /* DECT_PHY_MAC_CLUSTER_BEACON_H */

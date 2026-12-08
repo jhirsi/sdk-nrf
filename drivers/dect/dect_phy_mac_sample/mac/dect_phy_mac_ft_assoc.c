@@ -26,6 +26,9 @@
 #include "dect_phy_mac_link.h"
 #include "dect_phy_mac_liveness.h"
 #include "dect_phy_mac_rd_id.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_sa.h"
+#endif
 
 struct dect_phy_mac_ft_assoc_pt {
 	bool in_use;
@@ -346,6 +349,10 @@ static void dect_phy_mac_ft_assoc_pt_remove_locked(struct dect_phy_mac_ft_assoc_
 	}
 	dect_phy_mac_link_peer_reset(pt->long_rd_id);
 	dect_phy_mac_security_peer_retire(pt->long_rd_id);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_sa_table_release(pt->long_rd_id);
+	dect_phy_mac_cluster_beacon_sa_allocate_request();
+#endif
 }
 
 void dect_phy_mac_ft_assoc_pt_remove(uint32_t long_rd_id)

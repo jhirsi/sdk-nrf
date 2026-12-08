@@ -37,6 +37,10 @@
 #include "dect_phy_mac_route.h"
 #include "dect_phy_mac_mesh.h"
 #include "dect_phy_mac_ft_assoc.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_sa.h"
+#include "dect_phy_mac_slot_scan.h"
+#endif
 #include "dect_phy_mac_link.h"
 #include "dect_phy_mac_security.h"
 #include "dect_phy_mac_rd_id.h"
@@ -1024,6 +1028,120 @@ static int dect_phy_mac_route_mcast_cmd(const struct shell *shell, size_t argc, 
 	return ret;
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+static int dect_phy_mac_sa_cmd(const struct shell *shell, size_t argc, char **argv)
+{
+	struct dect_phy_mac_sa_service service;
+	uint32_t long_rd_id;
+	uint32_t value;
+	int error = 0;
+	int ret;
+
+	if (argc == 2 && !strcmp(argv[1], "list")) {
+		shell_print(shell, "Scheduled access PTs: %u of %u",
+			    dect_phy_mac_sa_table_count(), DECT_PHY_MAC_SA_MAX_DEVICES);
+		for (uint8_t i = 0; i < DECT_PHY_MAC_SA_MAX_DEVICES; i++) {
+			const struct dect_phy_mac_sa_entry *entry = dect_phy_mac_sa_table_at(i);
+
+			if (!entry) {
+				break;
+			}
+			shell_print(shell, "  Long RD ID %u (0x%08x): DL %u slots, UL %u slots "
+				    "every %u frames, %s", entry->long_rd_id, entry->long_rd_id,
+				    entry->service.dl_slots, entry->service.ul_slots,
+				    entry->service.period_frames,
+				    entry->allocated ? "allocated" : "not allocated");
+		}
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "clear")) {
+		dect_phy_mac_sa_table_clear();
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "scan") && !strcmp(argv[2], "start")) {
+		ret = dect_phy_mac_slot_scan_start();
+		if (ret == -EPERM) {
+			shell_error(shell, "Scheduled access needs the throughput profile");
+		} else if (ret == -EALREADY) {
+			shell_print(shell, "Slot scan is already running");
+			ret = 0;
+		} else if (ret == -EINVAL) {
+			shell_error(shell, "Slot scan needs a running cluster");
+		} else if (ret) {
+			shell_error(shell, "sa scan start failed: %d", ret);
+		} else {
+			shell_print(shell, "Slot scan started");
+		}
+		return ret;
+	}
+	if (argc == 3 && !strcmp(argv[1], "scan") && !strcmp(argv[2], "stop")) {
+		dect_phy_mac_slot_scan_stop();
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "status")) {
+		struct dect_phy_mac_slot_scan_info info;
+
+		dect_phy_mac_slot_scan_info_get(&info);
+		shell_print(shell, "Slot scan %s, channel %u, scan status %s, %u measurements, "
+			    "%u failed", info.active ? "running" : "stopped", info.channel,
+			    info.scan_valid ? "valid" : "not valid", info.measurements,
+			    info.failures);
+		if (info.refresh_in_ms != UINT32_MAX) {
+			shell_print(shell, "  Refresh of the scan status in %u ms",
+				    info.refresh_in_ms);
+		}
+		shell_print(shell, "  Slots 0 to 23 (F free, P possible, B busy, U not measured, "
+			    "lower case: used by the FT): %s", info.classes);
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "del")) {
+		long_rd_id = shell_strtoul(argv[2], 10, &error);
+		if (error) {
+			shell_error(shell, "Invalid Long RD ID");
+			return -EINVAL;
+		}
+		ret = dect_phy_mac_sa_table_del(long_rd_id);
+		if (ret) {
+			shell_error(shell, "sa del %u failed: %d", long_rd_id, ret);
+		}
+		return ret;
+	}
+	if (argc != 6 || strcmp(argv[1], "set")) {
+		shell_error(shell, "Usage: dect mac sa set <Long RD ID> <DL slots> <UL slots> "
+			    "<period frames> | del <Long RD ID> | list | clear | scan start|stop | "
+			    "status");
+		return -EINVAL;
+	}
+	long_rd_id = shell_strtoul(argv[2], 10, &error);
+	if (error) {
+		shell_error(shell, "Invalid Long RD ID");
+		return -EINVAL;
+	}
+	value = shell_strtoul(argv[3], 10, &error);
+	service.dl_slots = MIN(value, UINT8_MAX);
+	value = shell_strtoul(argv[4], 10, &error);
+	service.ul_slots = MIN(value, UINT8_MAX);
+	value = shell_strtoul(argv[5], 10, &error);
+	service.period_frames = MIN(value, UINT16_MAX);
+	if (error) {
+		shell_error(shell, "Invalid slots or period");
+		return -EINVAL;
+	}
+	ret = dect_phy_mac_sa_table_set(long_rd_id, &service);
+	if (ret == -ENOTSUP) {
+		shell_error(shell, "Scheduled access needs the throughput profile");
+	} else if (ret) {
+		shell_error(shell, "sa set %u failed: %d (slots in a frame at most %u, period "
+			    "above 0, at least one direction)", long_rd_id, ret,
+			    DECT_PHY_MAC_SA_FRAME_SLOTS);
+	} else {
+		/* The place is searched in the work queue, and the result is in the log */
+		dect_phy_mac_cluster_beacon_sa_allocate_request();
+	}
+	return ret;
+}
+#endif
+
 static void status_print(const void *context, const char *fmt, ...);
 
 static int dect_phy_mac_mesh_cmd(const struct shell *shell, size_t argc, char **argv)
@@ -1414,6 +1532,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(mesh, NULL,
 		      "Experimental Mesh: start [--auto] [-c <channel>], stop, status, reset",
 		      dect_phy_mac_mesh_cmd, 2, 9),
+	COND_CODE_1(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS,
+		(SHELL_CMD_ARG(sa, NULL,
+			       "Scheduled access PTs of an FT: set <Long RD ID> <DL slots> "
+			       "<UL slots> <period frames>, del <Long RD ID>, list, clear, "
+			       "scan start|stop (slot measurements), status",
+			       dect_phy_mac_sa_cmd, 2, 4),),
+		())
 	SHELL_SUBCMD_SET_END);
 
 SHELL_SUBCMD_ADD((dect), mac, &mac_shell_cmd_sub,

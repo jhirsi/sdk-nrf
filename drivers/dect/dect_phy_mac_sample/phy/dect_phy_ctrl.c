@@ -35,6 +35,10 @@
 #include "dect_phy_mac_channel.h"
 #include "dect_phy_ctrl.h"
 #include "dect_phy_mac_ctrl.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_sa.h"
+#include "dect_phy_mac_slot_scan.h"
+#endif
 
 #define DECT_PHY_CTRL_STACK_SIZE CONFIG_DECT_PHY_MAC_SAMPLE_PHY_CTRL_STACK_SIZE
 #define DECT_PHY_CTRL_MSGQ_STACK_SIZE CONFIG_DECT_PHY_MAC_SAMPLE_PHY_CTRL_MSGQ_STACK_SIZE
@@ -964,6 +968,11 @@ static void dect_phy_ctrl_mdm_on_rssi_cb(const struct nrf_modem_dect_phy_rssi_ev
 	if (dect_phy_mac_channel_rssi(evt)) {
 		return;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (dect_phy_mac_slot_scan_rssi(evt)) {
+		return;
+	}
+#endif
 	if (ctrl_data.rssi_scan_ongoing || ctrl_data.rx_cmd_on_going) {
 		dect_phy_scan_rssi_cb_handle(NRF_MODEM_DECT_PHY_SUCCESS, evt);
 	} else if (ctrl_data.ext_cmd.direct_rssi_cb != NULL) {
@@ -1482,6 +1491,15 @@ int dect_phy_ctrl_rx_start(struct dect_phy_rx_cmd_params *params, bool restart)
 		dect_mac_error("Cluster channel selection ongoing; stop it before starting RX");
 		return -EBUSY;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* The RX of a command is not admitted by the radio resource controller, so it could
+	 * take the airtime of the scheduled access resources.
+	 */
+	if (!params->suspend_scheduler && dect_phy_mac_sa_table_allocated_any()) {
+		dect_mac_error("Scheduled access resources in use; RX needs the suspend option");
+		return -EBUSY;
+	}
+#endif
 
 	if (params->suspend_scheduler) {
 		dect_phy_ctrl_mdm_op_cancel_all();
@@ -1724,6 +1742,16 @@ int dect_phy_ctrl_rssi_scan_start(struct dect_phy_rssi_scan_params *params,
 			"Cluster channel selection ongoing; stop it before starting RSSI scan");
 		return -EBUSY;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* The RSSI scan of a command is not admitted by the radio resource controller, so it
+	 * could take the airtime of the scheduled access resources.
+	 */
+	if (!params->suspend_scheduler && dect_phy_mac_sa_table_allocated_any()) {
+		dect_mac_error(
+			"Scheduled access resources in use; RSSI scan needs the suspend option");
+		return -EBUSY;
+	}
+#endif
 
 	k_sem_reset(&rssi_scan_sema);
 

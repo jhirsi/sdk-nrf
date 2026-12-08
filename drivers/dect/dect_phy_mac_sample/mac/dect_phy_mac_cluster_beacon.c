@@ -51,6 +51,9 @@
 #include "dect_phy_mac_nonce.h"
 #include "dect_phy_mac_capability.h"
 #include "dect_phy_mac_rd_id.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_sa.h"
+#endif
 
 LOG_MODULE_REGISTER(dect_phy_mac_cluster_beacon, LOG_LEVEL_INF);
 
@@ -2405,6 +2408,9 @@ static int cluster_beacon_start(struct dect_phy_mac_beacon_start_params *params,
 	beacon_data.running = true;
 	k_spin_unlock(&cluster_direct_lock, key);
 	cluster_migration_start(params->beacon_channel);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_cluster_beacon_sa_allocate_request();
+#endif
 	/* Retain only a successfully installed FT schedule, independently of stop cleanup. */
 	ft_beacon_phase.valid =
 		dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_FT;
@@ -2472,6 +2478,9 @@ void dect_phy_mac_cluster_beacon_tx_stop(void)
 		beacon_data.reservation = 0;
 	}
 	dect_phy_mac_ft_assoc_clear_all();
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_sa_table_release_all();
+#endif
 }
 
 int dect_phy_mac_cluster_beacon_pause(struct dect_phy_mac_beacon_start_params *saved_params)
@@ -3080,12 +3089,198 @@ static void cluster_migration_switch_worker(struct k_work *work)
 	dect_phy_mac_cluster_beacon_reencode(false);
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Marks the slots that the subslots [start, end) of the frame take, which may go on to the next
+ * frames of the cycle. A slot that is taken already stays taken.
+ */
+static void cluster_sa_busy_subslots(struct dect_phy_mac_sa_map *map, uint16_t frame,
+				     uint16_t start, uint16_t end)
+{
+	for (uint16_t slot = start / 2; slot < (end + 1) / 2; slot++) {
+		uint16_t slot_frame = (frame + slot / DECT_PHY_MAC_SA_FRAME_SLOTS) % map->frames;
+
+		(void)dect_phy_mac_sa_map_reserve(map, slot_frame, 0,
+						  slot % DECT_PHY_MAC_SA_FRAME_SLOTS, 1);
+	}
+}
+
+/* Builds the map of the cycle of the cluster beacon with the time that the FT keeps for its own
+ * work: the frame of the beacon and the random access resource with its response window.
+ * The random access resource is in the frames from the SFN of the Random Access Resource IE,
+ * every 'repetition' frames while the validity lasts, and the response window of a request in its
+ * last slot goes on after it (ETSI TS 103 636-4 V2.2.1, clause 6.4.3.4).
+ * Frames are counted from the frame of the beacon, as the SFN of the Random Access Resource IE.
+ * The parent link of a relay is not in the map yet, so a relay has no map.
+ */
+static int cluster_sa_map_build(struct dect_phy_mac_sa_map *map)
+{
+	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
+	uint32_t interval_ms = beacon_data.start_params.beacon_interval_ms ?
+		beacon_data.start_params.beacon_interval_ms :
+		DECT_PHY_MAC_CLUSTER_BEACON_INTERVAL_MS;
+	uint16_t resp_offset;
+	uint16_t ra_start;
+	uint16_t ra_end;
+	uint16_t ra_resp_end;
+	uint8_t validity;
+	int err;
+
+	if (!beacon_data.running) {
+		return -EAGAIN;
+	}
+	/* This runs in the context of the modem callback, where a mutex cannot be locked, so the
+	 * relay is recognised by its device type and not by the tracking window of its parent.
+	 */
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_FT) {
+		return -ENOTSUP;
+	}
+	err = dect_phy_mac_sa_map_init(map, interval_ms / DECT_RADIO_FRAME_DURATION_MS);
+	if (err) {
+		return err;
+	}
+	err = dect_phy_mac_sa_map_reserve(map, 0, 0, 0, DECT_PHY_MAC_SA_FRAME_SLOTS);
+	if (err) {
+		return err;
+	}
+	validity = cluster_beacon_ra_validity(interval_ms);
+	resp_offset = beacon_data.ra_dect_delay ?
+		DECT_PHY_MAC_SA_FRAME_SUBSLOTS / 2 :
+		DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS;
+	ra_start = settings->rach.start_subslot;
+	ra_end = ra_start + settings->rach.length_slots * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+	ra_resp_end = ra_end + resp_offset + settings->rach.response_window_length + 1;
+	for (uint16_t n = 0; n < validity; n += MAX(settings->rach.repetition, 1)) {
+		uint16_t frame = DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN + n;
+
+		if (frame >= map->frames) {
+			break;
+		}
+		cluster_sa_busy_subslots(map, frame, ra_start, ra_resp_end);
+	}
+
+	return 0;
+}
+
+/* Allocates the places of the PTs of the table that have none. This builds the map of the cycle
+ * and searches it, which takes longer than the time that an association response has, so it
+ * runs in the work queue ahead of the response, when a PT is set, when the cluster starts and
+ * when a PT is released. A PT that does not get a place stays in the random access time.
+ */
+void dect_phy_mac_cluster_beacon_sa_allocate(void)
+{
+	struct dect_phy_mac_sa_map *map;
+	bool pending = false;
+	int err;
+
+	for (uint8_t i = 0; i < DECT_PHY_MAC_SA_MAX_DEVICES; i++) {
+		const struct dect_phy_mac_sa_entry *entry = dect_phy_mac_sa_table_at(i);
+
+		if (!entry) {
+			break;
+		}
+		if (!entry->allocated) {
+			pending = true;
+		}
+	}
+	if (!pending) {
+		return;
+	}
+	/* The map is large, so it is in the MAC heap only while it is needed */
+	map = dect_phy_mac_mem_alloc(sizeof(*map));
+	if (!map) {
+		dect_mac_warn("No scheduled access places: out of memory");
+		return;
+	}
+	err = cluster_sa_map_build(map);
+	if (err) {
+		dect_phy_mac_mem_free(map);
+		/* No cluster yet or a relay: the places are allocated when the cluster starts */
+		return;
+	}
+	(void)dect_phy_mac_sa_table_reserve_allocated(map, 0);
+	for (uint8_t i = 0; i < DECT_PHY_MAC_SA_MAX_DEVICES; i++) {
+		const struct dect_phy_mac_sa_entry *entry = dect_phy_mac_sa_table_at(i);
+		struct dect_phy_mac_sa_alloc alloc;
+		uint32_t long_rd_id;
+
+		if (!entry) {
+			break;
+		}
+		if (entry->allocated) {
+			continue;
+		}
+		long_rd_id = entry->long_rd_id;
+		err = dect_phy_mac_sa_table_allocate(map, long_rd_id, &alloc);
+		if (err) {
+			dect_mac_warn("No scheduled access place for the PT %u: %d", long_rd_id,
+				      err);
+			continue;
+		}
+		dect_mac_print("Scheduled access place for the PT %u: first in frame %u at slots "
+			       "%u and %u", long_rd_id, alloc.first_frame, alloc.dl_start_slot,
+			       alloc.ul_start_slot);
+	}
+	dect_phy_mac_mem_free(map);
+}
+
+static void cluster_sa_allocate_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	dect_phy_mac_cluster_beacon_sa_allocate();
+}
+
+static K_WORK_DEFINE(cluster_sa_allocate_work, cluster_sa_allocate_work_fn);
+
+void dect_phy_mac_cluster_beacon_sa_allocate_request(void)
+{
+	(void)k_work_submit_to_queue(&dect_phy_ctrl_work_q, &cluster_sa_allocate_work);
+}
+
+/* Appends the Resource Allocation IE of the scheduled access PT to the association response. This
+ * runs in the modem callback with a deadline, so it only reads the place that was allocated
+ * ahead. A PT that is not in the table, or has no place, gets nothing and stays in the random
+ * access time.
+ */
+static void cluster_sa_sdu_append(sys_dlist_t *sdu_list, uint32_t long_rd_id)
+{
+	const struct dect_phy_mac_sa_entry *found = dect_phy_mac_sa_table_get(long_rd_id);
+	struct dect_phy_mac_sa_entry entry;
+	dect_phy_mac_resource_alloc_ie_t ie;
+	dect_phy_mac_sdu_t *sdu;
+
+	if (!found) {
+		return;
+	}
+	entry = *found;
+	if (!entry.allocated) {
+		return;
+	}
+	/* The unicast response is addressed by its header, so no Short RD ID. The SFN counts from
+	 * the frame of the beacon.
+	 */
+	dect_phy_mac_sa_ie_build(&entry.service, &entry.alloc, (uint8_t)entry.alloc.first_frame,
+				 false, 0, &ie);
+	sdu = dect_phy_mac_pdu_resource_alloc_sdu_alloc(&ie);
+	if (!sdu) {
+		dect_mac_warn("No scheduled access for the child %u: IE not built", long_rd_id);
+		return;
+	}
+	sys_dlist_append(sdu_list, &sdu->dnode);
+	dect_mac_print("Scheduled access for the child %u: %u DL and %u UL slots every %u frames, "
+		       "first in frame %u at slots %u and %u",
+		       long_rd_id, entry.service.dl_slots, entry.service.ul_slots,
+		       entry.service.period_frames, entry.alloc.first_frame,
+		       entry.alloc.dl_start_slot, entry.alloc.ul_start_slot);
+}
+
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS */
+
 static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
 	struct dect_phy_commmon_op_pdc_rcv_params *rcv_params,
 	dect_phy_mac_common_header_t *common_header,
-	dect_phy_mac_association_req_t *association_req, uint8_t **target_ptr, /* In/Out */
-	union nrf_modem_dect_phy_hdr *out_phy_header, bool accepted, uint8_t peer_max_mcs,
-	uint8_t reject_cause, uint8_t harq_tx, uint8_t harq_rx)
+	dect_phy_mac_association_req_t *association_req, uint32_t peer_long_rd_id,
+	uint8_t **target_ptr /* In/Out */, union nrf_modem_dect_phy_hdr *out_phy_header,
+	bool accepted, uint8_t peer_max_mcs, uint8_t reject_cause, uint8_t harq_tx, uint8_t harq_rx)
 {
 	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
 	/* TS 103 636-4 V2.2.1, clause 6.4.3.5: respect the receiver's PHY capability. */
@@ -3174,6 +3369,11 @@ static int dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
 		dect_phy_mac_mem_free(data_sdu_list_item);
 		return err;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (accepted) {
+		cluster_sa_sdu_append(&sdu_list, peer_long_rd_id);
+	}
+#endif
 	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_ASSOCIATION_CONTROL_IE) && accepted &&
 	    association_req->control_present) {
 		/* TS 103 636-4 V2.2.1, clause 6.4.3.18: the FT may modify the association
@@ -4866,7 +5066,8 @@ void dect_phy_mac_cluster_beacon_association_req_handle(
 	}
 	/* Encode response PDU to be sent */
 	ret = dect_phy_mac_cluster_beacon_association_resp_pdu_encode(
-		rcv_params, common_header, association_req, &pdu_ptr, &phy_header, accepted,
+		rcv_params, common_header, association_req, peer_long_rd_id, &pdu_ptr,
+		&phy_header, accepted,
 		capability ? capability->max_mcs : 0, reject_cause, harq_tx, harq_rx);
 	if (ret < 0) {
 		if (accepted) {

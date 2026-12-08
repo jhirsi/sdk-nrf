@@ -63,6 +63,11 @@ zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_LINK_CTRL
 zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_ROUTE_SSR
   mac/dect_phy_mac_ssr.c
 )
+zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+  mac/dect_phy_mac_sa.c
+  mac/dect_phy_mac_slot_status.c
+  mac/dect_phy_mac_slot_scan.c
+)
 zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_SHELL
   shell/dect_phy_mac_sample_shell.c
 )

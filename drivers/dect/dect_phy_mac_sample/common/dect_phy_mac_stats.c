@@ -82,6 +82,26 @@ static struct dect_phy_mac_stats_sched_context sched_late_context;
 static uint32_t sched_span_max_us[DECT_PHY_MAC_STATS_SCHED_SPAN_COUNT];
 static uint32_t sched_deferrals[DECT_PHY_MAC_STATS_SCHED_DEFERRAL_COUNT];
 static struct stats_log_limit log_limits[DECT_PHY_MAC_STATS_LOG_COUNT];
+
+/* Operations in flight in the modem. The modem accepts at most 31. */
+#define STATS_MDM_OP_MAX 36
+
+static struct {
+	uint32_t handle;
+	uint32_t tx_bytes;
+	bool used;
+} mdm_ops[STATS_MDM_OP_MAX];
+struct stats_mdm {
+	uint32_t in_flight;
+	uint32_t in_flight_peak;
+	uint32_t tx_in_flight;
+	uint32_t tx_in_flight_peak;
+	uint32_t tx_bytes;
+	uint32_t tx_bytes_peak;
+	uint32_t tx_bytes_largest;
+	uint32_t table_full;
+};
+static struct stats_mdm mdm_stats;
 /* Radio time reserved by the scheduler, by operation class, since boot or the latest reset */
 static uint64_t airtime_ticks[DECT_PHY_MAC_STATS_OP_COUNT];
 static uint32_t airtime_ops[DECT_PHY_MAC_STATS_OP_COUNT];
@@ -243,6 +263,56 @@ void dect_phy_mac_stats_sched_deferred(enum dect_phy_mac_stats_sched_deferral re
 	k_spin_unlock(&stats_lock, key);
 }
 
+void dect_phy_mac_stats_mdm_op_submitted(uint32_t handle, uint32_t tx_bytes)
+{
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+	int free_index = -1;
+
+	for (int i = 0; i < STATS_MDM_OP_MAX; i++) {
+		if (!mdm_ops[i].used) {
+			free_index = i;
+			break;
+		}
+	}
+	if (free_index < 0) {
+		mdm_stats.table_full++;
+		k_spin_unlock(&stats_lock, key);
+		return;
+	}
+	mdm_ops[free_index].used = true;
+	mdm_ops[free_index].handle = handle;
+	mdm_ops[free_index].tx_bytes = tx_bytes;
+	mdm_stats.in_flight++;
+	mdm_stats.in_flight_peak = MAX(mdm_stats.in_flight_peak, mdm_stats.in_flight);
+	if (tx_bytes) {
+		mdm_stats.tx_in_flight++;
+		mdm_stats.tx_bytes += tx_bytes;
+		mdm_stats.tx_in_flight_peak = MAX(mdm_stats.tx_in_flight_peak,
+						  mdm_stats.tx_in_flight);
+		mdm_stats.tx_bytes_peak = MAX(mdm_stats.tx_bytes_peak, mdm_stats.tx_bytes);
+		mdm_stats.tx_bytes_largest = MAX(mdm_stats.tx_bytes_largest, tx_bytes);
+	}
+	k_spin_unlock(&stats_lock, key);
+}
+
+void dect_phy_mac_stats_mdm_op_completed(uint32_t handle)
+{
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+	for (int i = 0; i < STATS_MDM_OP_MAX; i++) {
+		if (mdm_ops[i].used && mdm_ops[i].handle == handle) {
+			mdm_ops[i].used = false;
+			mdm_stats.in_flight--;
+			if (mdm_ops[i].tx_bytes) {
+				mdm_stats.tx_in_flight--;
+				mdm_stats.tx_bytes -= mdm_ops[i].tx_bytes;
+			}
+			break;
+		}
+	}
+	k_spin_unlock(&stats_lock, key);
+}
+
 void dect_phy_mac_stats_rx_crc(bool pdc, uint16_t transmitter_short_rd_id)
 {
 	k_spinlock_key_t key;
@@ -345,6 +415,12 @@ void dect_phy_mac_stats_reset(void)
 	memset(airtime_ticks, 0, sizeof(airtime_ticks));
 	memset(airtime_ops, 0, sizeof(airtime_ops));
 	airtime_start_ms = k_uptime_get();
+	/* The operations in flight stay, the peaks start from them */
+	mdm_stats.in_flight_peak = mdm_stats.in_flight;
+	mdm_stats.tx_in_flight_peak = mdm_stats.tx_in_flight;
+	mdm_stats.tx_bytes_peak = mdm_stats.tx_bytes;
+	mdm_stats.tx_bytes_largest = 0;
+	mdm_stats.table_full = 0;
 	k_spin_unlock(&stats_lock, key);
 }
 
@@ -427,6 +503,7 @@ void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 	struct dect_phy_mac_stats_sched_context late_context;
 	struct stats_crc_peer peers[STATS_CRC_PEER_COUNT];
 	k_spinlock_key_t key;
+	struct stats_mdm mdm_snapshot;
 	bool any_operation = false;
 
 	for (int c = 0; c < DECT_PHY_MAC_STATS_OP_COUNT; c++) {
@@ -449,6 +526,19 @@ void dect_phy_mac_stats_print(dect_phy_mac_print_fn print, const void *context)
 	k_spin_unlock(&stats_lock, key);
 
 	stats_airtime_print(print, context);
+	key = k_spin_lock(&stats_lock);
+	mdm_snapshot = mdm_stats;
+	k_spin_unlock(&stats_lock, key);
+	if (mdm_snapshot.in_flight_peak) {
+		print(context, "Operations in the modem (it accepts 31): now %u, at most %u; "
+		      "TX now %u (%u bytes of data), at most %u (%u bytes), largest TX data %u "
+		      "bytes%s",
+		      mdm_snapshot.in_flight, mdm_snapshot.in_flight_peak,
+		      mdm_snapshot.tx_in_flight, mdm_snapshot.tx_bytes,
+		      mdm_snapshot.tx_in_flight_peak, mdm_snapshot.tx_bytes_peak,
+		      mdm_snapshot.tx_bytes_largest,
+		      mdm_snapshot.table_full ? ", some operations not counted" : "");
+	}
 	print(context, "Error statistics (counted since boot or since the latest reset):");
 	if (!any_operation && !crc_pcc && !crc_pdc && !gate_total &&
 	    !dect_phy_mac_stats_get(DECT_PHY_MAC_STATS_SCHED_OVERLAP) &&

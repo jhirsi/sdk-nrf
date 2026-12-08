@@ -147,6 +147,10 @@ struct dect_phy_common_op_event_msgq_item {
 #define DECT_PHY_MAC_NWB_LISTEN_HANDLE_START 800000U
 #define DECT_PHY_MAC_NWB_LISTEN_HANDLE_END   899999U
 
+/* RSSI measurements of the slots for scheduled access */
+#define DECT_PHY_MAC_SLOT_SCAN_HANDLE_START 900000U
+#define DECT_PHY_MAC_SLOT_SCAN_HANDLE_END   999999U
+
 /* DLC TX attempts of the PT */
 #define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START 0x5E000001U
 #define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END   0x5EFFFFFFU

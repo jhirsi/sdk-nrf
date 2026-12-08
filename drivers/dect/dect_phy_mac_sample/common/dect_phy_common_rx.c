@@ -12,6 +12,7 @@
 #include <nrf_modem_dect_phy.h>
 
 #include "dect_phy_common_rx.h"
+#include "dect_phy_mac_stats.h"
 
 /* Phy handle to channel mapping table */
 static struct {
@@ -70,7 +71,13 @@ int dect_phy_common_rx_op_handle_to_channel_get(uint32_t handle, uint16_t *chann
 
 int dect_phy_common_rx_op(const struct nrf_modem_dect_phy_rx_params *rx)
 {
-	dect_phy_common_rx_op_handle_to_channel_set(rx->handle, rx->carrier);
+	int err;
 
-	return nrf_modem_dect_phy_rx(rx);
+	dect_phy_common_rx_op_handle_to_channel_set(rx->handle, rx->carrier);
+	err = nrf_modem_dect_phy_rx(rx);
+	if (!err) {
+		dect_phy_mac_stats_mdm_op_submitted(rx->handle, 0);
+	}
+
+	return err;
 }

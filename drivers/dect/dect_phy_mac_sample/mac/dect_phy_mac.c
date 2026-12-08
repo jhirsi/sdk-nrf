@@ -408,6 +408,34 @@ static void dect_phy_mac_message_print(dect_phy_mac_message_type_t message_type,
 		dect_mac_print("      Received Keep Alive IE");
 		break;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	case DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE: {
+		const dect_phy_mac_resource_alloc_ie_t *ra = &message->resource_alloc;
+
+		dect_mac_print("      Received Resource Allocation IE:");
+		if (ra->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE) {
+			dect_mac_print("        Release of all scheduled resources");
+			break;
+		}
+		if (ra->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL ||
+		    ra->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL) {
+			dect_mac_print("        DL: start subslot %u, length %u %s",
+				       ra->dl.start_subslot, ra->dl.length,
+				       ra->dl.length_in_slots ? "slots" : "subslots");
+		}
+		if (ra->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_UL ||
+		    ra->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL) {
+			dect_mac_print("        UL: start subslot %u, length %u %s",
+				       ra->ul.start_subslot, ra->ul.length,
+				       ra->ul.length_in_slots ? "slots" : "subslots");
+		}
+		dect_mac_print("        Repeat %d, repetition %u, validity %u, SFN %s %u%s",
+			       ra->repeat, ra->repetition, ra->validity,
+			       ra->sfn_present ? "from" : "now", ra->sfn_value,
+			       ra->add ? ", addition to the existing" : "");
+		break;
+	}
+#endif
 	case DECT_PHY_MAC_MESSAGE_PADDING: {
 		dect_mac_print("      Received padding data, len %d, payload is not printed",
 			   message->common_msg.data_length);
@@ -953,6 +981,21 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				dect_phy_mac_client_radio_status_rx(
 					rcv_params->last_received_pcc_transmitter_short_rd_id,
 					&sdu_list_item->message.radio_status);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			} else if (sdu_list_item->message_type ==
+				   DECT_PHY_MAC_MESSAGE_RESOURCE_ALLOCATION_IE) {
+				const dect_phy_mac_resource_alloc_ie_t *alloc =
+					&sdu_list_item->message.resource_alloc;
+
+				/* The PT does not use the scheduled resources yet */
+				dect_mac_print("Resource Allocation IE from the FT: type %d, "
+					       "DL subslot %u length %u, UL subslot %u length %u, "
+					       "repetition %u, validity %u, SFN %u",
+					       alloc->alloc_type, alloc->dl.start_subslot,
+					       alloc->dl.length, alloc->ul.start_subslot,
+					       alloc->ul.length, alloc->repetition,
+					       alloc->validity, alloc->sfn_value);
+#endif
 			} else if (sdu_list_item->message_type ==
 				   DECT_PHY_MAC_MESSAGE_BROADCAST_IND_IE) {
 				if (dect_phy_mac_broadcast_ind_is_own_paging(
