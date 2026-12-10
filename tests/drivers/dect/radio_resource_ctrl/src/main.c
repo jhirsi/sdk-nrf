@@ -337,4 +337,82 @@ ZTEST(radio_resource_ctrl, test_scheduled_role_occurrence_is_acquired_like_other
 	zassert_equal(dect_radio_resource_ctrl_reserve(&envelope, &reservation), -EINVAL);
 }
 
+ZTEST(radio_resource_ctrl, test_place_windows_overlap_a_reservation_that_yields)
+{
+	struct dect_radio_resource_ctrl_window block = window(1000, 800, 5000);
+	struct dect_radio_resource_ctrl_window place = window(1200, 100, 5000);
+	struct dect_radio_resource_ctrl_window occurrence = window(1200, 40, 0);
+	struct dect_radio_resource_ctrl_window cluster_op = window(1500, 40, 0);
+	dect_radio_resource_ctrl_token_t block_token;
+	dect_radio_resource_ctrl_token_t place_token;
+	dect_radio_resource_ctrl_token_t token;
+
+	block.owner.role = DECT_RADIO_RESOURCE_CTRL_CLUSTER;
+	place.owner.role = DECT_RADIO_RESOURCE_CTRL_PARENT;
+	place.owner.link_id = 0x1234;
+	occurrence.owner = place.owner;
+	cluster_op.owner = block.owner;
+	/* The window of another role meets the block */
+	block.yields_to_place = false;
+	block_token = reserve(block);
+	zassert_false(dect_radio_resource_ctrl_available(&place));
+	zassert_ok(dect_radio_resource_ctrl_cancel(block_token));
+	/* A window that is not in a place does not overlap a block that yields */
+	block.yields_to_place = true;
+	block_token = reserve(block);
+	zassert_false(dect_radio_resource_ctrl_available(&place));
+	/* A window in a place does, and an operation in it too */
+	place.in_place = true;
+	zassert_true(dect_radio_resource_ctrl_available(&place));
+	place_token = reserve(place);
+	zassert_ok(dect_radio_resource_ctrl_acquire(place_token, &occurrence, &token));
+	track(token);
+	/* An operation of the block that meets the window in the place is refused */
+	cluster_op.start = 1210;
+	zassert_equal(dect_radio_resource_ctrl_acquire(block_token, &cluster_op, &token), -EBUSY);
+	/* and one that does not meet it is admitted */
+	cluster_op.start = 1600;
+	zassert_ok(dect_radio_resource_ctrl_acquire(block_token, &cluster_op, &token));
+	track(token);
+	/* A window in a place of another owner than the block that does not yield stays refused */
+	zassert_ok(dect_radio_resource_ctrl_cancel(block_token));
+	block.yields_to_place = false;
+	zassert_equal(dect_radio_resource_ctrl_reserve(&block, &token), -EBUSY);
+}
+
+ZTEST(radio_resource_ctrl, test_operation_reach_extends_where_operations_are_admitted)
+{
+	struct dect_radio_resource_ctrl_window block = window(1000, 200, 5000);
+	struct dect_radio_resource_ctrl_window other = window(1500, 100, 5000);
+	struct dect_radio_resource_ctrl_window inside = window(1100, 50, 0);
+	struct dect_radio_resource_ctrl_window reach = window(2000, 50, 0);
+	struct dect_radio_resource_ctrl_window beyond = window(3600, 50, 0);
+	dect_radio_resource_ctrl_token_t block_token;
+	dect_radio_resource_ctrl_token_t token;
+
+	block.owner.role = DECT_RADIO_RESOURCE_CTRL_CLUSTER;
+	inside.owner = block.owner;
+	reach.owner = block.owner;
+	beyond.owner = block.owner;
+	block_token = reserve(block);
+	/* Without a reach, an operation after the end of the block is not in the envelope */
+	zassert_equal(dect_radio_resource_ctrl_acquire(block_token, &reach, &token), -EINVAL);
+	zassert_ok(dect_radio_resource_ctrl_cancel(block_token));
+
+	/* With the reach, it is admitted, and the reach is not reserved for the owner */
+	block.operation_reach = 2000;
+	block_token = reserve(block);
+	zassert_true(dect_radio_resource_ctrl_available(&other));
+	zassert_ok(dect_radio_resource_ctrl_acquire(block_token, &inside, &token));
+	track(token);
+	zassert_ok(dect_radio_resource_ctrl_acquire(block_token, &reach, &token));
+	track(token);
+	/* The operations of the reach are checked against the others as any operation is */
+	other.start = 2020;
+	other.period = 0;
+	zassert_false(dect_radio_resource_ctrl_available(&other));
+	/* and an operation after the reach is not in the envelope */
+	zassert_equal(dect_radio_resource_ctrl_acquire(block_token, &beyond, &token), -EINVAL);
+}
+
 ZTEST_SUITE(radio_resource_ctrl, NULL, NULL, NULL, after, NULL);

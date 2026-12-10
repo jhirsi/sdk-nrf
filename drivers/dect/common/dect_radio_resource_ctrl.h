@@ -46,6 +46,21 @@ struct dect_radio_resource_ctrl_window {
 	uint32_t before;
 	uint32_t after;
 	uint16_t channel;
+	/* Time past the end of the duration, in which operations of the owner may be acquired. It
+	 * is not reserved: the operations in it are checked against every other window, as the
+	 * operations of any envelope are. A cluster has a block that its protocol keeps free, and
+	 * operations in the rest of the cycle, such as the receptions of the places.
+	 */
+	uint32_t operation_reach;
+	/* A reservation that yields to scheduled access places: a window that is in_place may
+	 * overlap it (and an operation acquired in such a window too). The owner of the
+	 * reservation keeps its own operations away from the places, because an operation that is
+	 * acquired is checked against every other window as usual. The relay is the case: its
+	 * cluster reservation is one block of time, and its PT has the places of its parent in it.
+	 */
+	bool yields_to_place;
+	/* The window is in a scheduled access place of its owner, see yields_to_place */
+	bool in_place;
 };
 
 typedef uint64_t dect_radio_resource_ctrl_token_t;

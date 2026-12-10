@@ -198,6 +198,18 @@ static int entry_add(const struct dect_radio_resource_ctrl_window *window,
 	return -ENOMEM;
 }
 
+/* A block that yields to the places (the frames of the own cluster of a relay, in the reservation
+ * or when it is acquired for an occurrence) and a window in a place do not conflict, for either
+ * of them being the one that is added. The window in a place has been checked against the busy
+ * slots of the block, which are only a part of its frames.
+ */
+static bool place_exempt(const struct dect_radio_resource_ctrl_window *window,
+			 const struct radio_entry *entry)
+{
+	return (entry->window.yields_to_place && window->in_place) ||
+	       (window->yields_to_place && entry->window.in_place);
+}
+
 static bool conflicts(const struct dect_radio_resource_ctrl_window *window,
 		      dect_radio_resource_ctrl_token_t ignore)
 {
@@ -208,7 +220,7 @@ static bool conflicts(const struct dect_radio_resource_ctrl_window *window,
 		    (ignore && entry->reservation == ignore)) {
 			continue;
 		}
-		if (windows_overlap(window, &entry->window)) {
+		if (windows_overlap(window, &entry->window) && !place_exempt(window, entry)) {
 			return true;
 		}
 	}
@@ -311,7 +323,8 @@ static bool contains(const struct dect_radio_resource_ctrl_window *envelope,
 {
 	uint64_t start = window->start - window->before;
 	uint64_t base = envelope->start - envelope->before;
-	uint64_t length = envelope->duration + envelope->before + envelope->after;
+	uint64_t length = envelope->duration + envelope->operation_reach + envelope->before +
+			  envelope->after;
 	uint64_t duration = window->duration + window->before + window->after;
 
 	if (start < base || duration > length) {
@@ -352,6 +365,14 @@ int dect_radio_resource_ctrl_acquire(dect_radio_resource_ctrl_token_t reservatio
 			}
 			struct dect_radio_resource_ctrl_window candidate = *window;
 			struct dect_radio_resource_ctrl_window occupied = entry->window;
+
+			/* An operation in a place of its envelope may be over a reservation that
+			 * yields to the places.
+			 */
+			candidate.in_place = envelope->window.in_place;
+			if (place_exempt(&candidate, entry)) {
+				continue;
+			}
 
 			/* The envelope guards other owners. Its protocol supplies internal
 			 * TX/RX transition timing, without charging the guard twice.
