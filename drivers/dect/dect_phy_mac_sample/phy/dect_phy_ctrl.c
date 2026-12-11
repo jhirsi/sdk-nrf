@@ -42,7 +42,12 @@
 
 #define DECT_PHY_CTRL_STACK_SIZE CONFIG_DECT_PHY_MAC_SAMPLE_PHY_CTRL_STACK_SIZE
 #define DECT_PHY_CTRL_MSGQ_STACK_SIZE CONFIG_DECT_PHY_MAC_SAMPLE_PHY_CTRL_MSGQ_STACK_SIZE
-#define DECT_PHY_CTRL_PRIORITY	 K_PRIO_COOP(9) /* -7 */
+/* Modem event dispatch runs one cooperative priority above the control work queue so RX and
+ * op-complete events drain and release MAC heap buffers ahead of queued work, while staying below
+ * the PHY API scheduler thread.
+ */
+#define DECT_PHY_CTRL_MSGQ_PRIORITY K_PRIO_COOP(8) /* -8 */
+#define DECT_PHY_CTRL_PRIORITY	    K_PRIO_COOP(9) /* -7 */
 K_THREAD_STACK_DEFINE(dect_phy_ctrl_th_stack, DECT_PHY_CTRL_STACK_SIZE);
 
 /* The modem event handler runs in interrupt context and keeps two PDU buffers on the stack. */
@@ -868,7 +873,12 @@ static void dect_phy_ctrl_msgq_thread_handler(void)
 
 K_THREAD_DEFINE(dect_phy_ctrl_msgq_th, DECT_PHY_CTRL_MSGQ_STACK_SIZE,
 		dect_phy_ctrl_msgq_thread_handler,
-		NULL, NULL, NULL, DECT_PHY_CTRL_PRIORITY, 0, 0);
+		NULL, NULL, NULL, DECT_PHY_CTRL_MSGQ_PRIORITY, 0, 0);
+
+bool dect_phy_ctrl_is_msgq_thread(void)
+{
+	return k_current_get() == dect_phy_ctrl_msgq_th;
+}
 
 /**************************************************************************************************/
 

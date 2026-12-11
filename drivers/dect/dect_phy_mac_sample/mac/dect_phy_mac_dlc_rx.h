@@ -37,6 +37,16 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 			      const dect_phy_mac_data_sdu_t *segment,
 			      struct dect_phy_mac_dlc_rx_result *result);
 
+/* Same as dect_phy_mac_dlc_rx_receive, but allocates *result_out from the MAC heap only when a
+ * complete SDU is ready, sized to the actual SDU length. The caller frees *result_out when the
+ * return value is 1.
+ */
+int dect_phy_mac_dlc_rx_receive_alloc(const dect_phy_mac_type_header_t *type,
+				      const dect_phy_mac_common_header_t *common,
+				      uint16_t short_id, uint8_t short_network, uint8_t flow,
+				      const dect_phy_mac_data_sdu_t *segment,
+				      struct dect_phy_mac_dlc_rx_result **result_out);
+
 void dect_phy_mac_dlc_rx_peer_reset(uint32_t peer);
 
 /* Drop the reassembly slot after the complete SDU has been handed to routing/L2. */

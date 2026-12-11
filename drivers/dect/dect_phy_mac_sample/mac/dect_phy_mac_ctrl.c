@@ -18,6 +18,7 @@
 
 #include "dect_phy_mac_sample_log.h"
 #include "dect_phy_mac_stats.h"
+#include "dect_phy_mac_sa.h"
 
 #include "dect_common.h"
 #include "dect_common_utils.h"
@@ -1159,6 +1160,18 @@ void dect_phy_mac_ctrl_th_phy_api_mdm_op_complete_cb(
 	bool harq_rx_completed = false;
 
 	dect_phy_mac_client_harq_op_completed(params);
+#endif
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (DECT_PHY_MAC_SA_DL_TX_HANDLE_IN_RANGE(params->handle)) {
+		dect_phy_mac_sa_burst_stat_add(params->status == NRF_MODEM_DECT_PHY_SUCCESS ?
+					       DECT_PHY_MAC_SA_STAT_FT_DL_TX_DONE :
+					       DECT_PHY_MAC_SA_STAT_FT_DL_TX_FAILED, 1);
+	} else if (DECT_PHY_MAC_SA_DL_RX_HANDLE_IN_RANGE(params->handle)) {
+		dect_phy_mac_sa_burst_stat_add(params->status == NRF_MODEM_DECT_PHY_SUCCESS ?
+					       DECT_PHY_MAC_SA_STAT_PT_DL_RX_DONE :
+					       DECT_PHY_MAC_SA_STAT_PT_DL_RX_FAILED, 1);
+	}
 #endif
 
 	if (params->status != NRF_MODEM_DECT_PHY_SUCCESS) {

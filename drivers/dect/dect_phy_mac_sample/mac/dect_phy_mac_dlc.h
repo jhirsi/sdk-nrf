@@ -52,6 +52,17 @@ int dect_phy_mac_dlc_tx_queue_add_routed(struct dect_phy_mac_dlc_tx_queue *queue
 int dect_phy_mac_dlc_tx_queue_add_extension(struct dect_phy_mac_dlc_tx_queue *queue,
 					  const uint8_t *data, uint16_t data_len);
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Copies a Resource Allocation IE to the end of the queue. The IE is sent as a MAC IE in the
+ * next TX occasion, in the order of the queue, and has no DLC header or sequence number.
+ * Returns -ENOBUFS if the queue is full and -ENOMEM if out of heap.
+ */
+int dect_phy_mac_dlc_tx_queue_add_resource_alloc(struct dect_phy_mac_dlc_tx_queue *queue,
+						 const dect_phy_mac_resource_alloc_ie_t *ie);
+/* True if any queued item is a MAC Resource Allocation IE */
+bool dect_phy_mac_dlc_tx_queue_has_resource_alloc(struct dect_phy_mac_dlc_tx_queue *queue);
+#endif
+
 void dect_phy_mac_dlc_tx_queue_flush(struct dect_phy_mac_dlc_tx_queue *queue);
 
 /* Takes the next DLC sequence number for a complete SDU sent outside the queue */

@@ -5,11 +5,13 @@
  */
 
 #include <errno.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "dect_common.h"
 #include "dect_common_settings.h"
 #include "dect_phy_mac_sample_log.h"
+#include "dect_phy_mac_mem.h"
 #include "dect_phy_mac_dlc_rx.h"
 #include "dect_phy_mac_client.h"
 #include "dect_phy_mac_ft_assoc.h"
@@ -190,7 +192,8 @@ static void dlc_rx_context_init(struct dlc_rx_context *context, uint32_t network
 
 static int dlc_rx_store(struct dlc_rx_context *context,
 			const dect_phy_mac_data_sdu_t *segment,
-			struct dect_phy_mac_dlc_rx_result *result)
+			struct dect_phy_mac_dlc_rx_result *result,
+			struct dect_phy_mac_dlc_rx_result **result_out)
 {
 	bool first = segment->seg_info == DECT_PHY_MAC_DLC_SI_FIRST_SEGMENT ||
 		     segment->seg_info == DECT_PHY_MAC_DLC_SI_COMPLETE;
@@ -231,22 +234,34 @@ static int dlc_rx_store(struct dlc_rx_context *context,
 	context->high_water = MAX(context->high_water, end);
 	if (context->first && context->last && context->received == context->length &&
 	    !context->delivered) {
+		struct dect_phy_mac_dlc_rx_result *dst = result;
+
+		if (!dst) {
+			dst = dect_phy_mac_mem_alloc(
+				offsetof(struct dect_phy_mac_dlc_rx_result, data) +
+				context->length);
+			if (!dst) {
+				return -ENOMEM;
+			}
+			*result_out = dst;
+		}
 		context->delivered = true;
-		result->peer = context->peer;
-		result->routed = context->type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING;
-		result->extension = context->type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION;
-		result->length = context->length;
-		memcpy(result->data, context->data, context->length);
+		dst->peer = context->peer;
+		dst->routed = context->type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITH_ROUTING;
+		dst->extension = context->type == DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION;
+		dst->length = context->length;
+		memcpy(dst->data, context->data, context->length);
 		return 1;
 	}
 	return 0;
 }
 
-int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
-			      const dect_phy_mac_common_header_t *common,
-			      uint16_t short_id, uint8_t short_network, uint8_t flow,
-			      const dect_phy_mac_data_sdu_t *segment,
-			      struct dect_phy_mac_dlc_rx_result *result)
+static int dlc_rx_receive_impl(const dect_phy_mac_type_header_t *type,
+			       const dect_phy_mac_common_header_t *common,
+			       uint16_t short_id, uint8_t short_network, uint8_t flow,
+			       const dect_phy_mac_data_sdu_t *segment,
+			       struct dect_phy_mac_dlc_rx_result *result,
+			       struct dect_phy_mac_dlc_rx_result **result_out)
 {
 	int ret = -EINVAL;
 	uint32_t peer;
@@ -254,7 +269,10 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 	uint32_t network = dect_common_settings_ref_get()->common.network_id;
 	uint32_t local = dect_common_settings_ref_get()->common.transmitter_id;
 
-	if (!type || !common || !segment || !result) {
+	if (result_out) {
+		*result_out = NULL;
+	}
+	if (!type || !common || !segment || (!result && !result_out)) {
 		goto rejected;
 	}
 	if (short_network != (network & 0xff) ||
@@ -351,7 +369,7 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 	if (!existing) {
 		dlc_rx_context_init(context, network, local, peer, flow, segment, now);
 	}
-	ret = dlc_rx_store(context, segment, result);
+	ret = dlc_rx_store(context, segment, result, result_out);
 	if (ret == -EBADMSG && existing && !context->delivered) {
 		/* Project-specific: the sequence number wrapped around while the context of an SDU
 		 * with a lost fragment was waiting. The segment belongs to a new SDU, so the stale
@@ -359,7 +377,7 @@ int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
 		 */
 		dlc_rx_context_init(context, network, local, peer, flow, segment, now);
 		rx.stale_restarts++;
-		ret = dlc_rx_store(context, segment, result);
+		ret = dlc_rx_store(context, segment, result, result_out);
 	}
 	if (ret < 0) {
 		context->used = false;
@@ -382,6 +400,26 @@ rejected:
 	dect_mac_warn("DLC service 1 RX rejected (short RD ID %u, flow %u): %d",
 		  short_id, flow, ret);
 	return ret;
+}
+
+int dect_phy_mac_dlc_rx_receive(const dect_phy_mac_type_header_t *type,
+			      const dect_phy_mac_common_header_t *common,
+			      uint16_t short_id, uint8_t short_network, uint8_t flow,
+			      const dect_phy_mac_data_sdu_t *segment,
+			      struct dect_phy_mac_dlc_rx_result *result)
+{
+	return dlc_rx_receive_impl(type, common, short_id, short_network, flow, segment, result,
+				   NULL);
+}
+
+int dect_phy_mac_dlc_rx_receive_alloc(const dect_phy_mac_type_header_t *type,
+				      const dect_phy_mac_common_header_t *common,
+				      uint16_t short_id, uint8_t short_network, uint8_t flow,
+				      const dect_phy_mac_data_sdu_t *segment,
+				      struct dect_phy_mac_dlc_rx_result **result_out)
+{
+	return dlc_rx_receive_impl(type, common, short_id, short_network, flow, segment, NULL,
+				   result_out);
 }
 
 void dect_phy_mac_dlc_rx_status_print(dect_phy_mac_print_fn print, const void *context)

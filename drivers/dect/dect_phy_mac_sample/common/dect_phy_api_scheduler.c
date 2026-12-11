@@ -1268,6 +1268,7 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 					.start = admission_start,
 					.duration = duration,
 					.channel = carrier,
+					.in_place = conf->radio_in_place,
 				};
 
 				if (transition > UINT32_MAX) {

@@ -1046,11 +1046,19 @@ static int dect_phy_mac_sa_cmd(const struct shell *shell, size_t argc, char **ar
 			if (!entry) {
 				break;
 			}
-			shell_print(shell, "  Long RD ID %u (0x%08x): DL %u slots, UL %u slots "
-				    "every %u frames, %s", entry->long_rd_id, entry->long_rd_id,
-				    entry->service.dl_slots, entry->service.ul_slots,
-				    entry->service.period_frames,
-				    entry->allocated ? "allocated" : "not allocated");
+			shell_print(shell, "  Long RD ID %u (0x%08x): %s, %s",
+				    entry->long_rd_id, entry->long_rd_id,
+				    entry->automatic ? "share" : "set",
+				    entry->allocated ? "places:" : "not allocated");
+			for (uint8_t p = 0; p < entry->place_count; p++) {
+				const struct dect_phy_mac_sa_place *place = &entry->places[p];
+
+				shell_print(shell, "    DL %u slots from slot %u, UL %u slots from "
+					    "slot %u, every %u frames from the frame %u",
+					    place->service.dl_slots, place->alloc.dl_start_slot,
+					    place->service.ul_slots, place->alloc.ul_start_slot,
+					    place->service.period_frames, place->alloc.first_frame);
+			}
 		}
 		return 0;
 	}
@@ -1108,8 +1116,8 @@ static int dect_phy_mac_sa_cmd(const struct shell *shell, size_t argc, char **ar
 	}
 	if (argc != 6 || strcmp(argv[1], "set")) {
 		shell_error(shell, "Usage: dect mac sa set <Long RD ID> <DL slots> <UL slots> "
-			    "<period frames> | del <Long RD ID> | list | clear | scan start|stop | "
-			    "status");
+			    "<period frames> | del <Long RD ID> | list | clear | "
+			    "scan start|stop | status");
 		return -EINVAL;
 	}
 	long_rd_id = shell_strtoul(argv[2], 10, &error);
@@ -1204,7 +1212,9 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	struct dect_phy_mac_radio_status radio;
 	struct dect_phy_mac_mem_stats mem;
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
 	struct dect_phy_mac_sample_l2_tx_stats l2_tx;
+#endif
 	struct dect_phy_mac_route_stats route;
 
 	dect_phy_mac_radio_status_get(&radio);
@@ -1227,11 +1237,13 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 			   mem.alloc_failures);
 	}
 
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
 	dect_phy_mac_sample_l2_tx_stats_get(&l2_tx);
 	shell_print(shell, "  L2 TX: %u sends waited for MAC queue room (up to %u ms), %u gave up; "
 		   "TX data buffers %u of %u free, %u at most in use",
 		   l2_tx.waits, l2_tx.max_wait_ms, l2_tx.giveups, l2_tx.tx_bufs_free,
 		   l2_tx.tx_bufs_total, l2_tx.tx_bufs_max_used);
+#endif
 
 	dect_phy_mac_route_stats_get(&route);
 	shell_print(shell, "  Relay: %u SDUs forwarded, dropped after ACK: %u queue full, "
@@ -1245,6 +1257,9 @@ static void dect_phy_mac_status_cmd(const struct shell *shell, size_t argc, char
 	dect_phy_mac_nwb_status_print(status_print, shell, k_uptime_get());
 	dect_phy_mac_client_status_print(status_print, shell);
 	dect_phy_mac_ft_assoc_status_print(status_print, shell);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_sa_status_print(status_print, shell);
+#endif
 	dect_phy_mac_dlc_rx_status_print(status_print, shell);
 	dect_phy_mac_link_status_print(status_print, shell);
 	dect_phy_mac_nbr_status_print(status_print, shell);

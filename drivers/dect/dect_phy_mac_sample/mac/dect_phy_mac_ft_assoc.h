@@ -81,6 +81,8 @@ void dect_phy_mac_ft_assoc_pt_ul_period_set(uint32_t long_rd_id, uint32_t ul_per
 bool dect_phy_mac_ft_assoc_pt_is_associated(uint32_t long_rd_id);
 bool dect_phy_mac_ft_assoc_peer_matches(uint32_t id, uint16_t short_id);
 bool dect_phy_mac_ft_assoc_peer_is_ft(uint32_t id);
+/* The PT operates in the FT mode, or has told in its RD Capability IE that it can (FT and PT). */
+bool dect_phy_mac_ft_assoc_peer_relay_capable(uint32_t id);
 /* True when the child indicated Mesh support and so takes DLC routing headers. */
 bool dect_phy_mac_ft_assoc_peer_mesh(uint32_t id);
 
@@ -137,6 +139,26 @@ int dect_phy_mac_ft_assoc_tx_data_add(uint32_t long_rd_id, const uint8_t *data, 
 				      uint8_t mcs, int8_t tx_power_dbm);
 int dect_phy_mac_ft_assoc_tx_extension_add(uint32_t id, const uint8_t *data, uint16_t length,
 					 uint8_t mcs, int8_t power_dbm);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Queues a Resource Allocation IE for a PT, which is sent as a MAC IE in the next TX occasion
+ * and pages the PT. Returns -ENOENT for a PT that is not associated.
+ */
+int dect_phy_mac_ft_assoc_tx_resource_alloc_add(uint32_t id,
+						const dect_phy_mac_resource_alloc_ie_t *ie,
+						uint8_t mcs, int8_t power_dbm);
+/* True while a Resource Allocation IE or HARQ DL PDU is pending for the PT (must deliver over
+ * HARQ with paging before sending unacknowledged burst DL in the updated places).
+ */
+bool dect_phy_mac_ft_assoc_pt_harq_dl_pending(uint32_t long_rd_id);
+/* Notifies that a HARQ downlink transmission for a PT completed (ACKed or failed) so pending
+ * scheduled access place announcements can either finish or be re-queued on failure.
+ */
+void dect_phy_mac_ft_assoc_sa_announce_harq_done(uint32_t long_rd_id, bool acked);
+/* Returns true and clears the pending retry flag when a previous Resource Allocation IE delivery
+ * for the PT was discarded (paging timeout or HARQ failure) and must be queued again.
+ */
+bool dect_phy_mac_ft_assoc_sa_announce_retry_take(uint32_t long_rd_id);
+#endif
 int dect_phy_mac_ft_assoc_tx_routed_data_add(uint32_t id, const uint8_t *data, uint16_t length,
 					   uint8_t mcs, int8_t power_dbm);
 
@@ -158,6 +180,15 @@ int dect_phy_mac_ft_assoc_tx_occasion(uint32_t long_rd_id, uint8_t max_slots,
 				      uint16_t mac_header_len,
 				      struct dect_phy_mac_ft_assoc_tx_info *tx_info_out,
 				      sys_dlist_t *mac_sdu_list);
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Returns link TX parameters for an associated PT without dequeuing DLC data, for sending
+ * standalone MAC control IEs (such as Radio Device Status IE) in a scheduled access downlink
+ * occurrence.
+ */
+int dect_phy_mac_ft_assoc_tx_info_get(uint32_t long_rd_id,
+				      struct dect_phy_mac_ft_assoc_tx_info *tx_info_out);
+#endif
 
 /* Max DLC SDU data length that fits into one TX occasion with the given parameters */
 int dect_phy_mac_ft_assoc_max_sdu_len_get(uint8_t max_slots, uint16_t mac_header_len,

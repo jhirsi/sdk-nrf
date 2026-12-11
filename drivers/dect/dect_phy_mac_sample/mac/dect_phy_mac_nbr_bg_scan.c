@@ -96,6 +96,23 @@ bool dect_phy_mac_nbr_bg_scan_loss_is_current(uint32_t handle, uint32_t generati
 	return current;
 }
 
+bool dect_phy_mac_nbr_bg_scan_parent_missed(uint32_t long_rd_id)
+{
+	k_spinlock_key_t key = k_spin_lock(&scan_lock);
+	bool missed = false;
+
+	for (int i = 0; i < ARRAY_SIZE(nbr_bg_scan_data); i++) {
+		if (nbr_bg_scan_data[i].running &&
+		    nbr_bg_scan_data[i].params.target_long_rd_id == long_rd_id &&
+		    nbr_bg_scan_data[i].missed_beacons >= 2) {
+			missed = true;
+			break;
+		}
+	}
+	k_spin_unlock(&scan_lock, key);
+	return missed;
+}
+
 /* Next channel of the search pass in band order, or home when the pass is complete. */
 static uint16_t bg_scan_search_next(uint16_t band, uint16_t home, uint16_t channel)
 {
@@ -837,6 +854,13 @@ bool dect_phy_mac_nbr_bg_scan_parent_ra_block_get(uint64_t *start, uint64_t *len
 	if (parent->ra_ie.sfn_included) {
 		*start += (uint64_t)parent->ra_ie.system_frame_number *
 			  DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	}
+	if (parent->ra_ie.sfn_included && !parent->ra_ie.system_frame_number) {
+		/* The resource is in the beacon frame, after the beacon, which the tracking of the
+		 * parent receives
+		 */
+		*start += (uint64_t)parent->ra_ie.start_subslot *
+			  DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	}
 	*length = frames * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
 	return true;

@@ -116,6 +116,12 @@ struct dect_phy_api_scheduler_list_item_config {
 	/* Preserved in occurrence snapshots for submission and completion callbacks. */
 	uint32_t scheduler_generation;
 
+	/* The item is in a scheduled access place of the parent of this device. The admission of
+	 * its airtime then overlaps a reservation that yields to places (the own cluster of a
+	 * relay).
+	 */
+	bool radio_in_place;
+
 	dect_phy_api_scheduler_op_completed_callback_t cb_op_completed;
 
 	/* Late RX policy, called before admission without the backend spinlock.

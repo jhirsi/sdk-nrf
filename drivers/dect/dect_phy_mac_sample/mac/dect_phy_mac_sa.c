@@ -14,6 +14,10 @@
 
 static struct dect_phy_mac_sa_entry sa_table[DECT_PHY_MAC_SA_MAX_DEVICES];
 static bool profile_allowed;
+static struct dect_phy_mac_sa_share share_cache;
+static struct dect_phy_mac_sa_cap sa_cap;
+/* Frames of the last cycle that the allocator worked on, for the slot counts of the status */
+static uint16_t last_cycle_frames;
 
 static uint32_t slots_mask(uint8_t start_slot, uint8_t slot_count)
 {
@@ -93,6 +97,67 @@ int dect_phy_mac_sa_map_reserve_subslots(struct dect_phy_mac_sa_map *map, uint16
 					   slot_count);
 }
 
+static int64_t floor_div(int64_t value, int64_t divisor)
+{
+	int64_t quotient = value / divisor;
+
+	return (value % divisor && (value < 0)) ? quotient - 1 : quotient;
+}
+
+static uint16_t gcd_u16(uint16_t a, uint16_t b)
+{
+	while (b) {
+		uint16_t rest = a % b;
+
+		a = b;
+		b = rest;
+	}
+
+	return a;
+}
+
+int dect_phy_mac_sa_map_busy_foreign(struct dect_phy_mac_sa_map *map, int64_t offset_ticks,
+				     uint64_t slot_ticks, uint16_t foreign_cycle_frames,
+				     const struct dect_phy_mac_sa_foreign_place *place,
+				     uint8_t guard_slots)
+{
+	const int64_t slot = (int64_t)slot_ticks;
+	const int64_t total = (int64_t)map->frames * DECT_PHY_MAC_SA_FRAME_SLOTS;
+	int64_t cycle_ticks;
+	uint16_t repeats;
+
+	if (!map->frames || !slot_ticks || slot_ticks > INT32_MAX || !foreign_cycle_frames ||
+	    !place->period_frames || !slots_valid(place->start_slot, place->slot_count)) {
+		return -EINVAL;
+	}
+	cycle_ticks = (int64_t)foreign_cycle_frames * DECT_PHY_MAC_SA_FRAME_SLOTS * slot;
+	repeats = map->frames / gcd_u16(map->frames, foreign_cycle_frames);
+	for (uint16_t c = 0; c < repeats; c++) {
+		for (uint32_t frame = place->first_frame;
+		     frame <= place->validity_frames && frame < foreign_cycle_frames;
+		     frame += place->period_frames) {
+			int64_t start = offset_ticks + (int64_t)c * cycle_ticks +
+					((int64_t)frame * DECT_PHY_MAC_SA_FRAME_SLOTS +
+					 place->start_slot) * slot;
+			int64_t end = start + (int64_t)place->slot_count * slot;
+			/* A part of a slot under an eighth is clock drift of the devices, not a
+			 * different slot: the guard slots cover the switch between operations.
+			 */
+			int64_t first = floor_div(start + slot / 8, slot) - guard_slots;
+			int64_t last = floor_div(end - slot / 8 + slot - 1, slot) + guard_slots;
+
+			for (int64_t index = first; index < last; index++) {
+				int64_t wrapped = ((index % total) + total) % total;
+
+				map->busy[wrapped / DECT_PHY_MAC_SA_FRAME_SLOTS] |=
+					BIT(wrapped % DECT_PHY_MAC_SA_FRAME_SLOTS);
+			}
+		}
+	}
+
+	return 0;
+}
+
 static bool service_valid(const struct dect_phy_mac_sa_service *service)
 {
 	return service->period_frames > 0 && service->period_frames <= UINT8_MAX &&
@@ -114,8 +179,8 @@ int dect_phy_mac_sa_find(const struct dect_phy_mac_sa_map *map,
 		for (uint8_t start = 0; start + need <= DECT_PHY_MAC_SA_FRAME_SLOTS; start++) {
 			if (map_free(map, first, service->period_frames, slots_mask(start, need))) {
 				alloc_out->first_frame = first;
-				alloc_out->dl_start_slot = start;
-				alloc_out->ul_start_slot = start + service->dl_slots;
+				alloc_out->ul_start_slot = start;
+				alloc_out->dl_start_slot = start + service->ul_slots;
 				return 0;
 			}
 		}
@@ -282,6 +347,7 @@ const struct dect_phy_mac_sa_entry *dect_phy_mac_sa_table_at(uint8_t index)
 void dect_phy_mac_sa_table_clear(void)
 {
 	memset(sa_table, 0, sizeof(sa_table));
+	memset(&sa_cap, 0, sizeof(sa_cap));
 }
 
 int dect_phy_mac_sa_table_allocate(struct dect_phy_mac_sa_map *map, uint32_t long_rd_id,
@@ -297,8 +363,9 @@ int dect_phy_mac_sa_table_allocate(struct dect_phy_mac_sa_map *map, uint32_t lon
 	if (!entry) {
 		return -ENOENT;
 	}
+	last_cycle_frames = map->frames;
 	if (entry->allocated) {
-		*alloc_out = entry->alloc;
+		*alloc_out = entry->places[0].alloc;
 		return 0;
 	}
 	err = dect_phy_mac_sa_find(map, &entry->service, &alloc);
@@ -308,7 +375,9 @@ int dect_phy_mac_sa_table_allocate(struct dect_phy_mac_sa_map *map, uint32_t lon
 	if (err) {
 		return err;
 	}
-	entry->alloc = alloc;
+	entry->places[0].service = entry->service;
+	entry->places[0].alloc = alloc;
+	entry->place_count = 1;
 	entry->allocated = true;
 	*alloc_out = alloc;
 
@@ -319,16 +388,31 @@ void dect_phy_mac_sa_table_release(uint32_t long_rd_id)
 {
 	struct dect_phy_mac_sa_entry *entry = table_find(long_rd_id);
 
-	if (entry) {
+	if (!entry) {
+		return;
+	}
+	if (entry->automatic) {
+		/* The share is for the associated PTs only */
+		memset(entry, 0, sizeof(*entry));
+	} else {
 		entry->allocated = false;
+		entry->place_count = 0;
+		entry->announced = false;
 	}
 }
 
 void dect_phy_mac_sa_table_release_all(void)
 {
 	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
-		sa_table[i].allocated = false;
+		if (sa_table[i].automatic) {
+			memset(&sa_table[i], 0, sizeof(sa_table[i]));
+		} else {
+			sa_table[i].allocated = false;
+			sa_table[i].place_count = 0;
+			sa_table[i].announced = false;
+		}
 	}
+	share_cache.valid = false;
 }
 
 int dect_phy_mac_sa_table_reserve_allocated(struct dect_phy_mac_sa_map *map,
@@ -339,18 +423,463 @@ int dect_phy_mac_sa_table_reserve_allocated(struct dect_phy_mac_sa_map *map,
 	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
 		struct dect_phy_mac_sa_entry *entry = &sa_table[i];
 
-		if (!entry->used || !entry->allocated || entry->long_rd_id == skip_long_rd_id) {
+		if (!entry->used || !entry->allocated || entry->automatic ||
+		    entry->long_rd_id == skip_long_rd_id) {
 			continue;
 		}
-		if (dect_phy_mac_sa_reserve(map, &entry->service, &entry->alloc) == 0) {
+		if (dect_phy_mac_sa_reserve(map, &entry->places[0].service,
+					    &entry->places[0].alloc) == 0) {
 			count++;
 		} else {
 			/* The cycle has changed since: the place is allocated again later */
 			entry->allocated = false;
+			entry->place_count = 0;
 		}
 	}
 
 	return count;
+}
+
+/* The longest run of contiguous slots that are free in all the frames of the phase */
+static uint8_t share_run(const struct dect_phy_mac_sa_map *map, uint16_t period_frames,
+			 uint16_t phase, uint8_t *start_out)
+{
+	uint32_t busy = 0;
+	uint8_t best = 0;
+	uint8_t run = 0;
+
+	for (uint16_t frame = phase; frame < map->frames; frame += period_frames) {
+		busy |= map->busy[frame];
+	}
+	*start_out = 0;
+	for (uint8_t slot = 0; slot < DECT_PHY_MAC_SA_FRAME_SLOTS; slot++) {
+		if (busy & BIT(slot)) {
+			run = 0;
+			continue;
+		}
+		run++;
+		if (run > best) {
+			best = run;
+			*start_out = slot + 1 - run;
+		}
+	}
+
+	return best;
+}
+
+/* The pattern with the most slots in a cycle, of at least min_slots. Returns false if none. */
+static bool share_best(const struct dect_phy_mac_sa_map *map, uint32_t min_slots,
+		       struct dect_phy_mac_sa_pattern *best_out)
+{
+	uint32_t best_slots = 0;
+
+	for (uint16_t period = 1; period <= MIN(map->frames, UINT8_MAX); period++) {
+		if (map->frames % period) {
+			continue;
+		}
+		for (uint16_t phase = 0; phase < period; phase++) {
+			uint8_t start;
+			uint8_t run = share_run(map, period, phase, &start);
+			uint32_t slots = (uint32_t)run * (map->frames / period);
+
+			if (run >= 2 && slots >= min_slots && slots > best_slots) {
+				best_slots = slots;
+				*best_out = (struct dect_phy_mac_sa_pattern){
+					.period_frames = period, .first_frame = phase,
+					.start_slot = start, .slots = run,
+				};
+			}
+		}
+	}
+
+	return best_slots > 0;
+}
+
+uint32_t dect_phy_mac_sa_pattern_cycle_slots(const struct dect_phy_mac_sa_share *share,
+					     const struct dect_phy_mac_sa_pattern *pattern)
+{
+	return (uint32_t)pattern->slots * (share->cycle_frames / pattern->period_frames);
+}
+
+int dect_phy_mac_sa_share_find(struct dect_phy_mac_sa_map *map,
+			       struct dect_phy_mac_sa_share *share_out)
+{
+	/* A pattern after the first one needs 2 % of the slots of the cycle */
+	const uint32_t min_slots = (uint32_t)map->frames * DECT_PHY_MAC_SA_FRAME_SLOTS / 50;
+
+	memset(share_out, 0, sizeof(*share_out));
+	share_out->cycle_frames = map->frames;
+	last_cycle_frames = map->frames;
+	while (share_out->count < DECT_PHY_MAC_SA_MAX_PLACES) {
+		struct dect_phy_mac_sa_pattern *pattern = &share_out->pattern[share_out->count];
+
+		if (!share_best(map, share_out->count ? min_slots : 1, pattern)) {
+			break;
+		}
+		(void)dect_phy_mac_sa_map_reserve(map, pattern->first_frame,
+						  pattern->period_frames, pattern->start_slot,
+						  pattern->slots);
+		share_out->count++;
+	}
+	share_out->valid = share_out->count > 0;
+
+	return share_out->valid ? 0 : -ENOSPC;
+}
+
+void dect_phy_mac_sa_share_set(const struct dect_phy_mac_sa_share *share)
+{
+	if (share) {
+		share_cache = *share;
+		last_cycle_frames = share->cycle_frames;
+	} else {
+		share_cache.valid = false;
+	}
+}
+
+void dect_phy_mac_sa_cap_set(const struct dect_phy_mac_sa_cap *cap)
+{
+	if (cap) {
+		sa_cap = *cap;
+	} else {
+		memset(&sa_cap, 0, sizeof(sa_cap));
+	}
+}
+
+static uint32_t places_hash(const struct dect_phy_mac_sa_entry *entry)
+{
+	/* FNV-1a over the places that are in use */
+	const uint8_t *data = (const uint8_t *)entry->places;
+	uint32_t hash = 2166136261U;
+
+	for (size_t i = 0; i < entry->place_count * sizeof(entry->places[0]); i++) {
+		hash = (hash ^ data[i]) * 16777619U;
+	}
+
+	return hash ^ entry->place_count;
+}
+
+void dect_phy_mac_sa_table_announced_set(uint32_t long_rd_id)
+{
+	struct dect_phy_mac_sa_entry *entry = table_find(long_rd_id);
+
+	if (entry && entry->allocated) {
+		entry->announced = true;
+		entry->announced_hash = places_hash(entry);
+	}
+}
+
+void dect_phy_mac_sa_table_announced_clear(uint32_t long_rd_id)
+{
+	struct dect_phy_mac_sa_entry *entry = table_find(long_rd_id);
+
+	if (entry && entry->allocated) {
+		entry->announced = false;
+	}
+}
+
+bool dect_phy_mac_sa_entry_announce_needed(const struct dect_phy_mac_sa_entry *entry)
+{
+	return entry->allocated &&
+	       (!entry->announced || entry->announced_hash != places_hash(entry));
+}
+
+int dect_phy_mac_sa_table_enrol(uint32_t long_rd_id)
+{
+	if (!profile_allowed) {
+		return -ENOTSUP;
+	}
+	if (table_find(long_rd_id)) {
+		return 0;
+	}
+	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+		if (!sa_table[i].used) {
+			memset(&sa_table[i], 0, sizeof(sa_table[i]));
+			sa_table[i].used = true;
+			sa_table[i].automatic = true;
+			sa_table[i].long_rd_id = long_rd_id;
+			return 0;
+		}
+	}
+
+	return -ENOMEM;
+}
+
+bool dect_phy_mac_sa_table_relay_set(uint32_t long_rd_id, bool relay)
+{
+	struct dect_phy_mac_sa_entry *entry = table_find(long_rd_id);
+
+	if (!entry || entry->relay == relay) {
+		return false;
+	}
+	entry->relay = relay;
+
+	return true;
+}
+
+/* The DL resource of a place is at most this many slots. The uplink data of a PT is the bulk of
+ * the traffic, and the UL resource holds two exchanges of a PT (a PDU and its fast HARQ response
+ * each) when it is long enough, so the DL resource keeps what the response of the last exchange
+ * and the downlink data in it need.
+ */
+#define PLACE_DL_SLOTS_MAX 6
+
+/* A pattern of the share that no PT has */
+#define DECT_PHY_MAC_SA_NO_OWNER 0xFFU
+
+/* In the burst mode the downlink part has this many slots, and the uplink part is the other
+ * slots of a whole frame.
+ */
+#define PLACE_DL_SLOTS_MAX_BURST CONFIG_DECT_PHY_MAC_SAMPLE_SA_BURST_DL_SLOTS
+
+static bool sa_burst;
+static atomic_t sa_burst_stats[DECT_PHY_MAC_SA_STAT_COUNT];
+
+bool dect_phy_mac_sa_burst_enabled(void)
+{
+	return sa_burst;
+}
+
+void dect_phy_mac_sa_burst_set(bool enabled)
+{
+	if (enabled != sa_burst) {
+		memset(sa_burst_stats, 0, sizeof(sa_burst_stats));
+	}
+	sa_burst = enabled;
+}
+
+void dect_phy_mac_sa_burst_stat_add(enum dect_phy_mac_sa_burst_stat stat, uint32_t value)
+{
+	if (stat < DECT_PHY_MAC_SA_STAT_COUNT) {
+		(void)atomic_add(&sa_burst_stats[stat], value);
+	}
+}
+
+static uint32_t sa_burst_stat_get(enum dect_phy_mac_sa_burst_stat stat)
+{
+	return (uint32_t)atomic_get(&sa_burst_stats[stat]);
+}
+
+/* A part of a pattern: one UL and one DL resource together, UL first. The PT sends in the UL
+ * resource and the response of the FT, with its downlink data, follows in the DL resource.
+ */
+static void place_make(struct dect_phy_mac_sa_place *place,
+		       const struct dect_phy_mac_sa_pattern *pattern, uint8_t start_slot,
+		       uint8_t slots)
+{
+	place->service.dl_slots = MIN(slots / 2,
+				      sa_burst ? PLACE_DL_SLOTS_MAX_BURST : PLACE_DL_SLOTS_MAX);
+	place->service.ul_slots = slots - place->service.dl_slots;
+	place->service.period_frames = pattern->period_frames;
+	place->alloc.first_frame = pattern->first_frame;
+	place->alloc.ul_start_slot = start_slot;
+	place->alloc.dl_start_slot = start_slot + place->service.ul_slots;
+}
+
+static bool place_cap_fit(struct dect_phy_mac_sa_place *place, uint16_t cycle_frames,
+			  uint32_t *rem_total, uint32_t *rem_ul, uint32_t *rem_dl)
+{
+	uint32_t occ;
+	uint8_t ul;
+	uint8_t dl;
+	uint8_t min_ul;
+	uint8_t max_tot;
+	uint32_t used_ul;
+	uint32_t used_dl;
+
+	if (!place->service.period_frames || !cycle_frames) {
+		return false;
+	}
+	occ = cycle_frames / place->service.period_frames;
+	if (!occ) {
+		return false;
+	}
+	/* In burst mode, the start guard (4 subslots, plus 3 subslots at slot 0) and 3-subslot
+	 * tail before the downlink part need at least 5 slots (6 at slot 0) to carry even a
+	 * 1-slot uplink PDU; skip smaller leftovers so they do not waste places or DL budget.
+	 */
+	min_ul = sa_burst ? (place->alloc.ul_start_slot == 0U ? 6U : 5U) : 1U;
+	ul = MIN(place->service.ul_slots, (uint8_t)MIN(*rem_ul / occ, (uint32_t)UINT8_MAX));
+	dl = MIN(place->service.dl_slots, (uint8_t)MIN(*rem_dl / occ, (uint32_t)UINT8_MAX));
+	max_tot = (uint8_t)MIN(*rem_total / occ, (uint32_t)UINT8_MAX);
+	if (ul < min_ul || !dl || max_tot < min_ul + 1U) {
+		return false;
+	}
+	if ((uint16_t)ul + dl > max_tot) {
+		if (max_tot >= min_ul + dl) {
+			ul = max_tot - dl;
+		} else {
+			ul = min_ul;
+			dl = max_tot - min_ul;
+		}
+	}
+	place->service.ul_slots = ul;
+	place->service.dl_slots = dl;
+	place->alloc.dl_start_slot = place->alloc.ul_start_slot + ul;
+
+	used_ul = (uint32_t)ul * occ;
+	used_dl = (uint32_t)dl * occ;
+	*rem_ul -= used_ul;
+	*rem_dl -= used_dl;
+	*rem_total -= used_ul + used_dl;
+
+	return true;
+}
+
+int dect_phy_mac_sa_table_share_apply(void)
+{
+	const struct dect_phy_mac_sa_share share = share_cache;
+	const struct dect_phy_mac_sa_cap cap = sa_cap;
+	/* Whole patterns: the PT of each pattern, when there are not more PTs than patterns */
+	uint8_t owner[DECT_PHY_MAC_SA_MAX_PLACES] = {0};
+	struct dect_phy_mac_sa_place assigned[DECT_PHY_MAC_SA_MAX_PLACES] = {0};
+	uint16_t load[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint8_t owned[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t rem_total = cap.total_slots;
+	uint32_t rem_ul = cap.ul_slots;
+	uint32_t rem_dl = cap.dl_slots;
+	uint8_t pts = 0;
+	uint8_t index = 0;
+	int changed = 0;
+	bool usable = share.valid && profile_allowed;
+
+	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+		if (sa_table[i].used && sa_table[i].automatic) {
+			pts++;
+		} else if (cap.active && sa_table[i].used && sa_table[i].allocated &&
+			   share.cycle_frames) {
+			for (uint8_t p = 0; p < sa_table[i].place_count; p++) {
+				const struct dect_phy_mac_sa_service *svc =
+					&sa_table[i].places[p].service;
+				uint32_t occ = svc->period_frames ?
+					share.cycle_frames / svc->period_frames : 0;
+				uint32_t u = (uint32_t)svc->ul_slots * occ;
+				uint32_t d = (uint32_t)svc->dl_slots * occ;
+
+				rem_ul = rem_ul > u ? rem_ul - u : 0;
+				rem_dl = rem_dl > d ? rem_dl - d : 0;
+				rem_total = rem_total > u + d ? rem_total - (u + d) : 0;
+			}
+		}
+	}
+	if (usable && pts <= share.count) {
+		bool relay[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+		uint32_t cycle_slots = (uint32_t)share.cycle_frames * DECT_PHY_MAC_SA_FRAME_SLOTS;
+		uint8_t n = 0;
+
+		for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+			if (sa_table[i].used && sa_table[i].automatic) {
+				relay[n++] = sa_table[i].relay;
+			}
+		}
+		memset(owner, DECT_PHY_MAC_SA_NO_OWNER, sizeof(owner));
+		/* The patterns are the biggest first, each goes to the PT that has the least. A
+		 * relay stops at its part of the full radio cycle and at its number of places, and
+		 * a pattern that no PT can take is not given.
+		 */
+		for (uint8_t j = 0; j < share.count; j++) {
+			struct dect_phy_mac_sa_place cand;
+			uint32_t try_total = rem_total;
+			uint32_t try_ul = rem_ul;
+			uint32_t try_dl = rem_dl;
+			uint32_t slots;
+			uint8_t least = DECT_PHY_MAC_SA_NO_OWNER;
+
+			place_make(&cand, &share.pattern[j], share.pattern[j].start_slot,
+				   share.pattern[j].slots);
+			if (cap.active &&
+			    !place_cap_fit(&cand, share.cycle_frames, &try_total, &try_ul,
+					   &try_dl)) {
+				continue;
+			}
+			slots = (uint32_t)(cand.service.ul_slots + cand.service.dl_slots) *
+				(share.cycle_frames / cand.service.period_frames);
+
+			for (uint8_t t = 0; t < pts; t++) {
+				if (relay[t] && owned[t] >= DECT_PHY_MAC_SA_RELAY_MAX_PLACES) {
+					continue;
+				}
+				if (relay[t] && load[t] &&
+				    (load[t] + slots) * 100U >
+					    cycle_slots * DECT_PHY_MAC_SA_RELAY_SHARE_PERCENT) {
+					continue;
+				}
+				if (least == DECT_PHY_MAC_SA_NO_OWNER || load[t] < load[least]) {
+					least = t;
+				}
+			}
+			owner[j] = least;
+			if (least != DECT_PHY_MAC_SA_NO_OWNER) {
+				assigned[j] = cand;
+				load[least] += slots;
+				owned[least]++;
+				if (cap.active) {
+					rem_total = try_total;
+					rem_ul = try_ul;
+					rem_dl = try_dl;
+				}
+			}
+		}
+	}
+	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+		struct dect_phy_mac_sa_entry *entry = &sa_table[i];
+		struct dect_phy_mac_sa_place places[DECT_PHY_MAC_SA_MAX_PLACES];
+		uint8_t count = 0;
+
+		if (!entry->used || !entry->automatic) {
+			continue;
+		}
+		for (uint8_t j = 0; usable && j < share.count; j++) {
+			const struct dect_phy_mac_sa_pattern *pattern = &share.pattern[j];
+
+			if (pts <= share.count) {
+				if (owner[j] == index) {
+					places[count++] = assigned[j];
+				}
+			} else if (index % share.count == j) {
+				/* The PTs j, j + count, ... split the pattern j equally */
+				uint8_t parts = (pts - j + share.count - 1) / share.count;
+				uint8_t served = MIN(parts, pattern->slots / 2);
+				uint8_t part = index / share.count;
+				uint8_t each = pattern->slots / served;
+
+				if (part < served) {
+					struct dect_phy_mac_sa_place cand;
+
+					place_make(&cand, pattern,
+						   pattern->start_slot + part * each, each);
+					if (!cap.active ||
+					    place_cap_fit(&cand, share.cycle_frames, &rem_total,
+							  &rem_ul, &rem_dl)) {
+						places[count++] = cand;
+					}
+				}
+			}
+		}
+		if (count != entry->place_count ||
+		    memcmp(places, entry->places, count * sizeof(places[0]))) {
+			changed++;
+			memcpy(entry->places, places, count * sizeof(places[0]));
+			entry->place_count = count;
+		}
+		entry->allocated = count > 0;
+		index++;
+	}
+
+	return changed;
+}
+
+uint32_t dect_phy_mac_sa_entry_cycle_slots(const struct dect_phy_mac_sa_entry *entry)
+{
+	uint32_t slots = 0;
+
+	for (uint8_t i = 0; i < entry->place_count; i++) {
+		const struct dect_phy_mac_sa_service *service = &entry->places[i].service;
+
+		slots += (uint32_t)(service->dl_slots + service->ul_slots) *
+			 (last_cycle_frames / service->period_frames);
+	}
+
+	return slots;
 }
 
 void dect_phy_mac_sa_profile_set(bool allowed)
@@ -364,4 +893,86 @@ void dect_phy_mac_sa_profile_set(bool allowed)
 bool dect_phy_mac_sa_profile_allowed(void)
 {
 	return profile_allowed;
+}
+
+void dect_phy_mac_sa_status_print(dect_phy_mac_print_fn print, const void *context)
+{
+	const struct dect_phy_mac_sa_share share = share_cache;
+	uint32_t cycle_slots = (uint32_t)last_cycle_frames * DECT_PHY_MAC_SA_FRAME_SLOTS;
+	uint32_t share_slots = 0;
+	uint8_t pts = 0;
+	uint8_t places = 0;
+
+	print(context, "Scheduled access:");
+	print(context, "  Profile:           %s", profile_allowed ? "throughput, allowed" :
+	      "not allowed (needs the throughput profile and a running cluster)");
+	print(context, "  Burst mode:        %s", sa_burst ? "on (no HARQ)" : "off");
+	if (sa_cap.active) {
+		print(context, "  Upstream cap:      %u slots/cycle (UL %u, DL %u)",
+		      sa_cap.total_slots, sa_cap.ul_slots, sa_cap.dl_slots);
+	}
+	for (uint8_t j = 0; share.valid && j < share.count; j++) {
+		share_slots += dect_phy_mac_sa_pattern_cycle_slots(&share, &share.pattern[j]);
+	}
+	if (share.valid) {
+		print(context, "  Share:             %u patterns, %u of %u slots of the cycle of "
+		      "%u frames (%u %%)", share.count, share_slots, cycle_slots,
+		      share.cycle_frames, cycle_slots ? share_slots * 100 / cycle_slots : 0);
+		for (uint8_t j = 0; j < share.count; j++) {
+			const struct dect_phy_mac_sa_pattern *pattern = &share.pattern[j];
+
+			print(context, "    Pattern %u: %u slots from slot %u, every %u frames "
+			      "from the frame %u", j, pattern->slots, pattern->start_slot,
+			      pattern->period_frames, pattern->first_frame);
+		}
+	} else {
+		print(context, "  Share:             none");
+	}
+	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+		pts += sa_table[i].used ? 1 : 0;
+		places += (sa_table[i].used && sa_table[i].allocated) ? 1 : 0;
+	}
+	print(context, "  PTs:               %u of %u in the table, %u with a place", pts,
+	      DECT_PHY_MAC_SA_MAX_DEVICES, places);
+	if (sa_burst) {
+		print(context, "  Burst downlink, FT: %u place occurrences, %u PDUs (%u slots, "
+		      "%u bytes), %u without data, %u busy, %u errors, TX completed %u, failed %u",
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_OCCURRENCES),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_PDUS),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_SLOTS),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_BYTES),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_EMPTY),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_BUSY),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_ERROR),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_TX_DONE),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_FT_DL_TX_FAILED));
+		print(context, "  Burst downlink, PT: %u RX windows scheduled, completed %u, "
+		      "failed %u, %u PDUs received (%u bytes)",
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_PT_DL_RX_SCHEDULED),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_PT_DL_RX_DONE),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_PT_DL_RX_FAILED),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_PT_DL_RX_PDUS),
+		      sa_burst_stat_get(DECT_PHY_MAC_SA_STAT_PT_DL_RX_BYTES));
+	}
+	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
+		const struct dect_phy_mac_sa_entry *entry = &sa_table[i];
+		uint32_t slots;
+
+		if (!entry->used) {
+			continue;
+		}
+		if (!entry->allocated) {
+			print(context, "    Long RD ID %u (0x%08x): %s, no place, random access",
+			      entry->long_rd_id, entry->long_rd_id,
+			      entry->automatic ? "share" : "set");
+			continue;
+		}
+		slots = dect_phy_mac_sa_entry_cycle_slots(entry);
+		print(context, "    Long RD ID %u (0x%08x): %s, %u places, %u slots of the cycle "
+		      "(%u %%), %s", entry->long_rd_id, entry->long_rd_id,
+		      entry->automatic ? "share" : "set", entry->place_count, slots,
+		      cycle_slots ? slots * 100 / cycle_slots : 0,
+		      dect_phy_mac_sa_entry_announce_needed(entry) ? "not told to the PT yet" :
+									"told to the PT");
+	}
 }

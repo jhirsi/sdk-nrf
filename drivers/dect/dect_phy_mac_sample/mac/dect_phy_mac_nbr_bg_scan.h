@@ -45,6 +45,10 @@ struct dect_phy_mac_nbr_bg_scan_params {
 int dect_phy_mac_nbr_bg_scan_start(struct dect_phy_mac_nbr_bg_scan_params *params);
 int dect_phy_mac_nbr_bg_scan_stop(uint32_t op_handle);
 bool dect_phy_mac_nbr_bg_scan_loss_is_current(uint32_t handle, uint32_t generation);
+/* True when the tracking of the parent has missed at least two beacons in a row, so the parent
+ * tracking scans for a full beacon period or searches other channels.
+ */
+bool dect_phy_mac_nbr_bg_scan_parent_missed(uint32_t long_rd_id);
 
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 struct dect_phy_mac_nbr_bg_scan_timing {

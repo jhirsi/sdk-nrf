@@ -48,6 +48,9 @@
 #include "dect_phy_mac_security.h"
 #include "dect_phy_mac_capability.h"
 #include "dect_phy_mac_rd_id.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_sa.h"
+#endif
 
 /**************************************************************************************************/
 
@@ -158,6 +161,27 @@ struct dect_phy_mac_client_association_data {
 	bool requested_ft_mode;
 	bool waiting_parent_beacon;
 	uint64_t waiting_parent_beacon_time;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* The scheduled access places of the parent, from its Resource Allocation IEs. Each is a
+	 * window of slots in a frame, the uplink part first and the downlink part after it, that
+	 * repeats every period_frames frames from first_frame (counted from the beacon frame).
+	 * While there are places, the data goes in them and not in the random access resource.
+	 */
+	uint8_t sa_count;
+	/* Modem time after the last PDU of the burst and its gap */
+	uint64_t sa_burst_next;
+	struct client_sa_place {
+		uint8_t first_frame;
+		uint8_t period_frames;
+		uint8_t start_slot;
+		uint8_t slots;
+		uint8_t ul_slots;
+		uint8_t dl_start_slot;
+		uint8_t dl_slots;
+	} sa_place[DECT_PHY_MAC_SA_MAX_PLACES];
+	/* Start of the last downlink part of a place that the PT scheduled an RX for */
+	uint64_t sa_dl_rx_last[DECT_PHY_MAC_SA_MAX_PLACES];
+#endif
 	struct dect_phy_mac_dlc_tx_queue dlc_queue;
 	struct dect_phy_mac_rach_tx_params *dlc_pending;
 	uint32_t dlc_packed; /* PDUs that carry two SDUs or segments */
@@ -181,7 +205,6 @@ struct dect_phy_mac_client_association_data {
 	struct k_work_delayable dlc_work;
 	uint32_t dlc_generation;
 	uint8_t dlc_retries;
-	bool dlc_deferred;
 	uint32_t dlc_tx_handle;
 	int64_t dlc_tx_deadline;
 	bool dlc_tx_completed;
@@ -302,6 +325,15 @@ static void association_state_set(struct dect_phy_mac_client_association_data *a
 
 	association->state = state;
 	if (state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED) {
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		bool had_places = association->sa_count > 0;
+
+		association->sa_count = 0;
+		if ((was_associated || had_places) &&
+		    dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+			dect_phy_mac_cluster_beacon_sa_allocate_request();
+		}
+#endif
 		dect_phy_mac_rach_state_reset(&association->rach);
 		association->request_window_end_ms = 0;
 		association->request_attempts = 0;
@@ -450,6 +482,139 @@ static uint8_t client_harq_exchange_feedback_subslots(
 }
 #endif
 
+static struct dect_phy_mac_client_association_data *dect_phy_mac_client_association_data_get(
+	uint32_t target_long_rd_id);
+
+/* How the windows of the PT of a relay were checked: in a place of the parent, in a place but
+ * with the own cluster busy, not in a place, and the refusals of the radio admission
+ */
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+static uint32_t sa_window_in_place;
+static uint32_t sa_window_cluster_busy;
+static uint32_t sa_window_outside;
+#endif
+static uint32_t sa_window_refused;
+static uint32_t sa_window_refused_in_place;
+/* What started the exchanges without uplink data: paging, feedback, buffer status poll, reply
+ * poll, and the buffer status polls that ended at the limit
+ */
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) || defined(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS)
+static uint32_t poll_paged;
+static uint32_t poll_feedback;
+static uint32_t poll_buffer;
+static uint32_t poll_reply;
+static uint32_t poll_limit;
+#endif
+/* Frames between the starts of two exchanges: below 1, 1, 2, 3, 4, 5 to 8, 9 to 19, 20 or more */
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) || defined(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS)
+static uint32_t exchange_gap[8];
+#endif
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+static uint64_t exchange_last_tx;
+#endif
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* The last frame of the cycle of the parent that its places occur in, see
+ * dect_phy_mac_sa_last_frame().
+ */
+static uint16_t client_sa_last_frame(const struct dect_phy_mac_nbr_info_list_item *target)
+{
+	int32_t interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target->beacon_msg.cluster_beacon_period);
+
+	return dect_phy_mac_sa_last_frame(interval_ms > 0 ? interval_ms /
+						    DECT_RADIO_FRAME_DURATION_MS : 0,
+					  target->ra_ie.validity);
+}
+#endif
+
+/* Whether the time from start to end is in a scheduled access place of the parent, and the own
+ * cluster of this relay (PT-FT) has nothing in it. The PT of the relay sends there, in the time
+ * of its own cluster reservation, which yields to such windows. The frames of a place are
+ * counted from the beacon frame of the parent up to the validity of its random access resource,
+ * and the window may end one slot after the place (the margin of the response).
+ */
+static bool client_sa_window_in_place(const struct dect_phy_mac_nbr_info_list_item *target,
+				      uint64_t start, uint64_t end)
+{
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	const struct dect_phy_mac_client_association_data *association;
+	int32_t interval_ms;
+	uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t slot = DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+	uint64_t cycle;
+	uint64_t offset;
+	uint64_t beacon;
+
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT ||
+	    !target || !target->time_rcvd_mdm_ticks || end <= start) {
+		return false;
+	}
+	association = dect_phy_mac_client_association_data_get(target->long_rd_id);
+	interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target->beacon_msg.cluster_beacon_period);
+	if (!association || !association->sa_count || interval_ms <= 0 ||
+	    target->ra_ie.repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES) {
+		return false;
+	}
+	cycle = MS_TO_MODEM_TICKS((uint64_t)interval_ms);
+	beacon = target->time_rcvd_mdm_ticks;
+	offset = start >= beacon ? (start - beacon) % cycle :
+				   cycle - (beacon - start) % cycle;
+	for (uint8_t i = 0; i < association->sa_count; i++) {
+		const struct client_sa_place *place = &association->sa_place[i];
+		uint64_t frame_index = offset / frame;
+		uint64_t place_start;
+
+		if (frame_index < place->first_frame ||
+		    frame_index > client_sa_last_frame(target) ||
+		    (frame_index - place->first_frame) % place->period_frames) {
+			continue;
+		}
+		place_start = frame_index * frame + (uint64_t)place->start_slot * slot;
+		if (offset >= place_start &&
+		    offset + (end - start) <= place_start + (uint64_t)(place->slots + 1U) * slot) {
+			if (dect_phy_mac_cluster_beacon_sa_time_clear(start, end)) {
+				sa_window_in_place++;
+				return true;
+			}
+			sa_window_cluster_busy++;
+			return false;
+		}
+	}
+	/* The control PDUs of the PT use the random access resource of the parent when the data
+	 * goes in bursts. A window that starts in that resource is also in the time of the parent.
+	 */
+	{
+		const dect_phy_mac_random_access_resource_ie_t *ra = &target->ra_ie;
+		uint64_t frame_index = offset / frame;
+		uint64_t in_frame = offset % frame;
+		uint64_t subslot = DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+		uint64_t ra_first = (uint64_t)ra->start_subslot * subslot;
+		uint64_t ra_length = ra->length * (ra->length_type ==
+			DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ? slot : subslot);
+		uint64_t sfn = ra->sfn_included ? ra->system_frame_number : 0;
+
+		if (ra->repetition && frame_index >= sfn && frame_index <= ra->validity &&
+		    (frame_index - sfn) % ra->repetition == 0 &&
+		    in_frame >= ra_first && in_frame < ra_first + ra_length) {
+			if (dect_phy_mac_cluster_beacon_sa_time_clear(start, end)) {
+				sa_window_in_place++;
+				return true;
+			}
+			sa_window_cluster_busy++;
+			return false;
+		}
+	}
+	sa_window_outside++;
+#else
+	ARG_UNUSED(target);
+	ARG_UNUSED(start);
+	ARG_UNUSED(end);
+#endif
+	return false;
+}
+
 static int dect_phy_mac_client_parent_occasion_check(
 	const struct dect_phy_mac_nbr_info_list_item *target, uint64_t start, uint64_t duration,
 	bool harq_exchange)
@@ -478,11 +643,23 @@ static int dect_phy_mac_client_parent_occasion_check(
 		.channel = target->channel,
 	};
 
-	return dect_phy_mac_radio_available(&transaction) ? 0 : -EBUSY;
+	transaction.in_place = client_sa_window_in_place(target, start,
+							 transaction.start + transaction.duration);
+	if (!dect_phy_mac_radio_available(&transaction)) {
+		sa_window_refused++;
+		if (transaction.in_place) {
+			sa_window_refused_in_place++;
+		}
+		return -EBUSY;
+	}
+	return 0;
 }
 
 static inline uint64_t dect_phy_mac_client_next_rach_tx_time_get(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count);
+/* The rounds of the search of the RA window of a TX: more than the RA windows of a day */
+#define CLIENT_RACH_TX_SEARCH_ROUNDS_MAX 100000U
+
 static uint64_t client_rach_tx_time_select(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
 	uint64_t not_before, bool service_probe, uint32_t *refill_skipped, int *error,
@@ -545,6 +722,9 @@ static void dect_phy_mac_client_parent_beacon_wait(
 	}
 }
 
+static bool client_sa_burst_active(
+	const struct dect_phy_mac_client_association_data *association);
+
 static bool client_parent_tx_reserves_airtime(uint32_t rx_handle)
 {
 	enum dect_phy_mac_device_type device_type = dect_common_settings_mac_device_type_get();
@@ -569,6 +749,9 @@ static int dect_phy_mac_client_parent_tx_enqueue(
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 
 	if (client_parent_tx_reserves_airtime(rx_handle)) {
+		bool sa_burst = !rx_handle && !conf->tx.harq_feedback_requested &&
+				client_sa_burst_active(dect_phy_mac_client_association_data_get(
+					target->long_rd_id));
 		uint64_t margin = MAX(dect_phy_ctrl_modem_latency_rx_to_rx_idle_get(),
 				     dect_phy_ctrl_modem_latency_tx_to_rx_idle_get());
 		uint64_t delay = delay_subslots * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
@@ -591,8 +774,6 @@ static int dect_phy_mac_client_parent_tx_enqueue(
 		}
 		window.start -= conf->tx.phy_lbt_period;
 		window.duration += conf->tx.phy_lbt_period;
-		window.before = margin;
-		window.after = margin;
 		if (rx_handle) {
 			conf->tx.combined_tx_rx_use = true;
 			conf->tx.combined_rx_op = (struct nrf_modem_dect_phy_rx_params) {
@@ -612,6 +793,26 @@ static int dect_phy_mac_client_parent_tx_enqueue(
 				},
 			};
 			window.duration += delay + rx_duration;
+		}
+		window.in_place = client_sa_window_in_place(target, window.start,
+							    window.start + window.duration);
+		if (sa_burst && window.in_place) {
+			/* Burst PDUs inside a parent SA place are paced by
+			 * CLIENT_SA_BURST_GAP_SUBSLOTS (3 subslots) and followed by a burst DL RX
+			 * window after the same gap, matching the scheduler transition allowance.
+			 */
+			uint64_t transition =
+				dect_phy_ctrl_modem_latency_min_margin_between_ops_get();
+
+			if (transition > UINT32_MAX) {
+				dect_mac_error("Invalid parent burst transition allowance");
+				return -ERANGE;
+			}
+			window.before = 0;
+			window.after = transition;
+		} else {
+			window.before = margin;
+			window.after = margin;
 		}
 		if (!dect_phy_mac_radio_available(&window)) {
 			return -EBUSY;
@@ -1052,6 +1253,14 @@ static int dect_phy_mac_client_harq_tx_enqueue(
 	uint8_t process = header->df_harq_process_number;
 	int ret;
 
+	if (exchange_last_tx && tx_time > exchange_last_tx) {
+		uint64_t gap = (tx_time - exchange_last_tx) /
+			       DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+		int bucket = gap < 5 ? gap : (gap < 9 ? 5 : (gap < 20 ? 6 : 7));
+
+		exchange_gap[bucket]++;
+	}
+	exchange_last_tx = tx_time;
 	if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT ||
 	    client_rach_refill_enabled(association)) {
 		return dect_phy_mac_client_harq_parent_exchange_enqueue(
@@ -1427,6 +1636,7 @@ static void dect_phy_mac_client_harq_occasion_worker_locked(struct k_work *work_
 					    K_MSEC(CLIENT_DL_HOLD_STEP_MS));
 		return;
 	} else if (association_data->paging_keep_alive_pending) {
+		poll_paged++;
 		ret = dect_phy_mac_client_keep_alive_tx(association_data, "Paged by");
 		if (!ret) {
 			association_data->paging_keep_alive_pending = false;
@@ -1443,12 +1653,17 @@ static void dect_phy_mac_client_harq_occasion_worker_locked(struct k_work *work_
 			dect_mac_warn("Cannot send Keep Alive to FT %u: %d", ft_long_rd_id, ret);
 		}
 	} else if (dect_phy_mac_harq_rx_feedback_pending(ft_long_rd_id)) {
+		poll_feedback++;
 		ret = dect_phy_mac_client_keep_alive_tx(association_data, "HARQ feedback to");
 		if (ret) {
 			dect_mac_warn("Cannot send HARQ feedback to FT %u: %d", ft_long_rd_id, ret);
 		}
 	} else if (dect_phy_mac_client_ft_buffer_poll_needed(association_data)) {
 		association_data->ft_buffer_poll_count++;
+		poll_buffer++;
+		if (association_data->ft_buffer_poll_count >= DECT_PHY_MAC_CLIENT_BUFFER_POLL_MAX) {
+			poll_limit++;
+		}
 		ret = dect_phy_mac_client_keep_alive_tx(association_data, "Buffer status poll to");
 		if (ret) {
 			dect_mac_warn("Cannot poll FT %u for queued data: %d", ft_long_rd_id, ret);
@@ -1469,6 +1684,7 @@ static void dect_phy_mac_client_harq_occasion_worker_locked(struct k_work *work_
 		}
 		association_data->reply_poll_count--;
 		association_data->reply_poll_at_ms = 0;
+		poll_reply++;
 		ret = dect_phy_mac_client_keep_alive_tx(association_data, "Reply poll to");
 		if (ret) {
 			dect_mac_warn("Cannot poll FT %u for a reply: %d", ft_long_rd_id, ret);
@@ -2019,13 +2235,10 @@ static uint8_t client_dlc_header_size(uint8_t seg_info)
 		seg_info == DECT_PHY_MAC_DLC_SI_LAST_SEGMENT) ? 4 : 2;
 }
 
-static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_params *params,
-					       uint32_t nw_id_24msb, uint8_t nw_id_8lsb,
-					       uint16_t target_short_rd_id,
-					       uint8_t **target_ptr, /* In/Out */
-					       union nrf_modem_dect_phy_hdr *out_phy_header)
+static int client_data_pdu_packet_length_get(const struct dect_phy_mac_rach_tx_params *params,
+					     uint16_t *out_dlc_payload_len,
+					     uint8_t *out_dlc_header_size)
 {
-	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
 	uint16_t dlc_payload_len = params->dlc_data_length;
 
 	if (!dlc_payload_len) {
@@ -2059,6 +2272,30 @@ static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_param
 	if (packet_length < 0) {
 		dect_mac_error("Data fragment does not fit a PHY packet with MCS %u",
 			   params->mcs);
+		return packet_length;
+	}
+	if (out_dlc_payload_len) {
+		*out_dlc_payload_len = dlc_payload_len;
+	}
+	if (out_dlc_header_size) {
+		*out_dlc_header_size = dlc_header_size;
+	}
+	return packet_length;
+}
+
+static int dect_phy_mac_client_data_pdu_encode(struct dect_phy_mac_rach_tx_params *params,
+					       uint32_t nw_id_24msb, uint8_t nw_id_8lsb,
+					       uint16_t target_short_rd_id,
+					       uint8_t **target_ptr, /* In/Out */
+					       union nrf_modem_dect_phy_hdr *out_phy_header)
+{
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint16_t dlc_payload_len = 0;
+	uint8_t dlc_header_size = 0;
+	int packet_length = client_data_pdu_packet_length_get(params, &dlc_payload_len,
+							      &dlc_header_size);
+
+	if (packet_length < 0) {
 		return packet_length;
 	}
 	struct dect_phy_header_type2_format1_t header = {
@@ -2418,10 +2655,14 @@ static uint64_t client_rach_tx_earliest_start(uint64_t not_before, bool refill)
 	return MAX(first_possible_tx, not_before);
 }
 
-static uint64_t client_rach_tx_time_select(
+/* The time of the TX in the window that ra describes, which is the random access resource of the
+ * parent, or a window of the scheduled access places of the association (sa true).
+ */
+static uint64_t client_rach_tx_time_select_in(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
 	uint64_t not_before, bool service_probe, uint32_t *refill_skipped, int *error,
-	uint64_t *chain_last_tx, uint8_t chain_slot_count, bool chain_short)
+	uint64_t *chain_last_tx, uint8_t chain_slot_count, bool chain_short,
+	const dect_phy_mac_random_access_resource_ie_t *ra, bool sa)
 {
 	uint64_t time_now = dect_app_modem_time_now();
 	uint64_t beacon_received = target_nbr->time_rcvd_mdm_ticks;
@@ -2435,9 +2676,9 @@ static uint64_t client_rach_tx_time_select(
 		*error = -EINVAL;
 	}
 
-	if (target_nbr->ra_ie.cw_min_sig * 8U > target_nbr->ra_ie.cw_max_sig * 256U ||
-	    (target_nbr->ra_ie.repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE &&
-	     !target_nbr->ra_ie.repetition)) {
+	if (ra->cw_min_sig * 8U > ra->cw_max_sig * 256U ||
+	    (ra->repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE &&
+	     !ra->repetition)) {
 		dect_mac_error("Invalid RACH contention/repetition parameters for FT %u",
 			   target_nbr->long_rd_id);
 		return 0;
@@ -2461,8 +2702,27 @@ static uint64_t client_rach_tx_time_select(
 	beacon_interval_mdm_ticks = MS_TO_MODEM_TICKS((uint64_t)beacon_interval_ms);
 	{
 		uint64_t validity = MAX(2 * beacon_interval_mdm_ticks,
-			(uint64_t)target_nbr->ra_ie.validity *
+			(uint64_t)ra->validity *
 				DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+
+		/* The validity counts from the beacon frame. When the RA resource occurs once in a
+		 * beacon period, the one of the second period lies in its own frame, and the end of
+		 * it is added. Otherwise a TX that misses the resource of the first period by a
+		 * few milliseconds (the PT retries about one scheduling delay after the beacon)
+		 * would be out of the time, and the PT could not send at all.
+		 */
+		if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
+		    (uint64_t)ra->repetition * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS >=
+			    beacon_interval_mdm_ticks) {
+			validity += (ra->sfn_included ? (uint64_t)ra->system_frame_number *
+				DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS : 0) +
+				(uint64_t)ra->start_subslot *
+					DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS +
+				(uint64_t)ra->length * (ra->length_type ==
+					DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+					DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS :
+					DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
+		}
 
 		if (time_now >= beacon_received && time_now - beacon_received >= validity) {
 			if (!service_probe) {
@@ -2525,27 +2785,27 @@ static uint64_t client_rach_tx_time_select(
 	 * as the modem MAC FT uses it.
 	 */
 	ra_frame_start = next_beacon_frame_start;
-	if (target_nbr->ra_ie.sfn_included) {
-		ra_frame_start += (uint64_t)target_nbr->ra_ie.system_frame_number *
+	if (ra->sfn_included) {
+		ra_frame_start += (uint64_t)ra->system_frame_number *
 				  DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
 	}
 
-	if (target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE) {
+	if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE) {
 		ra_interval_mdm_ticks = beacon_interval_mdm_ticks;
 		last_valid_rach_rx_frame_time = ra_frame_start;
-	} else if (target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES) {
+	} else if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES) {
 		ra_interval_mdm_ticks =
-			target_nbr->ra_ie.repetition * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+			ra->repetition * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
 		last_valid_rach_rx_frame_time =
 			ra_frame_start +
-			(target_nbr->ra_ie.validity * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+			(ra->validity * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
 	} else {
-		__ASSERT_NO_MSG(target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SUBSLOTS);
+		__ASSERT_NO_MSG(ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SUBSLOTS);
 		ra_interval_mdm_ticks =
-			target_nbr->ra_ie.repetition * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+			ra->repetition * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 		last_valid_rach_rx_frame_time =
 			ra_frame_start +
-			(target_nbr->ra_ie.validity * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
+			(ra->validity * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS);
 	}
 
 	/* ... and try to avoid collisions with our own beacon TX:  */
@@ -2574,18 +2834,21 @@ static uint64_t client_rach_tx_time_select(
 	/* ...and in 1st RA (if not associated). Additionally, to get RX really on target:
 	 * delay TX by 2 subslots.
 	 */
-	ra_start_mdm_ticks = ra_frame_start + ((target_nbr->ra_ie.start_subslot + 2) *
+	ra_start_mdm_ticks = ra_frame_start + ((ra->start_subslot + 2) *
 					       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
 
-	if (dect_phy_mac_client_associated_by_target_short_rd_id(target_nbr->short_rd_id) &&
-	    target_nbr->ra_ie.repetition != 1U) {
-		/* To avoid collision with a background scan that is done with associated client */
+	if (!sa && dect_phy_mac_client_associated_by_target_short_rd_id(target_nbr->short_rd_id) &&
+	    ra->repetition != 1U && ra_interval_mdm_ticks < beacon_interval_mdm_ticks) {
+		/* To avoid collision with a background scan that is done with associated client.
+		 * With one RA resource in a beacon period (the parent of a relay) the shift would
+		 * put the TX a whole period later, over the time that the resources are valid for.
+		 */
 		ra_start_mdm_ticks += ra_interval_mdm_ticks;
 	}
 
 	/* Keep an open window in play even if the guarded start has passed. */
-	uint64_t length = target_nbr->ra_ie.length *
-		(target_nbr->ra_ie.length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+	uint64_t length = ra->length *
+		(ra->length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
 		 DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS :
 		 DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
 	uint64_t guard = 2 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
@@ -2606,7 +2869,7 @@ static uint64_t client_rach_tx_time_select(
 	if (ra_start_mdm_ticks + open_tail < first_possible_tx) {
 		/* The RA resource of the beacon has ended: the first one after the next beacon */
 		ra_start_mdm_ticks = ra_frame_start + beacon_interval_mdm_ticks +
-				     ((target_nbr->ra_ie.start_subslot + 2) *
+				     ((ra->start_subslot + 2) *
 				      DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
 	}
 
@@ -2616,17 +2879,17 @@ static uint64_t client_rach_tx_time_select(
 	 */
 	struct dect_phy_mac_client_association_data *association =
 		dect_phy_mac_client_association_data_get(target_nbr->long_rd_id);
-	uint16_t cw_min = target_nbr->ra_ie.cw_min_sig * 8U;
-	uint16_t cw_max = target_nbr->ra_ie.cw_max_sig * 256U;
+	uint16_t cw_min = ra->cw_min_sig * 8U;
+	uint16_t cw_max = ra->cw_max_sig * 256U;
 	uint16_t cw = association ? dect_phy_mac_rach_cw_get(&association->rach, cw_min, cw_max) :
 				  cw_min;
 	uint64_t unit = 2 * NRF_MODEM_DECT_SYMBOL_DURATION;
 	uint64_t duration = slot_count * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
 	uint64_t response_room = (DECT_PHY_MAC_CLIENT_RA_RESP_DELAY_SUBSLOTS +
-		MIN(DECT_PHY_MAC_CLIENT_RA_RESP_MIN_SUBSLOTS, target_nbr->ra_ie.response_win + 1)) *
+		MIN(DECT_PHY_MAC_CLIENT_RA_RESP_MIN_SUBSLOTS, ra->response_win + 1)) *
 		DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
-	uint64_t max_duration = target_nbr->ra_ie.max_rach_length *
-		(target_nbr->ra_ie.max_rach_length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+	uint64_t max_duration = ra->max_rach_length *
+		(ra->max_rach_length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
 		 DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS :
 		 DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
 	uint64_t backoff;
@@ -2652,11 +2915,24 @@ static uint64_t client_rach_tx_time_select(
 	/* Recover the RA window containing the deterministic candidate selected above. */
 	uint64_t window_start = ra_start_mdm_ticks - guard;
 	uint64_t allocation_start = ra_frame_start +
-		target_nbr->ra_ie.start_subslot * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+		ra->start_subslot * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	uint64_t allocation_last = last_valid_rach_rx_frame_time +
-		target_nbr->ra_ie.start_subslot * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+		ra->start_subslot * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 
-	while (true) {
+	for (uint32_t rounds = 0;; rounds++) {
+		/* The windows are looked for up to the end of the validity of the resource, and a
+		 * search that does not end there is a bug, not a reason to hold the thread.
+		 */
+		if (rounds > CLIENT_RACH_TX_SEARCH_ROUNDS_MAX) {
+			dect_mac_error("RACH TX search did not end: window %llu first %llu "
+				       "interval %llu length %llu backoff %llu beacon %llu now %llu",
+				       window_start, first_possible_tx, ra_interval_mdm_ticks,
+				       length, backoff, beacon_received, time_now);
+			if (error) {
+				*error = -EAGAIN;
+			}
+			return 0;
+		}
 		if (window_start > allocation_last) {
 			allocation_start += beacon_interval_mdm_ticks;
 			allocation_last += beacon_interval_mdm_ticks;
@@ -2774,6 +3050,424 @@ static uint64_t client_rach_tx_time_select(
 	}
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* How many times the TX time was selected in a place and in the RA resource */
+static uint32_t sa_place_selections;
+static uint32_t ra_resource_selections;
+
+/* The window for a TX of slot_count slots in the scheduled access places of the association: the
+ * place with the earliest window after the first possible TX that has an uplink part long enough
+ * for the TX. The response of the FT is in the downlink part. The window is given
+ * as a Random Access Resource IE, with the response window, the maximum TX length and the delay
+ * of the parent, and with no contention, because the PT is the only one that uses it. The frames
+ * of a place are counted from the beacon frame, up to the validity of the random access resource
+ * of the parent, which is the time that the FT receives in (the same frames as in the FT).
+ * Returns false when the association has no place that fits, and the TX goes to the random
+ * access resource.
+ */
+static bool client_sa_ra_get(const struct dect_phy_mac_client_association_data *association,
+			     const struct dect_phy_mac_nbr_info_list_item *target_nbr,
+			     uint8_t slot_count, uint64_t not_before, bool refill,
+			     dect_phy_mac_random_access_resource_ie_t *ra_out)
+{
+	const dect_phy_mac_random_access_resource_ie_t *parent = &target_nbr->ra_ie;
+	const uint16_t last_frame = client_sa_last_frame(target_nbr);
+	int32_t interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target_nbr->beacon_msg.cluster_beacon_period);
+	uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t beacon = target_nbr->time_rcvd_mdm_ticks;
+	uint64_t best = UINT64_MAX;
+	uint64_t first_possible;
+	uint64_t cycle;
+	uint16_t need;
+	int best_index = -1;
+
+	if (!association ||
+	    association->state != DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED ||
+	    !association->sa_count || interval_ms <= 0 || !slot_count || !beacon ||
+	    parent->repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES || parent->validity < 2) {
+		return false;
+	}
+	cycle = MS_TO_MODEM_TICKS((uint64_t)interval_ms);
+	first_possible = client_rach_tx_earliest_start(not_before, refill);
+	if (client_data.last_tx_time_mdm_ticks > first_possible) {
+		first_possible = client_data.last_tx_time_mdm_ticks + 1;
+	}
+	while (beacon + cycle <= first_possible) {
+		beacon += cycle;
+	}
+	/* The guard before the TX and the TX are in the uplink part */
+	need = 2U + slot_count * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+	for (int i = 0; i < association->sa_count; i++) {
+		const struct client_sa_place *place = &association->sa_place[i];
+		uint64_t period = (uint64_t)place->period_frames * frame;
+		uint64_t offset = (uint64_t)place->start_slot *
+				  DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+		uint64_t window =
+			(uint64_t)place->ul_slots * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+		uint64_t guard = 2 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+		uint64_t start = beacon + place->first_frame * frame + offset;
+		uint32_t occurrence = 0;
+
+		if (place->first_frame >= last_frame ||
+		    place->ul_slots * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT < need) {
+			continue;
+		}
+		/* A refill may chain another exchange in a window that has started, when the rest
+		 * of the window is long enough for it
+		 */
+		uint64_t open_tail = refill && window > guard ? window - guard : 0;
+
+		if (start + open_tail < first_possible) {
+			occurrence = DIV_ROUND_UP(first_possible - start - open_tail, period);
+			start += occurrence * period;
+		}
+		if (place->first_frame + occurrence * place->period_frames > last_frame) {
+			/* Past the frames of the FT: the first window of the next cycle */
+			start = beacon + cycle + place->first_frame * frame + offset;
+		}
+		if (start < best) {
+			best = start;
+			best_index = i;
+		}
+	}
+	if (best_index < 0) {
+		return false;
+	}
+	*ra_out = *parent;
+	ra_out->repeat = DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES;
+	ra_out->repetition = association->sa_place[best_index].period_frames;
+	ra_out->sfn_included = true;
+	ra_out->system_frame_number = association->sa_place[best_index].first_frame;
+	ra_out->start_subslot = association->sa_place[best_index].start_slot *
+				DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+	/* The window ends so that the TX is in the uplink part (the FT receives only there) and
+	 * the response, with its delay and minimum length, is in the downlink part after it.
+	 */
+	ra_out->length_type = DECT_PHY_HEADER_PKT_LENGTH_TYPE_SUBSLOTS;
+	ra_out->length = association->sa_place[best_index].ul_slots *
+				 DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT +
+			 DECT_PHY_MAC_CLIENT_RA_RESP_DELAY_SUBSLOTS +
+			 MIN(DECT_PHY_MAC_CLIENT_RA_RESP_MIN_SUBSLOTS, parent->response_win + 1);
+	ra_out->validity = last_frame - association->sa_place[best_index].first_frame;
+	ra_out->cw_min_sig = 0;
+	ra_out->cw_max_sig = 0;
+
+	return true;
+}
+
+/* The PDUs of a burst follow each other with this gap, and the PDUs are scheduled at most this
+ * far ahead, so that the burst of the next place does not wait in the modem for long.
+ */
+#define CLIENT_SA_BURST_GAP_SUBSLOTS 3
+#define CLIENT_SA_BURST_HORIZON_MS 40
+/* Extra scheduling lead when Mode 1 is active so software AES-128 CTR/CMAC on a full-size
+ * burst PDU finishes before the scheduler dispatches the TX to the modem.
+ */
+#define CLIENT_SA_BURST_SEC_LEAD_MS 10
+
+/* The TX time of a PDU of duration ticks in the places of the association: the first window of a
+ * place where the PDU fits after the previous PDU of the burst. A window starts with the guard
+ * of the TX, and the FT receives in it with one continuous RX. Returns 0 and -EAGAIN in error
+ * when the time is beyond the horizon.
+ */
+static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_data *association,
+					 const struct dect_phy_mac_nbr_info_list_item *target_nbr,
+					 uint64_t duration, uint64_t not_before, int *error)
+{
+	const dect_phy_mac_random_access_resource_ie_t *parent = &target_nbr->ra_ie;
+	const uint16_t last_frame = client_sa_last_frame(target_nbr);
+	int32_t interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target_nbr->beacon_msg.cluster_beacon_period);
+	uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	/* The FT RX of a window starts 3 subslots after it (the downlink TX of the frame before
+	 * may be just ended), and the RX opens 2 symbols before the first PDU
+	 */
+	uint64_t base_guard = 4 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+	uint64_t beacon = target_nbr->time_rcvd_mdm_ticks;
+	uint64_t best = UINT64_MAX;
+	uint64_t earliest;
+	uint64_t cycle;
+
+	if (interval_ms <= 0 || !association->sa_count || !beacon ||
+	    parent->repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES || parent->validity < 2) {
+		*error = -ENOENT;
+		return 0;
+	}
+	cycle = MS_TO_MODEM_TICKS((uint64_t)interval_ms);
+	earliest = client_rach_tx_earliest_start(not_before, false);
+	if (dect_phy_mac_security_enabled()) {
+		earliest += MS_TO_MODEM_TICKS(CLIENT_SA_BURST_SEC_LEAD_MS);
+	}
+	earliest = MAX(earliest, association->sa_burst_next);
+	while (beacon + cycle <= earliest) {
+		beacon += cycle;
+	}
+	for (int i = 0; i < association->sa_count; i++) {
+		const struct client_sa_place *place = &association->sa_place[i];
+		uint64_t period = (uint64_t)place->period_frames * frame;
+		uint64_t slot = DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+		uint64_t base = beacon + place->first_frame * frame + place->start_slot * slot;
+		/* The uplink part ends with a gap of three subslots, so that the PT can switch from
+		 * TX to the RX of the downlink part (the margin of the modem between two operations
+		 * is 375 us) and the RX of the FT, which ends two subslots early, has the whole PDU
+		 */
+		uint64_t window = place->ul_slots * slot;
+
+		if (place->dl_slots) {
+			window -= 3 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+		}
+		uint64_t start = base;
+		uint64_t tx;
+		uint32_t occurrence = 0;
+		/* A place from the first slot of the frame may follow a place of the frame before,
+		 * whose downlink part RX ends at the start of the frame: the TX waits for the
+		 * startup of the modem after it (more than the 375 us between two operations).
+		 */
+		uint64_t guard = base_guard + (place->start_slot == 0U ?
+			3 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS : 0);
+
+		if (place->first_frame >= last_frame || guard + duration > window) {
+			continue;
+		}
+		if (start + window < earliest + duration) {
+			occurrence = DIV_ROUND_UP(earliest + duration - start - window, period);
+			start += occurrence * period;
+		}
+		if (place->first_frame + occurrence * place->period_frames > last_frame) {
+			/* Past the frames of the FT: the first window of the next cycle */
+			start = base + cycle;
+		}
+		tx = MAX(start + guard, earliest);
+		if (tx + duration > start + window) {
+			continue;
+		}
+		if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+			bool clear = dect_phy_mac_cluster_beacon_sa_time_clear(tx, tx + duration);
+
+			if (!clear) {
+				start += period;
+				if (place->first_frame +
+				    (start - base) / frame > last_frame) {
+					start = base + cycle;
+				}
+				tx = MAX(start + guard, earliest);
+				if (tx + duration > start + window ||
+				    !dect_phy_mac_cluster_beacon_sa_time_clear(tx, tx + duration)) {
+					continue;
+				}
+			}
+		}
+		best = MIN(best, tx);
+	}
+	if (best == UINT64_MAX || best > dect_app_modem_time_now() +
+				     MS_TO_MODEM_TICKS(CLIENT_SA_BURST_HORIZON_MS)) {
+		*error = -EAGAIN;
+		return 0;
+	}
+	sa_place_selections++;
+	association->sa_burst_next = best + duration +
+		CLIENT_SA_BURST_GAP_SUBSLOTS * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+
+	return best;
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS */
+
+/* The data of the DLC goes in bursts in the scheduled access places, without HARQ, when the
+ * burst mode is on and the association has places.
+ */
+static bool client_sa_burst_active(const struct dect_phy_mac_client_association_data *association)
+{
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	return association && association->sa_count && dect_phy_mac_sa_burst_enabled();
+#else
+	ARG_UNUSED(association);
+	return false;
+#endif
+}
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* In the burst mode the FT sends its downlink data in the downlink part of the places without a
+ * request, so the PT receives in the downlink part of each place. The RX is scheduled for the
+ * next occurrences at most CLIENT_SA_BURST_HORIZON_MS ahead, from the latest beacon time, and a
+ * continuous RX receives the PDUs without HARQ.
+ */
+#define CLIENT_SA_DL_RX_PERIOD_MS 10
+
+static uint32_t client_sa_dl_rx_next_handle;
+
+static void client_sa_dl_rx_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(client_sa_dl_rx_work, client_sa_dl_rx_work_handler);
+
+static void client_sa_dl_rx_start(void)
+{
+	(void)k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &client_sa_dl_rx_work,
+					  K_NO_WAIT);
+}
+
+static void client_sa_dl_rx_schedule(struct dect_phy_mac_client_association_data *association,
+				     uint8_t index, uint64_t earliest, uint64_t horizon)
+{
+	const struct client_sa_place *place = &association->sa_place[index];
+	const struct dect_phy_mac_nbr_info_list_item *target_nbr = association->target_nbr;
+	const dect_phy_mac_random_access_resource_ie_t *parent = &target_nbr->ra_ie;
+	const uint16_t last_frame = client_sa_last_frame(target_nbr);
+	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	struct dect_phy_api_scheduler_list_item_config *rx_conf;
+	struct dect_phy_api_scheduler_list_item *item;
+	int32_t interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target_nbr->beacon_msg.cluster_beacon_period);
+	uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t slot = DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+	/* The same lead-in as the RA RX of the FT, so the RX is on before the start of the PDU */
+	uint64_t lead = 2 * NRF_MODEM_DECT_SYMBOL_DURATION;
+	uint64_t beacon = target_nbr->time_rcvd_mdm_ticks;
+	uint64_t cycle;
+	uint64_t period;
+	uint64_t min_start;
+	uint64_t start = 0;
+
+	if (interval_ms <= 0 || !beacon || !place->dl_slots || !place->period_frames ||
+	    parent->repeat != DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES || parent->validity < 2) {
+		return;
+	}
+	cycle = MS_TO_MODEM_TICKS((uint64_t)interval_ms);
+	period = (uint64_t)place->period_frames * frame;
+	/* The beacon time moves by a few ticks with the drift follow, so the next occurrence of the
+	 * place is looked for from half a frame after the latest one: a window is never made twice.
+	 */
+	min_start = MAX(earliest + lead, association->sa_dl_rx_last[index] ?
+			association->sa_dl_rx_last[index] + frame / 2 : 0);
+	while (beacon + cycle <= min_start) {
+		beacon += cycle;
+	}
+	for (int c = 0; c < 2 && !start; c++, beacon += cycle) {
+		uint64_t first = beacon + place->first_frame * frame + place->dl_start_slot * slot;
+		uint64_t t = first;
+
+		if (t < min_start) {
+			t += DIV_ROUND_UP(min_start - t, period) * period;
+		}
+		if (place->first_frame + (t - first) / frame <= last_frame) {
+			start = t;
+		}
+	}
+	if (!start || start > horizon) {
+		return;
+	}
+	item = dect_phy_api_scheduler_list_item_alloc_rx_element(&rx_conf);
+	if (!item) {
+		return;
+	}
+	rx_conf->cb_op_completed = NULL;
+	rx_conf->channel = target_nbr->channel;
+	rx_conf->frame_time = start - lead;
+	rx_conf->start_slot = 0;
+	rx_conf->rx.mode = NRF_MODEM_DECT_PHY_RX_MODE_CONTINUOUS;
+	rx_conf->rx.expected_rssi_level = current_settings->rx.expected_rssi_level;
+	rx_conf->duration = lead + place->dl_slots * slot;
+	rx_conf->radio_in_place = client_sa_window_in_place(
+		target_nbr, rx_conf->frame_time, rx_conf->frame_time + rx_conf->duration);
+	if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT &&
+	    !rx_conf->radio_in_place) {
+		dect_phy_api_scheduler_list_item_dealloc(item);
+		association->sa_dl_rx_last[index] = start;
+		return;
+	}
+	rx_conf->rx.network_id = target_nbr->nw_id_32bit;
+	rx_conf->rx.filter.is_short_network_id_used = true;
+	rx_conf->rx.filter.short_network_id = target_nbr->nw_id_8lsb;
+	rx_conf->rx.filter.receiver_identity = current_settings->common.short_rd_id;
+	item->priority = DECT_PRIORITY0_FORCE_RX;
+	item->phy_op_handle = dect_phy_ops_handle_next(&client_sa_dl_rx_next_handle,
+						       DECT_PHY_MAC_SA_DL_RX_HANDLE_START,
+						       DECT_PHY_MAC_SA_DL_RX_HANDLE_END);
+	if (!dect_phy_api_scheduler_list_item_add(item)) {
+		dect_phy_api_scheduler_list_item_dealloc(item);
+		return;
+	}
+	association->sa_dl_rx_last[index] = start;
+	dect_phy_mac_sa_burst_stat_add(DECT_PHY_MAC_SA_STAT_PT_DL_RX_SCHEDULED, 1);
+}
+
+static void client_sa_dl_rx_work_handler(struct k_work *work)
+{
+	bool again = false;
+	uint64_t earliest;
+	uint64_t horizon;
+
+	ARG_UNUSED(work);
+	if (!dect_phy_mac_sa_burst_enabled()) {
+		return;
+	}
+	earliest = client_rach_tx_earliest_start(0, false);
+	horizon = dect_app_modem_time_now() + MS_TO_MODEM_TICKS(CLIENT_SA_BURST_HORIZON_MS);
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+
+		if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED ||
+		    !association->target_nbr || !association->sa_count) {
+			continue;
+		}
+		again = true;
+		/* The parent tracking has the radio while it looks for a parent that is gone, and
+		 * the RX of the downlink parts would only fail the admission.
+		 */
+		if (association->state != DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED ||
+		    dect_phy_mac_nbr_bg_scan_parent_missed(association->target_long_rd_id)) {
+			continue;
+		}
+		/* A relay that is starting its cluster (the channel survey holds the radio for
+		 * about a second) gets no RX of the places, which would stop the survey and the
+		 * start of the cluster.
+		 */
+		if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT &&
+		    !dect_phy_mac_cluster_beacon_is_running()) {
+			continue;
+		}
+		for (uint8_t p = 0; p < association->sa_count; p++) {
+			client_sa_dl_rx_schedule(association, p, earliest, horizon);
+		}
+	}
+	k_mutex_unlock(&client_lock);
+	if (again) {
+		(void)k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &client_sa_dl_rx_work,
+						  K_MSEC(CLIENT_SA_DL_RX_PERIOD_MS));
+	}
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS */
+
+static uint64_t client_rach_tx_time_select(
+	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
+	uint64_t not_before, bool service_probe, uint32_t *refill_skipped, int *error,
+	uint64_t *chain_last_tx, uint8_t chain_slot_count, bool chain_short)
+{
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	dect_phy_mac_random_access_resource_ie_t sa_ra;
+
+	/* With bursts the data of the DLC goes in the places, and the other PDUs, which use HARQ
+	 * (that the continuous RX of the places does not receive), in the random access resource.
+	 */
+	if (!client_sa_burst_active(
+		    dect_phy_mac_client_association_data_get(target_nbr->long_rd_id)) &&
+	    client_sa_ra_get(dect_phy_mac_client_association_data_get(target_nbr->long_rd_id),
+			     target_nbr, slot_count, not_before, refill_skipped != NULL,
+			     &sa_ra)) {
+		sa_place_selections++;
+		return client_rach_tx_time_select_in(target_nbr, slot_count, not_before,
+						     service_probe, refill_skipped, error,
+						     chain_last_tx, chain_slot_count, chain_short,
+						     &sa_ra, true);
+	}
+	ra_resource_selections++;
+#endif
+	return client_rach_tx_time_select_in(target_nbr, slot_count, not_before, service_probe,
+					     refill_skipped, error, chain_last_tx, chain_slot_count,
+					     chain_short, &target_nbr->ra_ie, false);
+}
+
 static uint64_t dect_phy_mac_client_next_rach_tx_time_from(
 	struct dect_phy_mac_nbr_info_list_item *target_nbr, uint8_t slot_count,
 	uint64_t not_before, bool service_probe, int *error)
@@ -2826,6 +3520,7 @@ int dect_phy_mac_client_parent_service_check(uint64_t not_before)
 		}
 		int error;
 
+		error = 0;
 		if (!dect_phy_mac_client_next_rach_tx_time_from(target, 1, probe, true, &error)) {
 			ret = error == -EAGAIN ? -EAGAIN : -EBUSY;
 			break;
@@ -3005,10 +3700,16 @@ static int client_dlc_enqueue_wait(struct dect_phy_mac_client_association_data *
 			ret = client_dlc_enqueue(association, data, length, routed, extension);
 		}
 		k_mutex_unlock(&client_lock);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if ((!ret || ret == -ENOBUFS) && dect_phy_mac_route_upstream_congested()) {
+			dect_phy_mac_cluster_beacon_sa_dl_wake();
+		}
+#endif
 		if (ret != -ENOBUFS) {
 			return ret;
 		}
-		if (k_current_get() == k_work_queue_thread_get(&dect_phy_ctrl_work_q)) {
+		if (k_current_get() == k_work_queue_thread_get(&dect_phy_ctrl_work_q) ||
+		    dect_phy_ctrl_is_msgq_thread()) {
 			break;
 		}
 		k_sleep(K_MSEC(CLIENT_DLC_TX_QUEUE_WAIT_MS));
@@ -3029,6 +3730,14 @@ static int client_dlc_capacity(const struct dect_phy_mac_nbr_info_list_item *nbr
 		 DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
 	uint64_t tail = 2 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	int capacity = -EMSGSIZE;
+
+	if (client_sa_burst_active(dect_phy_mac_client_association_data_get(nbr->long_rd_id))) {
+		/* The PDU is sent in a place, and not in the random access resource: the longest
+		 * PDU is the one the place and the modem allow.
+		 */
+		length = UINT32_MAX;
+		maximum = UINT32_MAX;
+	}
 
 	for (int slots = 1; slots <= 8; slots++) {
 		int bytes = dect_common_utils_slots_in_bytes(slots - 1, mcs);
@@ -3089,7 +3798,6 @@ static void client_dlc_flush(struct dect_phy_mac_client_association_data *associ
 	dect_phy_mac_mem_free(association->dlc_pending);
 	association->dlc_pending = NULL;
 	association->dlc_retries = 0;
-	association->dlc_deferred = false;
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	client_rach_exchange_plan_clear(association);
 #endif
@@ -3099,9 +3807,15 @@ static void client_dlc_flush(struct dect_phy_mac_client_association_data *associ
 static bool client_rach_refill_enabled(
 	const struct dect_phy_mac_client_association_data *association)
 {
-	return association->harq_tx_limit > 1 && association->target_nbr &&
-	       association->target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
-	       association->target_nbr->ra_ie.repetition == 1;
+	bool frequent = association->target_nbr &&
+		association->target_nbr->ra_ie.repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
+		association->target_nbr->ra_ie.repetition == 1;
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* The places of the FT are the windows that the exchanges are chained in */
+	frequent = frequent || (association->target_nbr && association->sa_count);
+#endif
+	return association->harq_tx_limit > 1 && frequent;
 }
 
 /* A data exchange of the refill listens to the minimum response RX, when more data of the
@@ -3390,7 +4104,6 @@ static void client_dlc_worker(struct k_work *work)
 		dect_phy_mac_mem_free(association->dlc_pending);
 		association->dlc_pending = NULL;
 		association->dlc_retries = 0;
-		association->dlc_deferred = false;
 	}
 prepare:
 	if (!association->dlc_pending &&
@@ -3510,21 +4223,24 @@ prepare:
 	dect_phy_mac_mem_free(association->dlc_pending);
 	association->dlc_pending = NULL;
 	association->dlc_retries = 0;
-	association->dlc_deferred = false;
 	if (!client_dlc_has_data(association)) {
 		goto exit;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* Yield cooperative work queue after each secured burst PDU so the higher-priority
+	 * cooperative scheduler and modem RX threads can dispatch and drain without waiting
+	 * behind back-to-back software AES operations.
+	 */
+	if (client_sa_burst_active(association) && dect_phy_mac_security_enabled()) {
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->dlc_work,
+					    K_NO_WAIT);
+		goto exit;
+	}
+#endif
 	goto prepare;
 failed:
 	if (ret == -EAGAIN || ret == -EBUSY ||
 	    ((ret == -ENOMEM || ret == -ENOENT) && ++association->dlc_retries < 4)) {
-		if (!association->dlc_deferred) {
-			dect_mac_warn("DLC TX to parent %u deferred: %d%s%s",
-				  association->target_long_rd_id, ret,
-				  ret == -EAGAIN ? ", security TX: " : "",
-				  ret == -EAGAIN ? dect_phy_mac_stats_sec_gate_last_name() : "");
-			association->dlc_deferred = true;
-		}
 		goto retry;
 	}
 	dect_mac_error("DLC TX to parent %u failed: %d; queued SDUs discarded",
@@ -3808,11 +4524,55 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 		params->dlc_offset = 0;
 	}
 
+	/* The data of the DLC goes in bursts in the places, without HARQ */
+	bool burst = client_sa_burst_active(association_data) &&
+		     params == association_data->dlc_pending;
+	bool time_planned = false;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	uint64_t prev_burst_next = 0;
+
+	/* Select the burst TX time before encoding so an -EAGAIN horizon deferral does not
+	 * advance the security TX sequence counter or drop a pending resynchronization PDU.
+	 */
+	if (burst) {
+		int packet_length;
+
+		if (dect_phy_mac_security_tx_draining(params->target_long_rd_id)) {
+			return -EAGAIN;
+		}
+		packet_length = client_data_pdu_packet_length_get(params, NULL, NULL);
+		if (packet_length < 0) {
+			return packet_length;
+		}
+		prev_burst_next = association_data->sa_burst_next;
+		ret = 0;
+		ra_start_mdm_ticks = client_sa_burst_time_get(
+			association_data, target_nbr,
+			(packet_length + 1) * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS, 0, &ret);
+		if (ra_start_mdm_ticks == 0) {
+			if (ret != -EAGAIN) {
+				dect_mac_error("(%s): Failed to get next RACH TX time: %d",
+					       __func__, ret);
+				if (client_dlc_admit_track(association_data, params)) {
+					association_data->dlc_admit.rach_slot++;
+				}
+			}
+			return ret;
+		}
+		time_planned = true;
+	}
+#endif
+
 	/* Scheduler payload lives on the MAC heap so this path does not place a
 	 * full-size transport block on the dect_phy_ctrl_worker_th stack.
 	 */
 	sched_list_item = dect_phy_api_scheduler_list_item_alloc_tx_element(&sched_list_item_conf);
 	if (!sched_list_item) {
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if (burst) {
+			association_data->sa_burst_next = prev_burst_next;
+		}
+#endif
 		dect_mac_error("(%s): dect_phy_api_scheduler_list_item_alloc_tx_element failed: No "
 			       "memory to TX a data to FT",
 			       __func__);
@@ -3830,6 +4590,11 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 						  target_nbr->nw_id_8lsb, target_nbr->short_rd_id,
 						  &pdu_ptr, &phy_header);
 	if (ret < 0) {
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if (burst) {
+			association_data->sa_burst_next = prev_burst_next;
+		}
+#endif
 		if (ret != -EAGAIN) {
 			dect_mac_error("(%s): Failed to encode client data pdu: %d", __func__,
 				       ret);
@@ -3843,16 +4608,16 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
 	uint8_t harq_process = 0;
 
-	harq_used = dect_phy_mac_client_harq_tx_prepare(params->target_long_rd_id, encode_buf,
-							encoded_pdu_length, &phy_header,
-							params->security_epoch);
+	harq_used = !burst && dect_phy_mac_client_harq_tx_prepare(
+		params->target_long_rd_id, encode_buf, encoded_pdu_length, &phy_header,
+		params->security_epoch);
 	if (harq_used) {
 		const struct dect_phy_header_type2_format0_t *header = (const void *)&phy_header;
 
 		harq_process = header->df_harq_process_number;
 	}
 #endif
-	if (dect_phy_mac_security_enabled() && !harq_used) {
+	if (dect_phy_mac_security_enabled() && !harq_used && !burst) {
 		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
 		return -EBUSY;
 	}
@@ -3910,15 +4675,19 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 		refill_skipped = &association_data->rach_refill.skipped;
 	}
 #endif
-	/* Choose the occasion after allocation and HARQ preparation, just before enqueueing. */
+	/* Choose the occasion after allocation and HARQ preparation, just before enqueueing.
+	 * Burst mode already planned its occasion above before encoding.
+	 */
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
-	if (harq_used && association_data != NULL && params == association_data->dlc_pending &&
+	if (!time_planned && harq_used && association_data != NULL &&
+	    params == association_data->dlc_pending &&
 	    client_rach_exchange_plan_take(association_data, target_nbr, slot_count, earliest,
 					   &ra_start_mdm_ticks, &fb_short)) {
 		ret = 0;
-	} else
+		time_planned = true;
+	}
 #endif
-	{
+	if (!time_planned) {
 		uint64_t *chain_ptr = NULL;
 		uint8_t chain_slots = 0;
 		bool chain_short = false;
@@ -3966,7 +4735,12 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 	}
 	sched_list_item_conf->frame_time = ra_start_mdm_ticks;
 
-	if (!harq_used && association_data && params == association_data->dlc_pending) {
+	if (burst) {
+		/* Each PDU of a burst has its own handle, and no completion is waited for */
+		sched_list_item->phy_op_handle = dect_phy_ops_handle_next(
+			&next_dlc_handle, DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START,
+			DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END);
+	} else if (!harq_used && association_data && params == association_data->dlc_pending) {
 		phy_op_handle = dect_phy_ops_handle_next(&next_dlc_handle,
 							 DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START,
 							 DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END);
@@ -4004,8 +4778,14 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 							  0, 0, 0, 0);
 	}
 	if (ret) {
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if (burst) {
+			association_data->sa_burst_next = prev_burst_next;
+		}
+#endif
 		dect_phy_api_scheduler_list_item_dealloc(sched_list_item);
-		if (!harq_used && association_data && params == association_data->dlc_pending) {
+		if (!harq_used && !burst && association_data &&
+		    params == association_data->dlc_pending) {
 			k_spinlock_key_t key = k_spin_lock(&dlc_completion_lock);
 
 			association_data->dlc_tx_handle = 0;
@@ -4485,6 +5265,9 @@ static void dect_phy_mac_client_association_data_init(void)
 		association_data->requested_ft_mode = false;
 		association_data->waiting_parent_beacon = false;
 		association_data->waiting_parent_beacon_time = 0;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		association_data->sa_count = 0;
+#endif
 		k_work_init_delayable(&association_data->association_resp_wait_work,
 				     dect_phy_mac_client_associate_resp_timeout_worker);
 		dect_phy_mac_dlc_tx_queue_init(&association_data->dlc_queue);
@@ -4497,7 +5280,6 @@ static void dect_phy_mac_client_association_data_init(void)
 		association_data->dlc_pending = NULL;
 		association_data->dlc_generation++;
 		association_data->dlc_retries = 0;
-		association_data->dlc_deferred = false;
 		association_data->dlc_tx_handle = 0;
 		association_data->dlc_tx_completed = false;
 		k_work_init_delayable(&association_data->dlc_work, client_dlc_worker);
@@ -5967,6 +6749,35 @@ static bool dect_phy_mac_client_associated_by_target_short_rd_id_locked(uint16_t
 	return false;
 }
 
+/* The random access resource the parent advertises. The local RACH settings of a PT are not used
+ * on the air, so this is the one to read when checking the random access timing.
+ */
+static void client_ra_status_print(const dect_phy_mac_random_access_resource_ie_t *ra,
+				   dect_phy_mac_print_fn print, const void *context)
+{
+	const char *unit = ra->length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+			   "slots" : "subslots";
+
+	print(context,
+	      "    Random access of the parent: start subslot %u, length %u %s, max packet %u %s",
+	      ra->start_subslot, ra->length, unit, ra->max_rach_length,
+	      ra->max_rach_length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+	      "slots" : "subslots");
+	if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES) {
+		print(context,
+		      "      Every %u frames, valid for %u frames, SFN %u, response window %u, "
+		      "DECT delay %u, CW %u/%u",
+		      ra->repetition, ra->validity, ra->system_frame_number, ra->response_win,
+		      ra->dect_delay, ra->cw_min_sig, ra->cw_max_sig);
+	} else {
+		print(context,
+		      "      Repeat type %d, repetition %u, valid for %u frames, SFN %u, "
+		      "response window %u, DECT delay %u, CW %u/%u",
+		      ra->repeat, ra->repetition, ra->validity, ra->system_frame_number,
+		      ra->response_win, ra->dect_delay, ra->cw_min_sig, ra->cw_max_sig);
+	}
+}
+
 static void dect_phy_mac_client_status_print_locked(dect_phy_mac_print_fn print,
 						   const void *context)
 {
@@ -5992,6 +6803,45 @@ static void dect_phy_mac_client_status_print_locked(dect_phy_mac_print_fn print,
 					association->target_nbr->short_rd_id,
 					association->target_nbr->channel,
 					association->target_nbr->nw_id_32bit);
+				client_ra_status_print(&association->target_nbr->ra_ie, print,
+						       context);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+				for (int p = 0; p < association->sa_count; p++) {
+					const struct client_sa_place *place =
+						&association->sa_place[p];
+
+					print(context,
+					      "    Scheduled access place %d: every %u frames from "
+					      "frame %u, slots %u..%u (uplink %u slots)", p + 1,
+					      place->period_frames, place->first_frame,
+					      place->start_slot,
+					      place->start_slot + place->slots - 1U,
+					      place->ul_slots);
+				}
+				if (association->sa_count) {
+					print(context,
+					      "    Scheduled access TX time selections: %u in "
+					      "the places, %u in the RA resource",
+					      sa_place_selections, ra_resource_selections);
+					print(context,
+					      "    Windows of the PT of a relay: %u in a place, %u in a "
+					      "place with the cluster busy, %u not in a place, %u "
+					      "refused (%u of them in a place)", sa_window_in_place,
+					      sa_window_cluster_busy, sa_window_outside,
+					      sa_window_refused, sa_window_refused_in_place);
+					print(context,
+					      "    Exchanges without uplink data: %u paged, %u "
+					      "feedback, %u buffer status polls (%u at the limit), "
+					      "%u reply polls", poll_paged, poll_feedback,
+					      poll_buffer, poll_limit, poll_reply);
+					print(context,
+					      "    Frames between exchanges: <1: %u, 1: %u, 2: %u, "
+					      "3: %u, 4: %u, 5-8: %u, 9-19: %u, 20+: %u",
+					      exchange_gap[0], exchange_gap[1], exchange_gap[2],
+					      exchange_gap[3], exchange_gap[4], exchange_gap[5],
+					      exchange_gap[6], exchange_gap[7]);
+				}
+#endif
 			}
 			if (association->parent_capability_valid) {
 				dect_phy_mac_capability_print(print, context, "    ",
@@ -6152,6 +7002,351 @@ void dect_phy_mac_client_radio_status_rx(uint16_t short_rd_id,
 	}
 	k_mutex_unlock(&client_lock);
 }
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+void dect_phy_mac_client_sa_resource_alloc_rx(uint32_t parent_long_rd_id,
+					      uint16_t parent_short_rd_id,
+					      const dect_phy_mac_resource_alloc_ie_t *ie)
+{
+	struct dect_phy_mac_client_association_data *association;
+	struct client_sa_place place;
+	uint16_t first;
+	uint16_t last;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	association = parent_long_rd_id ?
+			      dect_phy_mac_client_association_data_get(parent_long_rd_id) : NULL;
+	for (int i = 0; !association && i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		struct dect_phy_mac_client_association_data *candidate =
+			&client_data.associations[i];
+
+		if (candidate->state != DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED &&
+		    candidate->target_nbr &&
+		    candidate->target_nbr->short_rd_id == parent_short_rd_id) {
+			association = candidate;
+		}
+	}
+	if (!association ||
+	    association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED) {
+		goto out;
+	}
+	parent_long_rd_id = association->target_long_rd_id;
+	/* Clause 6.4.3.3, Table 6.4.3.3-1: type 00 releases all the scheduled resources, and Add 0
+	 * replaces the allocation that there is. The IEs of the allocation that this PT does not
+	 * use are dropped, so the data goes in the random access resource.
+	 */
+	if (ie->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE || !ie->add) {
+		association->sa_count = 0;
+	}
+	if (ie->alloc_type == DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_RELEASE) {
+		if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+			dect_phy_mac_cluster_beacon_sa_allocate_request();
+		}
+		dect_mac_print("Scheduled access places of the parent %u released",
+			       parent_long_rd_id);
+		goto out;
+	}
+	/* One window with the uplink and the downlink, that the PT uses as it uses the random
+	 * access resource (the request in it and the response of the FT in the rest of it). It has
+	 * to be a repeat in frames that does not end, in slots, without the channel.
+	 */
+	if (ie->alloc_type != DECT_PHY_MAC_RESOURCE_ALLOC_TYPE_DL_UL ||
+	    ie->repeat != DECT_PHY_MAC_RESOURCE_ALLOC_REPEAT_FRAMES || !ie->repetition ||
+	    ie->validity != DECT_PHY_MAC_RESOURCE_ALLOC_VALIDITY_PERMANENT || !ie->sfn_present ||
+	    ie->channel_present || !ie->dl.length_in_slots || !ie->ul.length_in_slots ||
+	    !ie->dl.length || !ie->ul.length || (ie->dl.start_subslot & 1U) ||
+	    (ie->ul.start_subslot & 1U)) {
+		dect_mac_print("Scheduled access place of the parent %u is not supported, the data "
+			       "goes in the random access resource", parent_long_rd_id);
+		goto out;
+	}
+	if (ie->dl.start_subslot < ie->ul.start_subslot + ie->ul.length * 2U) {
+		/* The FT receives in the uplink part, and responds in the downlink part after it */
+		dect_mac_print("Scheduled access place of the parent %u has the downlink first, "
+			       "not used", parent_long_rd_id);
+		goto out;
+	}
+	first = ie->ul.start_subslot / 2U;
+	last = ie->dl.start_subslot / 2U + ie->dl.length;
+	if (last > DECT_PHY_MAC_SA_FRAME_SLOTS) {
+		goto out;
+	}
+	place.first_frame = ie->sfn_value;
+	place.period_frames = ie->repetition;
+	place.start_slot = first;
+	place.slots = last - first;
+	place.ul_slots = ie->ul.length;
+	place.dl_start_slot = ie->dl.start_subslot / 2U;
+	place.dl_slots = ie->dl.length;
+	for (int i = 0; i < association->sa_count; i++) {
+		if (memcmp(&association->sa_place[i], &place, sizeof(place)) == 0) {
+			goto out;
+		}
+	}
+	if (association->sa_count >= DECT_PHY_MAC_SA_MAX_PLACES) {
+		dect_mac_warn("Too many scheduled access places from the parent %u",
+			      parent_long_rd_id);
+		goto out;
+	}
+	association->sa_place[association->sa_count++] = place;
+	client_sa_dl_rx_start();
+	if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		/* The places of the own PTs of a relay stay out of these */
+		dect_phy_mac_cluster_beacon_sa_allocate_request();
+	}
+	dect_mac_print("Scheduled access place %u of the parent %u: every %u frames from frame "
+		       "%u, slots %u..%u", association->sa_count, parent_long_rd_id,
+		       place.period_frames, place.first_frame, place.start_slot,
+		       place.start_slot + place.slots - 1U);
+out:
+	k_mutex_unlock(&client_lock);
+}
+
+/* Slots of the map before and after a place of the parent that the relay keeps free: the switch
+ * between two operations of the modem takes less than a slot.
+ */
+#define CLIENT_SA_PARENT_GUARD_SLOTS 2
+
+/* Marks the parent's sparse random access resource and response tail in the relay's SA map.
+ * In SA burst mode the relay PT uses the parent's RA resource for control and HARQ exchanges
+ * (keep-alive, paging replies, Resource Allocation IEs), so own SA places must stay clear of it.
+ */
+static int client_sa_map_busy_parent_ra(struct dect_phy_mac_sa_map *map,
+					const struct dect_phy_mac_nbr_info_list_item *parent,
+					uint64_t own_beacon_time, uint16_t parent_frames)
+{
+	const dect_phy_mac_random_access_resource_ie_t *ra = &parent->ra_ie;
+	uint16_t sfn = ra->sfn_included ? ra->system_frame_number : 0;
+	uint16_t period_frames;
+	uint16_t validity_frames;
+	uint16_t ra_start = ra->start_subslot;
+	uint16_t ra_len;
+	uint16_t ra_end;
+	uint16_t resp_offset;
+	uint16_t resp_end;
+	uint16_t harq_end;
+	uint16_t first_slot;
+	uint16_t end_slot;
+	uint8_t first_count;
+	int ret;
+
+	if (!ra->length) {
+		return 0;
+	}
+	if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE) {
+		period_frames = parent_frames;
+		validity_frames = sfn;
+	} else if (ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES && ra->repetition > 1) {
+		period_frames = ra->repetition;
+		validity_frames = ra->validity ? sfn + ra->validity - 1 : sfn;
+	} else {
+		return 0;
+	}
+
+	ra_len = ra->length * (ra->length_type == DECT_PHY_HEADER_PKT_LENGTH_TYPE_SLOTS ?
+			       DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT : 1);
+	ra_end = ra_start + ra_len;
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)) {
+		/* An associated relay PT uses HARQ control exchanges in the parent's RA resource;
+		 * the FT answers those after the fixed HARQ delay even when DECT delay is set.
+		 */
+		harq_end = ra_end + DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS +
+			   client_harq_feedback_subslots(parent);
+		end_slot = DIV_ROUND_UP(harq_end, DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT);
+	} else {
+		resp_offset = ra->dect_delay ?
+			DECT_PHY_MAC_SA_FRAME_SUBSLOTS / 2 :
+			DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS;
+		resp_end = ra_end + resp_offset + ra->response_win + 1;
+		end_slot = DIV_ROUND_UP(resp_end, DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT);
+	}
+	first_slot = ra_start / DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+	if (first_slot >= DECT_PHY_MAC_SA_FRAME_SLOTS || end_slot <= first_slot) {
+		return 0;
+	}
+
+	first_count = MIN(end_slot, (uint16_t)DECT_PHY_MAC_SA_FRAME_SLOTS) - first_slot;
+	{
+		int64_t offset = (int64_t)(parent->time_rcvd_mdm_ticks - own_beacon_time);
+		const struct dect_phy_mac_sa_foreign_place foreign = {
+			.first_frame = sfn,
+			.period_frames = period_frames,
+			.validity_frames = validity_frames,
+			.start_slot = first_slot,
+			.slot_count = first_count,
+		};
+
+		ret = dect_phy_mac_sa_map_busy_foreign(map, offset,
+						       DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS,
+						       parent_frames, &foreign,
+						       CLIENT_SA_PARENT_GUARD_SLOTS);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	if (end_slot > DECT_PHY_MAC_SA_FRAME_SLOTS) {
+		int64_t offset = (int64_t)(parent->time_rcvd_mdm_ticks - own_beacon_time);
+		uint8_t tail_count = MIN(end_slot - DECT_PHY_MAC_SA_FRAME_SLOTS,
+					 (uint16_t)DECT_PHY_MAC_SA_FRAME_SLOTS);
+		const struct dect_phy_mac_sa_foreign_place tail = {
+			.first_frame = sfn + 1,
+			.period_frames = period_frames,
+			.validity_frames = validity_frames + 1,
+			.start_slot = 0,
+			.slot_count = tail_count,
+		};
+
+		ret = dect_phy_mac_sa_map_busy_foreign(map, offset,
+						       DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS,
+						       parent_frames, &tail,
+						       CLIENT_SA_PARENT_GUARD_SLOTS);
+	}
+
+	return ret;
+}
+
+int dect_phy_mac_client_sa_map_busy_parents(struct dect_phy_mac_sa_map *map,
+					    uint64_t own_beacon_time)
+{
+	int ret = 0;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < ARRAY_SIZE(client_data.associations); i++) {
+		const struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+		const struct dect_phy_mac_nbr_info_list_item *parent = association->target_nbr;
+		int32_t interval_ms;
+		uint16_t parent_frames;
+
+		if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED ||
+		    !association->sa_count || !parent || !parent->time_rcvd_mdm_ticks) {
+			continue;
+		}
+		interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+			parent->beacon_msg.cluster_beacon_period);
+		if (interval_ms <= 0) {
+			continue;
+		}
+		parent_frames = interval_ms / DECT_RADIO_FRAME_DURATION_MS;
+		for (uint8_t p = 0; p < association->sa_count; p++) {
+			const struct client_sa_place *place = &association->sa_place[p];
+			const struct dect_phy_mac_sa_foreign_place foreign = {
+				.first_frame = place->first_frame,
+				.period_frames = place->period_frames,
+				.validity_frames = client_sa_last_frame(parent),
+				.start_slot = place->start_slot,
+				.slot_count = place->slots,
+			};
+
+			ret = dect_phy_mac_sa_map_busy_foreign(
+				map, (int64_t)(parent->time_rcvd_mdm_ticks - own_beacon_time),
+				DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS, parent_frames, &foreign,
+				CLIENT_SA_PARENT_GUARD_SLOTS);
+			if (ret) {
+				goto out_busy;
+			}
+		}
+		ret = client_sa_map_busy_parent_ra(map, parent, own_beacon_time, parent_frames);
+		if (ret) {
+			goto out_busy;
+		}
+	}
+out_busy:
+	k_mutex_unlock(&client_lock);
+
+	return ret;
+}
+
+void dect_phy_mac_client_sa_parent_cap_get(uint16_t own_cycle_frames,
+					   struct dect_phy_mac_sa_cap *cap_out)
+{
+	uint64_t total_slots = 0;
+	uint64_t ul_slots = 0;
+	uint64_t dl_slots = 0;
+	bool active = false;
+
+	if (!cap_out) {
+		return;
+	}
+	memset(cap_out, 0, sizeof(*cap_out));
+	if (dect_common_settings_mac_device_type_get() != DECT_PHY_MAC_DEVICE_TYPE_PT_FT ||
+	    !own_cycle_frames) {
+		return;
+	}
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < ARRAY_SIZE(client_data.associations); i++) {
+		const struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+		const struct dect_phy_mac_nbr_info_list_item *parent = association->target_nbr;
+		dect_phy_mac_cluster_beacon_period_t period_code;
+		int32_t interval_ms;
+		uint16_t parent_frames;
+
+		if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED) {
+			continue;
+		}
+		active = true;
+		if (!association->sa_count || !parent) {
+			continue;
+		}
+		period_code = parent->beacon_msg.cluster_beacon_period;
+		interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(period_code);
+		if (interval_ms <= 0) {
+			continue;
+		}
+		parent_frames = interval_ms / DECT_RADIO_FRAME_DURATION_MS;
+		if (!parent_frames) {
+			continue;
+		}
+		for (uint8_t p = 0; p < association->sa_count; p++) {
+			const struct client_sa_place *place = &association->sa_place[p];
+			uint32_t occ;
+
+			if (!place->period_frames) {
+				continue;
+			}
+			occ = parent_frames / place->period_frames;
+			ul_slots += ((uint64_t)place->ul_slots * occ * own_cycle_frames) /
+				    parent_frames;
+			dl_slots += ((uint64_t)place->dl_slots * occ * own_cycle_frames) /
+				    parent_frames;
+			total_slots += ((uint64_t)(place->ul_slots + place->dl_slots) * occ *
+					own_cycle_frames) / parent_frames;
+		}
+	}
+	k_mutex_unlock(&client_lock);
+
+	cap_out->active = active;
+	cap_out->total_slots = (uint32_t)MIN(total_slots, (uint64_t)UINT32_MAX);
+	cap_out->ul_slots = (uint32_t)MIN(ul_slots, (uint64_t)UINT32_MAX);
+	cap_out->dl_slots = (uint32_t)MIN(dl_slots, (uint64_t)UINT32_MAX);
+}
+
+uint64_t dect_phy_mac_client_sa_parent_frame_align(uint64_t time)
+{
+	const uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t adjust = 0;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < ARRAY_SIZE(client_data.associations); i++) {
+		const struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+		const struct dect_phy_mac_nbr_info_list_item *parent = association->target_nbr;
+
+		if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_DISASSOCIATED ||
+		    !association->sa_count || !parent || !parent->time_rcvd_mdm_ticks) {
+			continue;
+		}
+		adjust = (frame - (time % frame) + parent->time_rcvd_mdm_ticks % frame) % frame;
+		break;
+	}
+	k_mutex_unlock(&client_lock);
+
+	return adjust;
+}
+#endif /* CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS */
 
 void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *context)
 {

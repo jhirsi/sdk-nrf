@@ -69,6 +69,12 @@ struct dect_phy_mac_ft_assoc_pt {
 	uint8_t release_failures;
 	uint32_t release_handle;
 	bool release_submitting;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* Resource Allocation IEs queued/in-flight for this PT, awaiting confirmed HARQ delivery */
+	bool sa_announce_pending;
+	/* Delivery failed (paging timeout or HARQ failure); cluster work must re-queue IEs */
+	bool sa_announce_retry;
+#endif
 
 	struct dect_phy_mac_dlc_tx_queue tx_queue;
 };
@@ -333,6 +339,12 @@ int dect_phy_mac_ft_assoc_mode_update(uint32_t long_rd_id, uint16_t short_rd_id,
 		ret = 0;
 	}
 	k_spin_unlock(&ft_assoc_data.lock, key);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (!ret && request->ft_mode_bit) {
+		/* A relay gets a part of the share only */
+		dect_phy_mac_cluster_beacon_sa_allocate_request();
+	}
+#endif
 	return ret;
 }
 
@@ -548,6 +560,20 @@ bool dect_phy_mac_ft_assoc_peer_is_ft(uint32_t id)
 	return is_ft;
 }
 
+bool dect_phy_mac_ft_assoc_peer_relay_capable(uint32_t id)
+{
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(id);
+	bool relay = pt && !pt->releasing &&
+		     (pt->operating_mode.ft_mode_bit ||
+		      (pt->capability_valid &&
+		       pt->capability.operating_mode ==
+			       DECT_PHY_MAC_RD_CAPA_OPERATING_MODE_PT_AND_FT));
+
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	return relay;
+}
+
 void dect_phy_mac_ft_assoc_peer_capability_set(uint32_t long_rd_id,
 					       const dect_phy_mac_rd_capability_ie_t *capability,
 					       bool nonce_waived)
@@ -760,8 +786,15 @@ void dect_phy_mac_ft_assoc_paging_reset(uint32_t long_rd_id)
 
 static bool dect_phy_mac_ft_assoc_pt_tx_pending(struct dect_phy_mac_ft_assoc_pt *pt);
 
-static int ft_assoc_tx_data_add(uint32_t long_rd_id, const uint8_t *data, uint16_t data_len,
-				uint8_t mcs, int8_t tx_power_dbm, bool routed, bool extension)
+enum ft_assoc_tx_kind {
+	FT_ASSOC_TX_PLAIN,
+	FT_ASSOC_TX_ROUTED,
+	FT_ASSOC_TX_EXTENSION,
+	FT_ASSOC_TX_RESOURCE_ALLOC,
+};
+
+static int ft_assoc_tx_data_add(uint32_t long_rd_id, const void *data, uint16_t data_len,
+				uint8_t mcs, int8_t tx_power_dbm, enum ft_assoc_tx_kind kind)
 {
 	struct dect_phy_mac_ft_assoc_pt *pt;
 	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
@@ -780,10 +813,28 @@ static int ft_assoc_tx_data_add(uint32_t long_rd_id, const uint8_t *data, uint16
 		page = !dect_phy_mac_ft_assoc_pt_tx_pending(pt);
 		pt->tx_mcs = mcs;
 		pt->tx_power_dbm = tx_power_dbm;
-		ret = extension ? dect_phy_mac_dlc_tx_queue_add_extension(
-					  &pt->tx_queue, data, data_len) :
-		      routed ? dect_phy_mac_dlc_tx_queue_add_routed(&pt->tx_queue, data, data_len) :
-			       dect_phy_mac_dlc_tx_queue_add(&pt->tx_queue, data, data_len);
+		switch (kind) {
+		case FT_ASSOC_TX_EXTENSION:
+			ret = dect_phy_mac_dlc_tx_queue_add_extension(&pt->tx_queue, data,
+								      data_len);
+			break;
+		case FT_ASSOC_TX_ROUTED:
+			ret = dect_phy_mac_dlc_tx_queue_add_routed(&pt->tx_queue, data, data_len);
+			break;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		case FT_ASSOC_TX_RESOURCE_ALLOC:
+			page = true;
+			ret = dect_phy_mac_dlc_tx_queue_add_resource_alloc(&pt->tx_queue, data);
+			if (!ret) {
+				pt->sa_announce_pending = true;
+				pt->sa_announce_retry = false;
+			}
+			break;
+#endif
+		default:
+			ret = dect_phy_mac_dlc_tx_queue_add(&pt->tx_queue, data, data_len);
+			break;
+		}
 	}
 	k_spin_unlock(&ft_assoc_data.lock, key);
 	if (!ret && page) {
@@ -794,26 +845,41 @@ static int ft_assoc_tx_data_add(uint32_t long_rd_id, const uint8_t *data, uint16
 		dect_phy_mac_cluster_beacon_harq_tx_prepare();
 	}
 #endif
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (!ret) {
+		dect_phy_mac_cluster_beacon_sa_dl_wake();
+	}
+#endif
 	return ret;
 }
 
 int dect_phy_mac_ft_assoc_tx_data_add(uint32_t id, const uint8_t *data, uint16_t length,
 				     uint8_t mcs, int8_t power_dbm)
 {
-	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, false, false);
+	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, FT_ASSOC_TX_PLAIN);
 }
 
 int dect_phy_mac_ft_assoc_tx_routed_data_add(uint32_t id, const uint8_t *data, uint16_t length,
 					   uint8_t mcs, int8_t power_dbm)
 {
-	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, true, false);
+	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, FT_ASSOC_TX_ROUTED);
 }
 
 int dect_phy_mac_ft_assoc_tx_extension_add(uint32_t id, const uint8_t *data, uint16_t length,
 					 uint8_t mcs, int8_t power_dbm)
 {
-	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, false, true);
+	return ft_assoc_tx_data_add(id, data, length, mcs, power_dbm, FT_ASSOC_TX_EXTENSION);
 }
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+int dect_phy_mac_ft_assoc_tx_resource_alloc_add(uint32_t id,
+						const dect_phy_mac_resource_alloc_ie_t *ie,
+						uint8_t mcs, int8_t power_dbm)
+{
+	return ft_assoc_tx_data_add(id, ie, sizeof(*ie), mcs, power_dbm,
+				    FT_ASSOC_TX_RESOURCE_ALLOC);
+}
+#endif
 
 /**************************************************************************************************/
 
@@ -863,6 +929,81 @@ void dect_phy_mac_ft_assoc_pt_ul_period_set(uint32_t long_rd_id, uint32_t ul_per
 	k_spin_unlock(&ft_assoc_data.lock, key);
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+static bool ft_assoc_pt_harq_dl_pending_locked(struct dect_phy_mac_ft_assoc_pt *pt)
+{
+	if (dect_phy_mac_dlc_tx_queue_has_resource_alloc(&pt->tx_queue)) {
+		return true;
+	}
+	return IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
+	       dect_phy_mac_harq_tx_pending(pt->long_rd_id);
+}
+
+bool dect_phy_mac_ft_assoc_pt_harq_dl_pending(uint32_t long_rd_id)
+{
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+	bool pending = pt && ft_assoc_pt_harq_dl_pending_locked(pt);
+
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	return pending;
+}
+
+void dect_phy_mac_ft_assoc_sa_announce_harq_done(uint32_t long_rd_id, bool acked)
+{
+	bool retry = false;
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+
+	if (pt && pt->sa_announce_pending) {
+		if (!acked) {
+			pt->sa_announce_pending = false;
+			pt->sa_announce_retry = true;
+			retry = true;
+		} else if (!dect_phy_mac_dlc_tx_queue_has_resource_alloc(&pt->tx_queue) &&
+			   (!IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) ||
+			    !dect_phy_mac_harq_tx_pending(pt->long_rd_id))) {
+			pt->sa_announce_pending = false;
+		}
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	if (retry) {
+		dect_phy_mac_cluster_beacon_sa_announce_request();
+	}
+}
+
+bool dect_phy_mac_ft_assoc_sa_announce_retry_take(uint32_t long_rd_id)
+{
+	bool retry = false;
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+
+	if (pt && pt->sa_announce_retry) {
+		pt->sa_announce_retry = false;
+		retry = true;
+	}
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	return retry;
+}
+
+/* True when the data of the PT goes in its downlink places, so the PT is not paged for it.
+ * Resource Allocation IEs and pending HARQ PDUs still use paging and HARQ so the PT reliably
+ * receives updated places before burst DL uses them.
+ */
+static bool ft_assoc_pt_dl_burst(struct dect_phy_mac_ft_assoc_pt *pt)
+{
+	const struct dect_phy_mac_sa_entry *entry;
+
+	if (pt->releasing || !dect_phy_mac_sa_burst_enabled() ||
+	    ft_assoc_pt_harq_dl_pending_locked(pt)) {
+		return false;
+	}
+	entry = dect_phy_mac_sa_table_get(pt->long_rd_id);
+
+	return entry && entry->allocated && entry->announced && entry->place_count;
+}
+#endif
+
 int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_count,
 					    bool new_round)
 {
@@ -873,6 +1014,9 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 	int inactive_count = 0;
 	int failed_count = 0;
 	int removed_count = 0;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	bool sa_announce_retry = false;
+#endif
 	int count = 0;
 	int first_skipped = -1;
 	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
@@ -909,6 +1053,15 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 			}
 			continue;
 		}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		/* The PT receives its data in the downlink places without answering, so a silent
+		 * PT is not a paging failure, and the queue of the data is not discarded.
+		 */
+		if (ft_assoc_pt_dl_burst(pt)) {
+			pt->paging_count = 0;
+			continue;
+		}
+#endif
 		if (!new_round) {
 			if (count < max_count) {
 				short_rd_ids[count++] = pt->short_rd_id;
@@ -920,6 +1073,13 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 			if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)) {
 				dect_phy_mac_harq_tx_flush(pt->long_rd_id);
 			}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			if (pt->sa_announce_pending) {
+				pt->sa_announce_pending = false;
+				pt->sa_announce_retry = true;
+				sa_announce_retry = true;
+			}
+#endif
 			pt->paging_count = 0;
 			pt->paging_fail_count++;
 			failed_long_rd_ids[failed_count++] = pt->long_rd_id;
@@ -950,6 +1110,11 @@ int dect_phy_mac_ft_assoc_paging_rd_ids_get(uint16_t *short_rd_ids, int max_coun
 			  "queued data discarded",
 			  failed_long_rd_ids[i], CONFIG_DECT_PHY_MAC_SAMPLE_FT_PAGING_MAX_COUNT);
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (sa_announce_retry) {
+		dect_phy_mac_cluster_beacon_sa_announce_request();
+	}
+#endif
 	return count;
 }
 
@@ -1040,6 +1205,40 @@ exit:
 	return ret;
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+int dect_phy_mac_ft_assoc_tx_info_get(uint32_t long_rd_id,
+				      struct dect_phy_mac_ft_assoc_tx_info *tx_info_out)
+{
+	uint8_t link_mcs = dect_phy_mac_link_mcs_get(long_rd_id, UINT8_MAX);
+	int8_t link_dbm = dect_phy_mac_link_tx_power_get(long_rd_id, INT8_MAX);
+	k_spinlock_key_t key = k_spin_lock(&ft_assoc_data.lock);
+	struct dect_phy_mac_ft_assoc_pt *pt;
+	int ret = 0;
+
+	if (!tx_info_out) {
+		ret = -EINVAL;
+		goto exit;
+	}
+	pt = dect_phy_mac_ft_assoc_pt_get(long_rd_id);
+	if (!pt) {
+		ret = -ENOENT;
+		goto exit;
+	}
+	if (pt->releasing) {
+		ret = -ESHUTDOWN;
+		goto exit;
+	}
+	tx_info_out->short_rd_id = pt->short_rd_id;
+	tx_info_out->mcs = MIN(MIN(pt->tx_mcs, link_mcs), pt->peer_max_mcs);
+	tx_info_out->tx_power_dbm = MIN(pt->tx_power_dbm, link_dbm);
+	tx_info_out->queue_empty =
+		(dect_phy_mac_dlc_tx_queue_sdu_count(&pt->tx_queue) == 0);
+exit:
+	k_spin_unlock(&ft_assoc_data.lock, key);
+	return ret;
+}
+#endif
+
 /**************************************************************************************************/
 
 void dect_phy_mac_ft_assoc_status_print(dect_phy_mac_print_fn print, const void *context)
@@ -1085,6 +1284,22 @@ void dect_phy_mac_ft_assoc_status_print(dect_phy_mac_print_fn print, const void 
 		print(context, "      Paged (current):   %u beacons", pts[i].paging_count);
 		print(context, "      Paging failures:   %u", pts[i].paging_fail_count);
 		print(context, "      TX occasions:      %u", pts[i].tx_occasion_count);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		const struct dect_phy_mac_sa_entry *sa =
+			dect_phy_mac_sa_table_get(pts[i].long_rd_id);
+
+		if (sa && sa->allocated) {
+			print(context, "      Access method:     scheduled access (%s), %u places, "
+			      "%u slots of the cycle, %s", sa->automatic ? "share" : "set",
+			      sa->place_count, dect_phy_mac_sa_entry_cycle_slots(sa),
+			      dect_phy_mac_sa_entry_announce_needed(sa) ? "not told to the PT yet" :
+									  "told to the PT");
+		} else {
+			print(context, "      Access method:     random access");
+		}
+#else
+		print(context, "      Access method:     random access");
+#endif
 		print(context, "      FT mode:           %s",
 			   pts[i].operating_mode.ft_mode_bit ? "active" : "inactive");
 		print(context, "      Mesh capability:   %s",

@@ -43,6 +43,7 @@
 #include "dect_phy_mac_link.h"
 #include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_security.h"
+#include "dect_phy_mac_sa.h"
 
 /**************************************************************************************************/
 
@@ -748,6 +749,14 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 		dect_mac_warn("Secured PDC rejected while Mode 1 is disabled");
 		return true;
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (dect_phy_mac_sa_burst_enabled() &&
+	    type_header.type != DECT_PHY_MAC_HEADER_TYPE_BEACON &&
+	    !dect_phy_mac_cluster_beacon_is_running()) {
+		dect_phy_mac_sa_burst_stat_add(DECT_PHY_MAC_SA_STAT_PT_DL_RX_PDUS, 1);
+		dect_phy_mac_sa_burst_stat_add(DECT_PHY_MAC_SA_STAT_PT_DL_RX_BYTES, data_len);
+	}
+#endif
 
 	/* Print only if:
 	 * - beacon tx ongoing and we have announced RA resources.
@@ -869,23 +878,19 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				     DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_WITHOUT_ROUTING ||
 			     sdu_list_item->message.data_sdu.dlc_ie_type ==
 				     DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION)) {
-				struct dect_phy_mac_dlc_rx_result *result =
-					dect_phy_mac_mem_alloc(sizeof(*result));
+				struct dect_phy_mac_dlc_rx_result *result = NULL;
 				uint16_t short_id =
 					rcv_params->last_received_pcc_transmitter_short_rd_id;
-
-				if (!result) {
-					dect_mac_error("DLC RX result allocation failed");
-					continue;
-				}
-				int ret = dect_phy_mac_dlc_rx_receive(
+				int ret = dect_phy_mac_dlc_rx_receive_alloc(
 					&type_header, &common_header, short_id,
 					rcv_params->last_received_pcc_short_nw_id,
 					sdu_list_item->mux_header.ie_type,
-					&sdu_list_item->message.data_sdu, result);
+					&sdu_list_item->message.data_sdu, &result);
 
 				if (ret != 1) {
-					dect_phy_mac_mem_free(result);
+					if (ret == -ENOMEM) {
+						dect_mac_error("DLC RX result allocation failed");
+					}
 					continue;
 				}
 				if (result->extension) {
@@ -987,14 +992,20 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				const dect_phy_mac_resource_alloc_ie_t *alloc =
 					&sdu_list_item->message.resource_alloc;
 
-				/* The PT does not use the scheduled resources yet */
 				dect_mac_print("Resource Allocation IE from the FT: type %d, "
-					       "DL subslot %u length %u, UL subslot %u length %u, "
-					       "repetition %u, validity %u, SFN %u",
-					       alloc->alloc_type, alloc->dl.start_subslot,
-					       alloc->dl.length, alloc->ul.start_subslot,
-					       alloc->ul.length, alloc->repetition,
-					       alloc->validity, alloc->sfn_value);
+					       "add %d, DL subslot %u length %u, UL subslot %u "
+					       "length %u, repetition %u, validity %u, SFN %u",
+					       alloc->alloc_type, alloc->add,
+					       alloc->dl.start_subslot, alloc->dl.length,
+					       alloc->ul.start_subslot, alloc->ul.length,
+					       alloc->repetition, alloc->validity,
+					       alloc->sfn_value);
+				/* A unicast header has the short RD IDs only */
+				dect_phy_mac_client_sa_resource_alloc_rx(
+					type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON ?
+						common_header.transmitter_id : 0,
+					rcv_params->last_received_pcc_transmitter_short_rd_id,
+					alloc);
 #endif
 			} else if (sdu_list_item->message_type ==
 				   DECT_PHY_MAC_MESSAGE_BROADCAST_IND_IE) {

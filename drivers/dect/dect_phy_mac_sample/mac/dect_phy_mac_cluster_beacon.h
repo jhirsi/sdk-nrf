@@ -39,8 +39,12 @@ struct dect_phy_commmon_op_pdc_rcv_params;
 
 /* 'SFN': the random access resource starts this many frames after the beacon frame, as the
  * modem MAC FT uses the field. The beacon frame is then free for the beacon RX of the PTs.
+ * The cluster of a relay in a build with scheduled access has the random access resource in the
+ * beacon frame (SFN 0, after the beacon), so that its own block is one frame and the places of
+ * its parent fit in the frames around it.
  */
-#define DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN (1)
+uint8_t dect_phy_mac_cluster_beacon_ra_sfn(void);
+#define DECT_PHY_MAC_CLUSTER_BEACON_RA_SFN ((uint32_t)dect_phy_mac_cluster_beacon_ra_sfn())
 
 /* 'repetition' in every 2nd frame */
 #define DECT_PHY_MAC_CLUSTER_BEACON_RA_REPETITION (2)
@@ -293,6 +297,17 @@ void dect_phy_mac_cluster_beacon_sa_allocate(void);
  * callback
  */
 void dect_phy_mac_cluster_beacon_sa_allocate_request(void);
+/* Queues unannounced Resource Allocation IEs in the ctrl work queue without rebuilding SA RX */
+void dect_phy_mac_cluster_beacon_sa_announce_request(void);
+/* Whether the own cluster of a relay has nothing from start to end (modem time, ticks), so that
+ * its PT may send in a place of its parent: no beacon, random access resource or place of an
+ * own PT, with a slot of margin on both sides.
+ */
+bool dect_phy_mac_cluster_beacon_sa_time_clear(uint64_t start, uint64_t end);
+/* Wakes the scheduled access burst downlink scheduler immediately when data or flow control is
+ * ready for a child.
+ */
+void dect_phy_mac_cluster_beacon_sa_dl_wake(void);
 #endif
 
 #endif /* DECT_PHY_MAC_CLUSTER_BEACON_H */

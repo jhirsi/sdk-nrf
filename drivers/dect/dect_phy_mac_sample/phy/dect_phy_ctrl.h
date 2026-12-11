@@ -193,4 +193,6 @@ void dect_phy_ctrl_mdm_configure_cb(const struct nrf_modem_dect_phy_configure_ev
 void dect_phy_ctrl_mdm_on_capability_get_cb(
 	const struct nrf_modem_dect_phy_capability_get_event *evt);
 
+bool dect_phy_ctrl_is_msgq_thread(void);
+
 #endif /* DECT_PHY_CTRL_H */

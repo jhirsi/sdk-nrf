@@ -18,6 +18,13 @@
  * service type 1 header.
  */
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* A queue item that is a MAC Resource Allocation IE and not a DLC SDU. It has no DLC sequence
+ * number and no segments, and takes its place in the order of the queue.
+ */
+#define DLC_TX_SDU_TYPE_RESOURCE_ALLOC 0xFF
+#endif
+
 struct dect_phy_mac_dlc_tx_sdu {
 	sys_snode_t node;
 	uint16_t data_len;
@@ -79,7 +86,15 @@ static int dlc_tx_queue_add(struct dect_phy_mac_dlc_tx_queue *queue, const uint8
 		dect_phy_mac_mem_free(sdu);
 		return -ENOBUFS;
 	}
+	sdu->sequence = 0;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	/* A MAC IE item takes no DLC sequence number, which would be a gap for the receiver */
+	if (type != DLC_TX_SDU_TYPE_RESOURCE_ALLOC) {
+		sdu->sequence = queue->next_sequence++ & DECT_PHY_MAC_DLC_SEQUENCE_MASK;
+	}
+#else
 	sdu->sequence = queue->next_sequence++ & DECT_PHY_MAC_DLC_SEQUENCE_MASK;
+#endif
 	sys_slist_append(&queue->sdus, &sdu->node);
 	queue->sdu_count++;
 	queue->byte_count += data_len;
@@ -118,6 +133,31 @@ int dect_phy_mac_dlc_tx_queue_add_extension(struct dect_phy_mac_dlc_tx_queue *qu
 {
 	return dlc_tx_queue_add(queue, data, data_len, DECT_PHY_MAC_DLC_IE_TYPE_SERV_1_EXTENSION);
 }
+
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+int dect_phy_mac_dlc_tx_queue_add_resource_alloc(struct dect_phy_mac_dlc_tx_queue *queue,
+						 const dect_phy_mac_resource_alloc_ie_t *ie)
+{
+	return dlc_tx_queue_add(queue, (const uint8_t *)ie, sizeof(*ie),
+				DLC_TX_SDU_TYPE_RESOURCE_ALLOC);
+}
+
+bool dect_phy_mac_dlc_tx_queue_has_resource_alloc(struct dect_phy_mac_dlc_tx_queue *queue)
+{
+	k_spinlock_key_t key = k_spin_lock(&queue->lock);
+	struct dect_phy_mac_dlc_tx_sdu *sdu;
+	bool found = false;
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&queue->sdus, sdu, node) {
+		if (sdu->type == DLC_TX_SDU_TYPE_RESOURCE_ALLOC) {
+			found = true;
+			break;
+		}
+	}
+	k_spin_unlock(&queue->lock, key);
+	return found;
+}
+#endif
 
 void dect_phy_mac_dlc_tx_queue_flush(struct dect_phy_mac_dlc_tx_queue *queue)
 {
@@ -213,6 +253,37 @@ static int dlc_tx_occasion(struct dect_phy_mac_dlc_tx_queue *queue, uint8_t flow
 			break;
 		}
 		sdu = CONTAINER_OF(node, struct dect_phy_mac_dlc_tx_sdu, node);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if (sdu->type == DLC_TX_SDU_TYPE_RESOURCE_ALLOC) {
+			dect_phy_mac_resource_alloc_ie_t ie;
+			dect_phy_mac_mux_header_t ie_mux = {.mac_ext = DECT_PHY_MAC_EXT_8BIT_LEN};
+			uint16_t ie_len;
+
+			memcpy(&ie, sdu->data, sizeof(ie));
+			ie_len = dect_phy_mac_pdu_mux_header_length_get(&ie_mux) +
+				 dect_phy_mac_pdu_resource_alloc_ie_length_get(&ie, false);
+			if (ie_len > max_bytes - used_bytes) {
+				k_spin_unlock(&queue->lock, key);
+				break;
+			}
+			mac_sdu = dect_phy_mac_pdu_resource_alloc_sdu_alloc(&ie);
+			if (mac_sdu == NULL) {
+				k_spin_unlock(&queue->lock, key);
+				return (used_bytes > 0) ? used_bytes : -ENOMEM;
+			}
+			(void)sys_slist_get(&queue->sdus);
+			queue->sdu_count--;
+			queue->byte_count -= sdu->data_len;
+			dect_phy_mac_mem_free(sdu);
+			k_spin_unlock(&queue->lock, key);
+			sys_dlist_append(mac_sdu_list, &mac_sdu->dnode);
+			used_bytes += ie_len;
+			if (single) {
+				break;
+			}
+			continue;
+		}
+#endif
 		data_len = sdu->data_len - sdu->offset;
 		complete_len = single ? data_len + DECT_PHY_MAC_DLC_SINGLE_SDU_OVERHEAD :
 			dect_phy_mac_dlc_mac_sdu_len_get(data_len);

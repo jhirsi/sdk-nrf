@@ -145,6 +145,35 @@ void dect_phy_mac_client_status_print(dect_phy_mac_print_fn print, const void *c
 bool dect_phy_mac_client_associated_by_target_short_rd_id(uint16_t target_short_rd_id);
 /* Highest fill of the DLC queues to the associated parents, in percent of SDUs or bytes */
 uint8_t dect_phy_mac_client_parent_queue_fill_percent(void);
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* A Resource Allocation IE of the parent, the places that the PT uses in place of the random
+ * access resource. The parent is the one with the long RD ID, or when that is 0 the one with the
+ * short RD ID (a unicast PDU has only the short RD IDs).
+ */
+void dect_phy_mac_client_sa_resource_alloc_rx(uint32_t parent_long_rd_id,
+					      uint16_t parent_short_rd_id,
+					      const dect_phy_mac_resource_alloc_ie_t *ie);
+/* Marks the slots of the places of the parents in the map of the cycle of the own cluster of a
+ * relay, whose first frame starts at own_beacon_time, so that the places of its own PTs are
+ * where the places of its parents are not.
+ */
+struct dect_phy_mac_sa_map;
+struct dect_phy_mac_sa_cap;
+int dect_phy_mac_client_sa_map_busy_parents(struct dect_phy_mac_sa_map *map,
+					    uint64_t own_beacon_time);
+/* Computes the relay's current PT-side scheduled-access capacity from its associated parent(s),
+ * normalized to own_cycle_frames. Sets cap_out->active to false when the device has no parent
+ * (root FT / sink).
+ */
+void dect_phy_mac_client_sa_parent_cap_get(uint16_t own_cycle_frames,
+					   struct dect_phy_mac_sa_cap *cap_out);
+/* The time to add to time so that the frames of the own cluster of a relay start with the frames
+ * of the first parent that has places, which is 0 when no parent has places. The places of the
+ * parent are whole frames, so the own frames between them leave no part of a place of the parent
+ * to the own cluster.
+ */
+uint64_t dect_phy_mac_client_sa_parent_frame_align(uint64_t time);
+#endif
 /* Radio Device Status IE (ETSI TS 103 636-4 V2.2.1, clause 6.4.3.13) from the FT with the given
  * short RD ID: the PT holds new MAC PDUs while the FT reports memory full.
  */

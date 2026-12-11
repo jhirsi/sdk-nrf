@@ -610,6 +610,82 @@ config DECT_PHY_MAC_SAMPLE_SA_PRO_TIME_MS
 	  the slot again before it announces or uses it when the status is older (ETSI TS
 	  103 636-4 V2.2.1 clause 5.1.3 and Table 7.3-1, 800 ms). A smaller value is for tests.
 
+config DECT_PHY_MAC_SAMPLE_SA_MAX_PTS
+	int "Maximum number of PTs with scheduled access"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 3
+	range 1 8
+	help
+	  The size of the table of the scheduled access PTs. Every associated PT gets a share
+	  of the scheduled access resources, up to this number. The first PT gets all of
+	  them, two PTs get half each, and so on, and the shares change when a PT associates
+	  or is released. The PTs after the maximum stay in the random access time.
+
+config DECT_PHY_MAC_SAMPLE_SA_MAX_PLACES
+	int "Maximum number of scheduled access places of a PT"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 12
+	range 1 12
+	help
+	  The scheduled access resources that the random access resource leaves are in several
+	  repeating patterns of frames and slots, and a PT gets one Resource Allocation IE for
+	  each pattern that it uses. This is the maximum number of the patterns, so also of the
+	  IEs of a PT. The biggest patterns are used first, so a smaller value leaves the small
+	  leftovers to random access. With the default random access resource (6 slots once in
+	  a beacon period) the free frames are in 10 patterns, and a PT with fewer places gets
+	  less of the airtime. Each place costs about 40 bytes of RAM.
+
+config DECT_PHY_MAC_SAMPLE_SA_RA_LENGTH_SLOTS
+	int "Random access resource length of an FT with scheduled access in slots"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 6
+	range 6 22
+	help
+	  The length of the random access resource that an FT or a relay advertises in the
+	  throughput profile, at most 22 slots. The slots that the random access resource and
+	  the response window of its requests take are not available for scheduled access. The
+	  minimum is what a PT needs for a request of one slot with the response window after it.
+
+config DECT_PHY_MAC_SAMPLE_SA_RA_REPETITION_FRAMES
+	int "Random access resource repetition of an FT with scheduled access in frames"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 100
+	range 1 100
+	help
+	  The random access resource that an FT or a relay advertises in the throughput profile
+	  repeats every this many frames. The frames between the random access frames are for
+	  scheduled access, so the larger the value, the more of the airtime scheduled access
+	  gets and the longer a PT waits for random access. The default is the 100 frames of a
+	  beacon period of 1000 ms, so that random access is for the associations and the
+	  rare PTs that have no place, and about 90 % of the airtime is for scheduled access.
+	  With 1 the random access resource and its response window take every slot of every
+	  frame and no slot is left for scheduled access.
+
+config DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_REPETITION_FRAMES
+	int "Random access resource repetition of a relay with scheduled access in frames"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 100
+	range 1 100
+	help
+	  The random access resource that a relay (PT-FT) advertises to its own PTs in the
+	  throughput profile repeats every this many frames. The default matches the 100 frames of
+	  a 1000 ms beacon period so random access stays sparse for associations and control
+	  exchanges while leaving most of the cycle for scheduled access places (including 2-relay
+	  chains, where a short repetition like 10 blocks downstream relay cluster admission).
+
+config DECT_PHY_MAC_SAMPLE_SA_BURST_DL_SLOTS
+	int "Downlink slots of a scheduled access place in the burst mode"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 3
+	range 1 6
+	help
+	  The downlink part of a place of a PT, in slots, when the HARQ for the user data is
+	  off (the burst mode). The FT sends its downlink data in this part without being asked,
+	  and the other slots of the whole frame are the uplink part of the PT. A slot carries
+	  about 155 bytes at MCS 4, and the place repeats up to 60 times a second, so each slot
+	  is about 75 kbit/s of downlink data at most. A longer downlink part leaves a shorter
+	  uplink part. Without the burst mode the downlink part is at most 6 slots.
+
 config DECT_PHY_MAC_SAMPLE_ROUTE_CACHED_DL
 	bool "Cached Downlink Routing"
 	default y

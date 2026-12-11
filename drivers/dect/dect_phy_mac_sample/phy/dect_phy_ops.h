@@ -155,6 +155,18 @@ struct dect_phy_common_op_event_msgq_item {
 #define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_START 0x5E000001U
 #define DECT_PHY_MAC_CLIENT_DLC_TX_HANDLE_END   0x5EFFFFFFU
 
+/* Downlink PDUs of the FT in the scheduled access burst mode, and the RX of the PT for them */
+#define DECT_PHY_MAC_SA_DL_TX_HANDLE_START 0x5F000001U
+#define DECT_PHY_MAC_SA_DL_TX_HANDLE_END   0x5FFFFFFFU
+#define DECT_PHY_MAC_SA_DL_RX_HANDLE_START 0x60000001U
+#define DECT_PHY_MAC_SA_DL_RX_HANDLE_END   0x60FFFFFFU
+#define DECT_PHY_MAC_SA_DL_TX_HANDLE_IN_RANGE(handle) \
+	((handle) >= DECT_PHY_MAC_SA_DL_TX_HANDLE_START && \
+	 (handle) <= DECT_PHY_MAC_SA_DL_TX_HANDLE_END)
+#define DECT_PHY_MAC_SA_DL_RX_HANDLE_IN_RANGE(handle) \
+	((handle) >= DECT_PHY_MAC_SA_DL_RX_HANDLE_START && \
+	 (handle) <= DECT_PHY_MAC_SA_DL_RX_HANDLE_END)
+
 /* Returns the next handle of the [first, last] range and advances *next, wrapping to first
  * after last as the scheduler does for its handle ranges. A handle is reused only after the
  * whole range, long after its operation and any late completion of it.

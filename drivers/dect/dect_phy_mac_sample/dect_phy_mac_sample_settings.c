@@ -182,6 +182,45 @@ static uint32_t period_ms(enum dect_cluster_beacon_period period)
 	return periods[period - DECT_CLUSTER_BEACON_PERIOD_500MS];
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* A random access resource in every frame leaves no slot for scheduled access, so an FT or a relay
+ * of a build with scheduled access advertises the resource of the Kconfig options.
+ */
+static void profile_sa_rach_apply(struct dect_settings *s)
+{
+	s->rach.length_slots =
+		MIN(s->rach.length_slots, CONFIG_DECT_PHY_MAC_SAMPLE_SA_RA_LENGTH_SLOTS);
+	s->rach.max_transmission_length_slots =
+		MIN(s->rach.max_transmission_length_slots, s->rach.length_slots);
+	s->rach.repetition = CONFIG_DECT_PHY_MAC_SAMPLE_SA_RA_REPETITION_FRAMES;
+}
+
+/* The places of a relay for its own PTs are placed in the cycle of its cluster, between the places
+ * of its parent. The cycle is the beacon period of 1000 ms of the FT, so that the periods of the
+ * places of the parent (divisors of its cycle) divide it, and the places of the parent are in the
+ * same frames of each cycle of the relay. The random access resource of the relay stays long and
+ * frequent, as the PTs of the relay that have no place use it.
+ */
+static void profile_sa_relay_rach_apply(struct dect_settings *s)
+{
+	s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_1000MS;
+	s->rach.repetition = CONFIG_DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_REPETITION_FRAMES;
+	/* The resource is in the beacon frame, after the beacon (see
+	 * dect_phy_mac_cluster_beacon_ra_sfn()). The PT of a child tracks the beacon with a window
+	 * of 15 slots that ends about 9 slots after the start of the frame, and the windows of the
+	 * radio need a transition margin on both sides, so the resource starts in the slot 12. It
+	 * takes 5 slots (the PT needs a TX slot, the guard and the response room), and its response
+	 * window ends before the end of the frame. The PDUs of the resource are the control PDUs of
+	 * the PTs of the relay.
+	 */
+	s->rach.start_subslot = 24;
+	s->rach.length_slots = MIN(s->rach.length_slots, 5);
+	s->rach.max_transmission_length_slots =
+		MIN(s->rach.max_transmission_length_slots, s->rach.length_slots);
+	s->cluster.rach_conf_resp_win_length = 6;
+}
+#endif
+
 static void profile_apply(struct dect_settings *s)
 {
 	switch (s->performance_profile) {
@@ -233,6 +272,9 @@ static void profile_apply(struct dect_settings *s)
 			s->rach.max_transmission_length_slots = MIN(
 				DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
 			s->rach.cw_min_sig = 0;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			profile_sa_rach_apply(s);
+#endif
 		} else if (s->device_type == (DECT_DEVICE_TYPE_FT | DECT_DEVICE_TYPE_PT)) {
 			/* A relay serves its children and its parent in turns. Measured on a
 			 * chain of FT, two relays and PT with the short feedback RX of the PT
@@ -248,6 +290,9 @@ static void profile_apply(struct dect_settings *s)
 			s->rach.max_transmission_length_slots = MIN(
 				DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);
 			s->rach.cw_min_sig = 0;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			profile_sa_relay_rach_apply(s);
+#endif
 		}
 		break;
 	case DECT_SETTINGS_PROFILE_CUSTOM:
@@ -333,12 +378,19 @@ static uint16_t validate(const struct dect_settings *s)
 	     s->network_join.target_ft_long_rd_id == s->identities.transmitter_long_rd_id)) {
 		bad |= DECT_SETTINGS_WRITE_SCOPE_NETWORK_JOIN;
 	}
-	/* TODO R2-07: Secured TX without HARQ is not implemented. */
+	/* Mode 1 requires crypto and HARQ (used for control signaling and random access). */
 	if (s->sec_conf.mode != DECT_SECURITY_MODE_NONE &&
 	    !(IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO) &&
 	      IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ) &&
 	      s->sec_conf.mode == DECT_SECURITY_MODE_1)) {
 		bad |= DECT_SETTINGS_WRITE_SCOPE_SECURITY_CONFIGURATION;
+	}
+	/* HARQ off is the burst mode of scheduled access. Mode 1 is allowed when scheduled access
+	 * and crypto are enabled (control signaling still uses HARQ).
+	 */
+	if (s->dlc.harq_disabled &&
+	    !IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS)) {
+		bad |= DECT_SETTINGS_WRITE_SCOPE_DLC;
 	}
 	if (s->dlc.sdu_lifetime != DECT_DLC_SDU_LIFETIME_INFINITY &&
 	    !dect_phy_mac_sdu_lifetime_ms(s->dlc.sdu_lifetime)) {
@@ -394,6 +446,7 @@ static void apply(const struct dect_settings *s)
 						    DECT_SETTINGS_PROFILE_POWER);
 #ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
 	dect_phy_mac_sa_profile_set(s->performance_profile == DECT_SETTINGS_PROFILE_THROUGHPUT);
+	dect_phy_mac_sa_burst_set(s->dlc.harq_disabled);
 #endif
 	dect_common_settings_mac_neighbor_inactivity_apply(
 		s->cluster.neighbor_inactivity_disconnect_timer_ms);
@@ -421,6 +474,14 @@ int dect_phy_mac_sample_settings_init(struct dect_settings *s)
 		return ret;
 	}
 	if (loaded_v1 || loaded_v2 || loaded_v3) {
+		/* Project-specific: HARQ off stored by an image with scheduled access is not valid
+		 * for an image without it. Clear it instead of failing the initialization, which
+		 * would leave the network interface without a link address.
+		 */
+		if (persisted.dlc.harq_disabled &&
+		    validate(&persisted) == DECT_SETTINGS_WRITE_SCOPE_DLC) {
+			persisted.dlc.harq_disabled = false;
+		}
 		if (validate(&persisted)) {
 			return -EINVAL;
 		}
