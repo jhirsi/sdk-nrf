@@ -300,7 +300,11 @@ int dect_radio_resource_ctrl_reserve_next(struct dect_radio_resource_ctrl_window
 	}
 	k_spin_unlock(&radio_lock, key);
 	if (ret) {
-		LOG_WRN("No admitted radio phase: %d", ret);
+		if (latest_start > window->start) {
+			LOG_WRN("No admitted radio phase: %d", ret);
+		} else {
+			LOG_DBG("No admitted radio phase: %d", ret);
+		}
 	}
 	return ret;
 }
