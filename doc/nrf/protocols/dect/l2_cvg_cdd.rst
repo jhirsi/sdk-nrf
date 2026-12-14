@@ -182,9 +182,14 @@ Optional **CONFIG_NET_L2_DECT_CVG_TX_FULL_IPV6_LL_ICMP** and
 **CONFIG_NET_L2_DECT_CVG_TX_FULL_IPV6_UDP** force EP **0x8002** for link-local and UDP (debug /
 interop only; default is **0x8003** on both PT and FT after CDD).
 
-**6Lo contexts vs ``hc_ready``:** ``hc_ready=1`` means CDD prefix IEs were applied using
-:c:func:`dect_net_l2_cdd_apply_hc_contexts` (``net_6lo_set_context`` with CIDs from Kconfig:
-GUA, ULA, optional link-local /64). That does **not** mean every packet uses a context.
+**6Lo contexts vs ``hc_ready``:** ``hc_ready=1`` means the received CDD profile advertised at
+least one prefix with Context Usage = 1 (ETSI TS 103 874-3 V1.2.1, Annex A.2 Table A-2) and
+those prefixes were installed using :c:func:`dect_net_l2_cdd_apply_hc_contexts`
+(``net_6lo_set_context`` with CIDs from Kconfig: GUA, ULA, optional link-local /64). When the
+FT disables :kconfig:option:`CONFIG_NET_L2_DECT_CVG_HC`, it publishes all prefix elements with
+Context Usage = 0 (CID 0), so HC-capable PTs and relays keep user TX on EP **0x8002** (full
+IPv6) while still applying prefixes, DNS, and CDC caching without falling back to legacy raw
+IPv6. That does **not** mean every packet uses a context when ``hc_ready=1``.
 Zephyr IPHC (:c:func:`net_6lo_compress`) picks per packet:
 
 * **Link-local** ``fe80::/64`` with zeroes in bytes 2–7 (DECT ``fe80::<rd>:…`` style) uses

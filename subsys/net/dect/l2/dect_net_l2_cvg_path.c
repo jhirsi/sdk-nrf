@@ -301,6 +301,7 @@ static void cdd_client_clear_state(struct net_if *iface)
 
 	if (ctx != NULL) {
 		ctx->cvg_hc_ready = false;
+		ctx->cvg_cdd_received = false;
 		ctx->cvg_cdd_fallback = false;
 		ctx->cvg_cdd_dns_count = 0;
 		ctx->cvg_cdd_profile_asn = 0;
@@ -330,7 +331,7 @@ static void cdd_client_fallback_handler(struct k_work *work)
 	}
 
 	ctx = net_if_l2_data(cw->iface);
-	if (ctx == NULL || ctx->cvg_hc_ready) {
+	if (ctx == NULL || ctx->cvg_cdd_received || ctx->cvg_hc_ready) {
 		return;
 	}
 
@@ -353,7 +354,9 @@ static void cdd_client_work_handler(struct k_work *work)
 	}
 
 	ctx = net_if_l2_data(cw->iface);
-	if (ctx == NULL || (!cw->refresh && (ctx->cvg_hc_ready || ctx->cvg_cdd_fallback))) {
+	if (ctx == NULL || (!cw->refresh &&
+			    (ctx->cvg_cdd_received || ctx->cvg_hc_ready ||
+			     ctx->cvg_cdd_fallback))) {
 		return;
 	}
 
@@ -397,6 +400,7 @@ void dect_net_l2_cdd_client_on_parent_associated(struct net_if *iface,
 
 	if (ctx != NULL) {
 		ctx->cvg_hc_ready = false;
+		ctx->cvg_cdd_received = false;
 		ctx->cvg_cdd_fallback = false;
 		ctx->cvg_cdd_dns_count = 0;
 		ctx->cvg_cdd_profile_asn = 0;
@@ -712,8 +716,8 @@ static enum dect_net_l2_cvg_rx_verdict cvg_rx_cdd(struct net_if *iface, uint16_t
 		if (ret == 0) {
 			struct dect_net_l2_context *ctx = net_if_l2_data(iface);
 
-			dect_net_l2_cvg_hc_ready_set(iface, true);
 			if (ctx != NULL) {
+				ctx->cvg_cdd_received = true;
 				ctx->cvg_cdd_fallback = false;
 			}
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT)

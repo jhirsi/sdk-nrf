@@ -80,6 +80,13 @@ static void profile_clear(struct dect_cdd_ipv6_profile *profile)
 	memset(profile, 0, sizeof(*profile));
 }
 
+static bool profile_has_hc_contexts(const struct dect_cdd_ipv6_profile *profile)
+{
+	return (profile->gua.present && profile->gua.context_usage) ||
+	       (profile->ula.present && profile->ula.context_usage) ||
+	       (profile->link_local.present && profile->link_local.context_usage);
+}
+
 static int control_write(uint8_t *buf, size_t max, size_t *off,
 			 const struct dect_cdd_ipv6_profile *profile)
 {
@@ -357,7 +364,7 @@ static void cdd_install_one_context(struct net_if *iface,
 static void cdd_6lo_ctx_status_copy(struct dect_cdd_6lo_ctx_status *dst,
 				    const struct dect_cdd_ipv6_prefix_item *src)
 {
-	if (dst == NULL || src == NULL || !src->present) {
+	if (dst == NULL || src == NULL || !src->present || !src->context_usage) {
 		if (dst != NULL) {
 			dst->present = false;
 		}
@@ -720,8 +727,9 @@ static void gua_prefix_from_sink(struct dect_cdd_ipv6_prefix_item *gua)
 	memcpy(gua->prefix.s6_addr, sink_pfx.prefix.s6_addr, DECT_CDD_A_PREFIX64_LEN);
 	memset(gua->prefix.s6_addr + DECT_CDD_A_PREFIX64_LEN, 0,
 	       NET_IPV6_ADDR_SIZE - DECT_CDD_A_PREFIX64_LEN);
-	gua->context_id = (uint8_t)CONFIG_NET_L2_DECT_CDD_CTX_GUA;
-	gua->context_usage = true;
+	/* ETSI TS 103 874-3 V1.2.1, Annex A.2 Table A-2: set Context Usage only when HC is on. */
+	gua->context_usage = IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC);
+	gua->context_id = gua->context_usage ? (uint8_t)CONFIG_NET_L2_DECT_CDD_CTX_GUA : 0U;
 	gua->present = true;
 }
 
@@ -754,8 +762,9 @@ int dect_net_l2_cdd_server_collect_profile(struct net_if *dect_iface,
 #if defined(CONFIG_NET_L2_DECT_ULA) && defined(CONFIG_NET_L2_DECT_CDD_INCLUDE_ULA_PREFIX)
 	if (dect_net_l2_ipv6_ula_base_prefix_get(&ula_base)) {
 		memcpy(profile->ula.prefix.s6_addr, ula_base.s6_addr, NET_IPV6_ADDR_SIZE);
-		profile->ula.context_id = (uint8_t)CONFIG_NET_L2_DECT_CDD_CTX_ULA;
-		profile->ula.context_usage = true;
+		profile->ula.context_usage = IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC);
+		profile->ula.context_id = profile->ula.context_usage ?
+			(uint8_t)CONFIG_NET_L2_DECT_CDD_CTX_ULA : 0U;
 		profile->ula.present = true;
 	}
 #endif
@@ -813,9 +822,10 @@ void dect_net_l2_cdd_server_sync_local_hc_contexts(struct net_if *dect_iface)
 
 #if defined(CONFIG_NET_6LO_CONTEXT) && defined(CONFIG_NET_L2_DECT_CVG_HC)
 	if (dect_net_l2_cdd_apply_hc_contexts(dect_iface, &profile) == 0) {
-		dect_net_l2_cvg_hc_ready_set(dect_iface, true);
+		dect_net_l2_cvg_hc_ready_set(dect_iface, profile_has_hc_contexts(&profile));
 	}
 #else
+	dect_net_l2_cvg_hc_ready_set(dect_iface, false);
 	ARG_UNUSED(profile);
 #endif
 }
@@ -1094,7 +1104,7 @@ int dect_net_l2_cdd_client_handle_response(struct net_if *dect_iface,
 		struct dect_net_l2_context *ctx = net_if_l2_data(dect_iface);
 
 		/* A CDC is identified by its sink and ASN, ETSI TS 103 636-5 V2.2.1 Annex C.1. */
-		if (ctx != NULL && ctx->cvg_hc_ready && profile.asn != 0U &&
+		if (ctx != NULL && ctx->cvg_cdd_received && profile.asn != 0U &&
 		    ctx->cvg_cdd_profile_asn == profile.asn &&
 		    cdd_client_applied_asn == profile.asn &&
 		    cdd_client_applied_sink == sink_long_rd_id) {
@@ -1104,18 +1114,36 @@ int dect_net_l2_cdd_client_handle_response(struct net_if *dect_iface,
 	}
 
 	{
-		int hc_ret = dect_net_l2_cdd_apply_hc_contexts(dect_iface, &profile);
+		struct dect_net_l2_context *ctx = net_if_l2_data(dect_iface);
+		bool has_hc = profile_has_hc_contexts(&profile);
 
-		if (hc_ret == 0) {
-			struct dect_net_l2_context *ctx = net_if_l2_data(dect_iface);
+		if (IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC) && has_hc) {
+			int hc_ret = dect_net_l2_cdd_apply_hc_contexts(dect_iface, &profile);
 
-			profile.hc_contexts_applied = true;
-			dect_net_l2_cvg_hc_ready_set(dect_iface, true);
-			if (ctx != NULL) {
-				ctx->cvg_cdd_fallback = false;
+			if (hc_ret == 0) {
+				profile.hc_contexts_applied = true;
+				dect_net_l2_cvg_hc_ready_set(dect_iface, true);
+			} else {
+				dect_net_l2_cvg_hc_ready_set(dect_iface, false);
+				LOG_WRN("CDD Response 6Lo context apply failed (%d)", hc_ret);
 			}
 		} else {
-			LOG_WRN("CDD Response 6Lo context apply failed (%d)", hc_ret);
+			/*
+			 * No prefix carries Context Usage = 1 (ETSI TS 103 874-3 V1.2.1,
+			 * Annex A.2 Table A-2), or local HC is disabled: keep TX on EP 0x8002.
+			 */
+			dect_net_l2_cdd_6lo_context_cache_clear(dect_iface);
+			dect_net_l2_cvg_hc_ready_set(dect_iface, false);
+			if (has_hc && !IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC)) {
+				LOG_WRN("CDD Response advertises 6Lo contexts, but local HC is "
+					"disabled; TX stays on EP 0x8002");
+			}
+		}
+
+		if (ctx != NULL) {
+			ctx->cvg_cdd_profile_asn = profile.asn;
+			ctx->cvg_cdd_received = true;
+			ctx->cvg_cdd_fallback = false;
 		}
 	}
 
@@ -1133,7 +1161,7 @@ int dect_net_l2_cdd_client_handle_response(struct net_if *dect_iface,
 	}
 #else
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER)
-	if (profile.hc_contexts_applied) {
+	if (ret == 0) {
 		dect_net_l2_cdd_client_parent_default_router_refresh(dect_iface);
 	}
 #endif
@@ -1151,7 +1179,7 @@ int dect_net_l2_cdd_client_handle_response(struct net_if *dect_iface,
 #endif
 
 	dect_net_l2_cdd_profile_log(&profile);
-	cdd_client_applied_asn = (ret == 0 && profile.hc_contexts_applied) ? profile.asn : 0U;
+	cdd_client_applied_asn = (ret == 0) ? profile.asn : 0U;
 	cdd_client_applied_sink = cdd_client_applied_asn != 0U ? sink_long_rd_id : 0U;
 
 	return ret;

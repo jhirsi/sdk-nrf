@@ -1370,7 +1370,12 @@ void dect_net_l2_association_removed(struct net_if *iface, uint32_t long_rd_id,
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT)
 		dect_net_l2_cdd_client_on_parent_removed(iface);
 #elif defined(CONFIG_NET_L2_DECT_CVG)
-		((struct dect_net_l2_context *)net_if_l2_data(iface))->cvg_hc_ready = false;
+		{
+			struct dect_net_l2_context *l2_ctx = net_if_l2_data(iface);
+
+			l2_ctx->cvg_hc_ready = false;
+			l2_ctx->cvg_cdd_received = false;
+		}
 #endif
 	}
 

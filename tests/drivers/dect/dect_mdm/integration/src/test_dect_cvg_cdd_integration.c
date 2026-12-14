@@ -206,6 +206,7 @@ static void test_assert_cdd_response_sdu_layout(const uint8_t *sdu, size_t sdu_l
 					 profile_len, "inner profile bytes");
 }
 
+#if defined(CONFIG_NET_6LO) && defined(CONFIG_NET_L2_DECT_CVG_HC)
 static size_t test_build_ipv6_udp_datagram(uint8_t *out, size_t out_max, const char *payload)
 {
 	struct in6_addr src;
@@ -239,6 +240,7 @@ static size_t test_build_ipv6_udp_datagram(uint8_t *out, size_t out_max, const c
 	total = NET_IPV6H_LEN + NET_UDPH_LEN + plen;
 	return total;
 }
+#endif
 
 /* Frame @p pkt in place as a CVG TX SDU and copy the SDU bytes into @p sdu. */
 static int test_cvg_frame_tx_to_buf(struct net_if *iface, struct net_pkt *pkt, uint8_t *sdu,
@@ -605,7 +607,8 @@ void test_dect_cvg_cdd_negative_and_dns_apply(void)
 					  "handle + DNS apply");
 		TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status),
 					  "status get");
-		TEST_ASSERT_TRUE_MESSAGE(status.cvg.hc_ready, "hc_ready in status");
+		TEST_ASSERT_EQUAL_MESSAGE(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC),
+					  status.cvg.hc_ready, "hc_ready in status");
 		TEST_ASSERT_EQUAL_MESSAGE(1, status.cvg.cdd_dns_count, "cdd_dns_count");
 	}
 #endif
@@ -1074,6 +1077,24 @@ void test_dect_cvg_cdd_wire_profile_helpers(void)
 		TEST_ASSERT_EQUAL_MESSAGE(0, dect_net_l2_cdd_server_collect_profile(test_iface,
 										   &collected),
 					  "server collect profile");
+		if (collected.gua.present) {
+			TEST_ASSERT_EQUAL_MESSAGE(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC),
+						  collected.gua.context_usage,
+						  "server GUA context_usage matches CVG_HC");
+			if (!IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC)) {
+				TEST_ASSERT_EQUAL_MESSAGE(0, collected.gua.context_id,
+							  "server GUA CID 0 when HC disabled");
+			}
+		}
+		if (collected.ula.present) {
+			TEST_ASSERT_EQUAL_MESSAGE(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC),
+						  collected.ula.context_usage,
+						  "server ULA context_usage matches CVG_HC");
+			if (!IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC)) {
+				TEST_ASSERT_EQUAL_MESSAGE(0, collected.ula.context_id,
+							  "server ULA CID 0 when HC disabled");
+			}
+		}
 		len = dect_net_l2_cdd_build_response_sdu(test_iface, buf, sizeof(buf));
 		TEST_ASSERT_TRUE_MESSAGE(len > 0, "CDD resp build from iface");
 		TEST_ASSERT_TRUE_MESSAGE(
@@ -1345,9 +1366,11 @@ void test_dect_cvg_ft_cdd_server_tx_on_request(void)
 				TEST_DECT_CDD_DATA_ITEM_HDR_LEN;
 		TEST_ASSERT_EQUAL_HEX8_MESSAGE(TEST_DECT_CDD_PROFILE_ELEMENT_CONTROL,
 					       inner_profile[0], "profile control element");
-		TEST_ASSERT_EQUAL_HEX8_MESSAGE(TEST_DECT_CDD_PROFILE_ELEMENT_ADDRESS |
-					       TEST_DECT_CDD_PROFILE_ADDRESS_CONTEXT,
-					       inner_profile[1], "profile first address element");
+		TEST_ASSERT_EQUAL_HEX8_MESSAGE(
+			TEST_DECT_CDD_PROFILE_ELEMENT_ADDRESS |
+			(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC) ?
+			 TEST_DECT_CDD_PROFILE_ADDRESS_CONTEXT : 0U),
+			inner_profile[1], "profile first address element");
 	}
 #endif
 }
@@ -1510,6 +1533,133 @@ void test_dect_cvg_pt_ipv6_udp_tx_cvg_framed(void)
 #endif
 
 	zsock_close(sockfd);
+}
+
+/**
+ * PT: when the parent's CDD Response clears Context Usage on all prefixes (FT built with
+ * CONFIG_NET_L2_DECT_CVG_HC=n), an HC-capable PT must keep user TX on EP 0x8002 (full IPv6)
+ * without triggering legacy raw fallback, and re-enable EP 0x8003 if a later ASN enables HC.
+ */
+void test_dect_cvg_pt_cdd_no_hc_tx_full_ipv6(void)
+{
+#if defined(CONFIG_NET_L2_DECT_CDD_CLIENT)
+	struct dect_cdd_ipv6_profile profile;
+	struct dect_status_info status;
+	uint8_t resp[512];
+	int resp_len;
+	uint32_t parent_long_rd_id;
+	int sockfd;
+	int ret;
+	int baseline_tx;
+	uint16_t ep;
+	static const char payload_no_hc[] = "cvg-no-hc";
+	static const char payload_hc[] = "cvg-re-hc";
+
+	TEST_ASSERT_NOT_NULL_MESSAGE(test_iface, "test_iface");
+	TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status),
+				  "status get");
+	TEST_ASSERT_TRUE_MESSAGE(status.parent_count >= 1, "PT needs parent");
+	parent_long_rd_id = status.parent_associations[0].long_rd_id;
+
+	test_cdd_profile_fill_test_values(&profile);
+	profile.asn = 0x31;
+	profile.gua.context_usage = false;
+	profile.gua.context_id = 0U;
+	profile.ula.context_usage = false;
+	profile.ula.context_id = 0U;
+	profile.link_local.present = false;
+	resp_len = dect_net_l2_cdd_build_response_sdu_from_profile(&profile, resp, sizeof(resp));
+	TEST_ASSERT_TRUE_MESSAGE(resp_len > 0, "build no-HC CDD response");
+
+	struct nrf_modem_dect_dlc_data_rx_ntf_cb_params rx_params = {
+		.flow_id = 1,
+		.long_rd_id = parent_long_rd_id,
+		.data = resp,
+		.data_len = (uint16_t)resp_len,
+	};
+
+	mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
+	k_sleep(K_MSEC(200));
+
+	memset(&status, 0, sizeof(status));
+	TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status),
+				  "status after no-HC CDD");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.hc_ready, "hc_ready must be false when FT clears HC");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.cdd_fallback, "valid no-HC CDD must not fall back");
+	TEST_ASSERT_EQUAL_MESSAGE(0x31, status.cvg.cdd_profile_asn, "no-HC ASN recorded");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.cdd_6lo_gua.present, "GUA 6Lo ctx absent");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.cdd_6lo_ula.present, "ULA 6Lo ctx absent");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.cdd_6lo_ll.present, "LL 6Lo ctx absent");
+
+	/* Duplicate broadcast with the same ASN keeps the negotiated no-HC state. */
+	mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
+	k_sleep(K_MSEC(100));
+	TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status),
+				  "status after duplicate no-HC CDD");
+	TEST_ASSERT_FALSE_MESSAGE(status.cvg.hc_ready, "hc_ready stays false after duplicate ASN");
+
+	sockfd = zsock_socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+	TEST_ASSERT_TRUE_MESSAGE(sockfd >= 0, "IPv6 UDP socket");
+
+	struct sockaddr_in6 dst = {0};
+
+	dst.sin6_family = AF_INET6;
+	dst.sin6_port = htons(12346);
+	dst.sin6_addr.s6_addr[0] = 0xfe;
+	dst.sin6_addr.s6_addr[1] = 0x80;
+	dst.sin6_addr.s6_addr[12] = (parent_long_rd_id >> 24) & 0xff;
+	dst.sin6_addr.s6_addr[13] = (parent_long_rd_id >> 16) & 0xff;
+	dst.sin6_addr.s6_addr[14] = (parent_long_rd_id >> 8) & 0xff;
+	dst.sin6_addr.s6_addr[15] = parent_long_rd_id & 0xff;
+
+	baseline_tx = mock_nrf_modem_dect_dlc_data_tx_call_count;
+	ret = zsock_sendto(sockfd, payload_no_hc, sizeof(payload_no_hc), 0,
+			   (struct sockaddr *)&dst, sizeof(dst));
+	TEST_ASSERT_EQUAL_MESSAGE((int)sizeof(payload_no_hc), ret, "sendto no-HC");
+	k_sleep(K_MSEC(300));
+
+	TEST_ASSERT_TRUE_MESSAGE(mock_nrf_modem_dect_dlc_data_tx_call_count > baseline_tx,
+				 "dlc_data_tx after no-HC UDP send");
+	TEST_ASSERT_TRUE_MESSAGE(test_cvg_sdu_ep_id(mock_last_dlc_data_tx_data,
+						    mock_last_dlc_data_tx_len, &ep),
+				 "TX must remain CVG framed");
+	TEST_ASSERT_EQUAL_HEX16_MESSAGE(DECT_CVG_EP_IPV6_FULL, ep,
+					"PT TX must use EP 0x8002 when CDD disables HC");
+
+	/* A later ASN advertising Context Usage = 1 re-enables EP 0x8003 on HC builds. */
+	test_cdd_profile_fill_test_values(&profile);
+	profile.asn = 0x32;
+	resp_len = dect_net_l2_cdd_build_response_sdu_from_profile(&profile, resp, sizeof(resp));
+	TEST_ASSERT_TRUE_MESSAGE(resp_len > 0, "build re-enabled HC CDD response");
+	rx_params.data = resp;
+	rx_params.data_len = (uint16_t)resp_len;
+	mock_ntf_callbacks.dlc_data_rx_ntf(&rx_params);
+	k_sleep(K_MSEC(200));
+
+	TEST_ASSERT_EQUAL_MESSAGE(0, test_dect_status_info_get(test_iface, &status),
+				  "status after HC re-enable");
+	TEST_ASSERT_EQUAL_MESSAGE(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC), status.cvg.hc_ready,
+				  "hc_ready matches local CVG_HC after ASN enables HC");
+
+	baseline_tx = mock_nrf_modem_dect_dlc_data_tx_call_count;
+	ret = zsock_sendto(sockfd, payload_hc, sizeof(payload_hc), 0,
+			   (struct sockaddr *)&dst, sizeof(dst));
+	TEST_ASSERT_EQUAL_MESSAGE((int)sizeof(payload_hc), ret, "sendto after HC re-enable");
+	k_sleep(K_MSEC(300));
+
+	TEST_ASSERT_TRUE_MESSAGE(mock_nrf_modem_dect_dlc_data_tx_call_count > baseline_tx,
+				 "dlc_data_tx after HC re-enable");
+	TEST_ASSERT_TRUE_MESSAGE(test_cvg_sdu_ep_id(mock_last_dlc_data_tx_data,
+						    mock_last_dlc_data_tx_len, &ep),
+				 "TX must be CVG framed after HC re-enable");
+	TEST_ASSERT_EQUAL_HEX16_MESSAGE(IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC) ?
+					DECT_CVG_EP_IPV6_HC : DECT_CVG_EP_IPV6_FULL,
+					ep, "TX EP matches negotiated HC state");
+
+	zsock_close(sockfd);
+#else
+	TEST_IGNORE_MESSAGE("CONFIG_NET_L2_DECT_CDD_CLIENT not enabled");
+#endif
 }
 
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT)
@@ -1891,6 +2041,11 @@ void test_dect_cvg_pt_cdd_request_repeated_without_response(void)
 }
 
 void test_dect_cvg_pt_ipv6_udp_tx_cvg_framed(void)
+{
+	TEST_IGNORE_MESSAGE("CONFIG_NET_L2_DECT_CVG not enabled");
+}
+
+void test_dect_cvg_pt_cdd_no_hc_tx_full_ipv6(void)
 {
 	TEST_IGNORE_MESSAGE("CONFIG_NET_L2_DECT_CVG not enabled");
 }

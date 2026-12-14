@@ -73,7 +73,9 @@ config NET_L2_DECT_CVG_HC
 	help
 	  Compress IPv6 user traffic with Zephyr 6LoWPAN before DLC TX (EP 0x8003).
 	  Disable to keep user traffic on EP 0x8002 (full IPv6) while CDD (0x8004/0x8005)
-	  remains enabled for profile exchange and 6Lo context install on PT.
+	  remains enabled for profile exchange. When disabled on the CDD server (FT),
+	  CDD prefix elements are published with Context Usage = 0 so HC-capable PTs
+	  and relays also stay on EP 0x8002.
 
 config NET_L2_DECT_CVG_HC_REQUIRE_CDD
 	bool "Do not TX 0x8003 until CDD contexts are applied (PT)"

@@ -1488,6 +1488,8 @@ struct dect_net_l2_context {
 #if defined(CONFIG_NET_L2_DECT_CVG)
 	/** PT: 6Lo contexts from CDD applied; allows EP 0x8003 TX. */
 	bool cvg_hc_ready;
+	/** PT: valid CDD Response has been applied (even when HC is disabled). */
+	bool cvg_cdd_received;
 	/** PT: CDD not received in time; TX bypasses CVG (legacy raw IPv6). */
 	bool cvg_cdd_fallback;
 	/** PT: DNS servers applied from last CDD Response. */
