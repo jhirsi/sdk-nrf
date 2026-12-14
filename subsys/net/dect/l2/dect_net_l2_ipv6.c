@@ -950,111 +950,142 @@ SYS_INIT(dect_net_l2_ipv6_pt_nd_proxy_ns_sys_init, APPLICATION, 0);
 
 #endif /* CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT_NS */
 
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-static void dect_net_l2_ipv6_util_global_nbr_add(
-	struct net_if *iface, struct dect_net_ipv6_prefix_config *ipv6_prefix_cfg,
-	uint32_t sink_long_rd_id, uint32_t nbr_long_rd_id,
-	bool *nbr_global_addr_was_set, struct in6_addr *nbr_global_ipv6_addr_out)
+static bool dect_net_l2_ipv6_child_needs_global_nbr_cache(void)
 {
-	bool nbr_addr_generated;
-	struct in6_addr nbr_addr = {};
-
-	__ASSERT_NO_MSG(ipv6_prefix_cfg != NULL);
-	__ASSERT_NO_MSG(nbr_global_addr_was_set != NULL);
-	__ASSERT_NO_MSG(nbr_global_ipv6_addr_out != NULL);
-
-	if (ipv6_prefix_cfg->prefix_len > 0) {
-		/* Add global addr as a neighbor */
-		nbr_addr_generated =
-			dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
-				ipv6_prefix_cfg->prefix, sink_long_rd_id, nbr_long_rd_id,
-				&nbr_addr);
-
-		if (nbr_addr_generated) {
-			/* global: add a parent as a neighbor to dect iface */
-			if (!net_ipv6_nbr_add(iface, &nbr_addr, net_if_get_link_addr(iface), false,
-					      NET_IPV6_NBR_STATE_REACHABLE)) {
-				LOG_ERR("(%s): cannot add global addr (%s) as nbr to dect iface "
-					"(sink long RD ID %u, nbr long RD ID %u)",
-					(__func__), net_sprint_ipv6_addr(&nbr_addr),
-					sink_long_rd_id, nbr_long_rd_id);
-			} else {
-				*nbr_global_addr_was_set = true;
-				*nbr_global_ipv6_addr_out = nbr_addr;
-				LOG_DBG("(%s): global addr %s (link addr %s) added "
-					"as a neighbor to dect iface",
-					(__func__), net_sprint_ipv6_addr(&nbr_addr),
-					net_sprint_ll_addr(net_if_get_link_addr(iface)->addr, 8));
-
-#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
-				{
-					struct dect_net_l2_context *l2_ctx = net_if_l2_data(iface);
-
-					if ((l2_ctx->device_type & DECT_DEVICE_TYPE_FT) != 0) {
-						dect_net_l2_ipv6_pt_eth_nd_proxy_add(&nbr_addr);
-					}
-				}
-#endif
-			}
-		}
-	}
+	/*
+	 * dect0 sets NET_IF_IPV6_NO_ND, so locally originated TX never queries the
+	 * neighbor cache on dect0. With NET_L2_DECT_BR_IPV6_SINK_ROUTE96 enabled,
+	 * forwarding to children and descendants uses the single /96 route and its
+	 * p96 nexthop neighbor entry. Only a flat-/64 border router still relies on
+	 * per-child GUA neighbor entries for downlink forwarding onto dect0.
+	 */
+	return IS_ENABLED(CONFIG_NET_IPV6_NBR_CACHE) &&
+	       IS_ENABLED(CONFIG_NET_L2_DECT_BR) &&
+	       !IS_ENABLED(CONFIG_NET_L2_DECT_BR_IPV6_SINK_ROUTE96);
 }
 
-static void dect_net_l2_ipv6_util_nbr_add(
+static void dect_net_l2_ipv6_util_global_addr_set(
 	struct net_if *iface, struct dect_net_ipv6_prefix_config *ipv6_prefix_cfg,
-	uint32_t sink_long_rd_id, uint32_t nbr_long_rd_id,
-	bool *nbr_local_addr_was_set, struct in6_addr *nbr_local_ipv6_addr_out,
-	bool *nbr_global_addr_was_set, struct in6_addr *nbr_global_ipv6_addr_out)
+	uint32_t sink_long_rd_id, uint32_t peer_long_rd_id, bool is_child,
+	bool *peer_global_addr_was_set, struct in6_addr *peer_global_ipv6_addr_out)
 {
-	bool nbr_addr_generated;
-	struct in6_addr nbr_addr = {};
+	bool addr_generated;
+	struct in6_addr peer_addr = {};
+
+	__ASSERT_NO_MSG(ipv6_prefix_cfg != NULL);
+	__ASSERT_NO_MSG(peer_global_addr_was_set != NULL);
+	__ASSERT_NO_MSG(peer_global_ipv6_addr_out != NULL);
+
+	if (ipv6_prefix_cfg->prefix_len == 0) {
+		return;
+	}
+
+	addr_generated = dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
+		ipv6_prefix_cfg->prefix, sink_long_rd_id, peer_long_rd_id, &peer_addr);
+	if (!addr_generated) {
+		return;
+	}
+
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+	if (is_child && dect_net_l2_ipv6_child_needs_global_nbr_cache()) {
+		if (!net_ipv6_nbr_add(iface, &peer_addr, net_if_get_link_addr(iface), false,
+				      NET_IPV6_NBR_STATE_REACHABLE)) {
+			LOG_ERR("(%s): cannot add global addr (%s) as nbr to dect iface "
+				"(sink long RD ID %u, peer long RD ID %u)",
+				(__func__), net_sprint_ipv6_addr(&peer_addr),
+				sink_long_rd_id, peer_long_rd_id);
+			return;
+		}
+	}
+#endif
+
+	*peer_global_addr_was_set = true;
+	*peer_global_ipv6_addr_out = peer_addr;
+	LOG_DBG("(%s): global addr %s set for %s long RD ID %u on dect iface %p",
+		(__func__), net_sprint_ipv6_addr(&peer_addr),
+		is_child ? "child" : "parent", peer_long_rd_id, iface);
+
+#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
+	if (is_child) {
+		struct dect_net_l2_context *l2_ctx = net_if_l2_data(iface);
+
+		if ((l2_ctx->device_type & DECT_DEVICE_TYPE_FT) != 0) {
+			dect_net_l2_ipv6_pt_eth_nd_proxy_add(&peer_addr);
+		}
+	}
+#endif
+}
+
+static void dect_net_l2_ipv6_util_peer_addr_set(
+	struct net_if *iface, struct dect_net_ipv6_prefix_config *ipv6_prefix_cfg,
+	uint32_t sink_long_rd_id, uint32_t peer_long_rd_id, bool is_child,
+	bool *peer_local_addr_was_set, struct in6_addr *peer_local_ipv6_addr_out,
+	bool *peer_global_addr_was_set, struct in6_addr *peer_global_ipv6_addr_out)
+{
+	bool addr_generated;
+	struct in6_addr peer_addr = {};
 	struct in6_addr prefix = {};
 
-	__ASSERT_NO_MSG(nbr_local_addr_was_set != NULL && nbr_global_addr_was_set != NULL);
-	__ASSERT_NO_MSG(nbr_local_ipv6_addr_out != NULL && nbr_global_ipv6_addr_out != NULL);
+	__ASSERT_NO_MSG(peer_local_addr_was_set != NULL && peer_global_addr_was_set != NULL);
+	__ASSERT_NO_MSG(peer_local_ipv6_addr_out != NULL && peer_global_ipv6_addr_out != NULL);
 
 	UNALIGNED_PUT(htonl(IPV6_LINK_LOCAL_PREFIX_BE32), &prefix.s6_addr32[0]);
 
-	/* Add local addr as a neighbor */
-	nbr_addr_generated = dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
-		prefix, sink_long_rd_id, nbr_long_rd_id,
-		&nbr_addr);
-	if (nbr_addr_generated) {
-		/* local: add a parent as a neighbor to dect iface */
-		if (!net_ipv6_nbr_add(iface, &nbr_addr, net_if_get_link_addr(iface), false,
-				      NET_IPV6_NBR_STATE_REACHABLE)) {
-			LOG_ERR("(%s): cannot add local addr (%s) as nbr to dect iface",
-				(__func__), net_sprint_ipv6_addr(&nbr_addr));
-		} else {
-			*nbr_local_addr_was_set = true;
-			*nbr_local_ipv6_addr_out = nbr_addr;
-			LOG_DBG("(%s): long RD ID %u, local addr %s (link addr %s) "
-				"added as a neighbor to dect iface %p",
-				(__func__), nbr_long_rd_id, net_sprint_ipv6_addr(&nbr_addr),
-				net_sprint_ll_addr(net_if_get_link_addr(iface)->addr, 8), iface);
+	addr_generated = dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
+		prefix, sink_long_rd_id, peer_long_rd_id, &peer_addr);
+	if (addr_generated) {
+		bool local_ok = true;
+
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+		/*
+		 * Keep the parent link-local address in the neighbor cache: CDD installs
+		 * it as the default router on dect0, and Zephyr IPv6 forwarding looks up
+		 * the default-router nexthop in the neighbor cache to resolve egress
+		 * interface (for example in tethered PT forwarding). Child link-local
+		 * addresses are never routed (RFC 4291 section 2.5.6) and dect0 has
+		 * NET_IF_IPV6_NO_ND set.
+		 */
+		if (!is_child) {
+			if (!net_ipv6_nbr_add(iface, &peer_addr, net_if_get_link_addr(iface),
+					      false, NET_IPV6_NBR_STATE_REACHABLE)) {
+				LOG_ERR("(%s): cannot add local addr (%s) as nbr to dect iface",
+					(__func__), net_sprint_ipv6_addr(&peer_addr));
+				local_ok = false;
+			}
+		}
+#endif
+		if (local_ok) {
+			*peer_local_addr_was_set = true;
+			*peer_local_ipv6_addr_out = peer_addr;
+			LOG_DBG("(%s): %s long RD ID %u, local addr %s set on dect iface %p",
+				(__func__), is_child ? "child" : "parent", peer_long_rd_id,
+				net_sprint_ipv6_addr(&peer_addr), iface);
 		}
 	} else {
-		LOG_ERR("(%s): cannot create local addr as nbr to dect iface for long RD ID %u",
-			(__func__), nbr_long_rd_id);
+		LOG_ERR("(%s): cannot create local addr on dect iface for long RD ID %u",
+			(__func__), peer_long_rd_id);
 	}
-	dect_net_l2_ipv6_util_global_nbr_add(
-		iface, ipv6_prefix_cfg, sink_long_rd_id, nbr_long_rd_id,
-		nbr_global_addr_was_set, nbr_global_ipv6_addr_out);
+
+	dect_net_l2_ipv6_util_global_addr_set(
+		iface, ipv6_prefix_cfg, sink_long_rd_id, peer_long_rd_id, is_child,
+		peer_global_addr_was_set, peer_global_ipv6_addr_out);
 }
 
-static void dect_net_l2_ipv6_util_nbr_remove(struct net_if *iface,
-					     struct dect_net_l2_association_data *ass_list_item)
+static void dect_net_l2_ipv6_util_peer_addr_clear(
+	struct net_if *iface, struct dect_net_l2_association_data *ass_list_item, bool is_child)
 {
 	if (ass_list_item->local_ipv6_addr_set) {
-		if (!net_ipv6_nbr_rm(iface, &ass_list_item->local_ipv6_addr)) {
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+		if (!is_child && !net_ipv6_nbr_rm(iface, &ass_list_item->local_ipv6_addr)) {
 			LOG_WRN("Failed to remove local IPv6 neighbor %s on iface %p",
 				net_sprint_ipv6_addr(&ass_list_item->local_ipv6_addr), iface);
 		}
+#endif
 		ass_list_item->local_ipv6_addr_set = false;
 	}
 	if (ass_list_item->global_ipv6_addr_set) {
 #if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
-		{
+		if (is_child) {
 			struct dect_net_l2_context *l2_ctx = net_if_l2_data(iface);
 
 			if ((l2_ctx->device_type & DECT_DEVICE_TYPE_FT) != 0) {
@@ -1063,14 +1094,16 @@ static void dect_net_l2_ipv6_util_nbr_remove(struct net_if *iface,
 			}
 		}
 #endif
-		if (!net_ipv6_nbr_rm(iface, &ass_list_item->global_ipv6_addr)) {
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+		if (is_child && dect_net_l2_ipv6_child_needs_global_nbr_cache() &&
+		    !net_ipv6_nbr_rm(iface, &ass_list_item->global_ipv6_addr)) {
 			LOG_ERR("Failed to remove global IPv6 neighbor %s on iface %p",
 				net_sprint_ipv6_addr(&ass_list_item->global_ipv6_addr), iface);
 		}
+#endif
 		ass_list_item->global_ipv6_addr_set = false;
 	}
 }
-#endif
 
 #if defined(CONFIG_NET_L2_DECT_ULA)
 static bool dect_net_l2_ipv6_ula_parse_base_prefix(struct net_in6_addr *base_pfx)
@@ -1387,26 +1420,7 @@ void dect_net_l2_ipv6_addressing_parent_changed_handle(
 		ctx->ipv6_prefix_cfg.prefix_len = 0;
 		memset(&ctx->ipv6_prefix_cfg.prefix, 0, sizeof(ctx->ipv6_prefix_cfg.prefix));
 
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-		if (list_item->global_ipv6_addr_set) {
-#if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
-			{
-				struct dect_net_l2_context *l2_ctx = net_if_l2_data(iface);
-
-				if ((l2_ctx->device_type & DECT_DEVICE_TYPE_FT) != 0) {
-					dect_net_l2_ipv6_pt_eth_nd_proxy_remove(
-						&list_item->global_ipv6_addr);
-				}
-			}
-#endif
-			if (!net_ipv6_nbr_rm(iface, &list_item->global_ipv6_addr)) {
-				LOG_ERR("%s: failed to remove global IPv6 neighbor %s on iface %p",
-					(__func__),
-					net_sprint_ipv6_addr(&list_item->global_ipv6_addr), iface);
-			}
-			list_item->global_ipv6_addr_set = false;
-		}
-#endif
+		list_item->global_ipv6_addr_set = false;
 	} else if (ctx->ipv6_prefix_cfg.prefix_len > 0 &&
 		   ipv6_prefix_config->prefix_len > 0 &&
 		   !net_ipv6_is_prefix(ctx->ipv6_prefix_cfg.prefix.s6_addr,
@@ -1484,16 +1498,15 @@ void dect_net_l2_ipv6_addressing_parent_added_handle(
 	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, sink_long_rd_id);
 #endif
 
-	/* Add parent as a neighbor and also in association list as nbr */
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_nbr_add(iface, ipv6_prefix_config,
-					  sink_long_rd_id,
-					  parent_long_rd_id,
-					  &list_item->local_ipv6_addr_set,
-					  &list_item->local_ipv6_addr,
-					  &list_item->global_ipv6_addr_set,
-					  &list_item->global_ipv6_addr);
-#endif
+	/* Track parent addresses in association list (and parent LL in neighbor cache) */
+	dect_net_l2_ipv6_util_peer_addr_set(iface, ipv6_prefix_config,
+					    sink_long_rd_id,
+					    parent_long_rd_id,
+					    false,
+					    &list_item->local_ipv6_addr_set,
+					    &list_item->local_ipv6_addr,
+					    &list_item->global_ipv6_addr_set,
+					    &list_item->global_ipv6_addr);
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT) &&                                                      \
 	defined(CONFIG_NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER)
 	dect_net_l2_cdd_client_parent_default_router_refresh(iface);
@@ -1607,11 +1620,10 @@ static int cdd_pt_addressing_apply_parent(struct dect_net_l2_association_data *p
 	dect_net_l2_ipv6_ula_sync_for_peer(iface, &ctx->local_ipv6_addr, sink_rd);
 #endif
 
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_nbr_add(iface, &pfx_cfg, sink_rd, parent_rd,
-				      &parent->local_ipv6_addr_set, &parent->local_ipv6_addr,
-				      &parent->global_ipv6_addr_set, &parent->global_ipv6_addr);
-#endif
+	dect_net_l2_ipv6_util_peer_addr_set(iface, &pfx_cfg, sink_rd, parent_rd, false,
+					    &parent->local_ipv6_addr_set, &parent->local_ipv6_addr,
+					    &parent->global_ipv6_addr_set,
+					    &parent->global_ipv6_addr);
 
 #if defined(CONFIG_NET_L2_DECT_CDD_CLIENT_PARENT_DEFAULT_ROUTER)
 	dect_net_l2_cdd_client_parent_default_router_refresh(iface);
@@ -1705,13 +1717,11 @@ void dect_net_l2_ipv6_addressing_child_added_handle(
 		dect_net_l2_ipv6_own_addressing_update(iface);
 	}
 
-	/* Add child as a neighbor and also in association list */
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_nbr_add(
-		iface, &ctx->ipv6_prefix_cfg, sink_long_rd_id, child_long_rd_id,
+	/* Track child addresses in association list (and Ethernet ND proxy / flat-/64 nbr) */
+	dect_net_l2_ipv6_util_peer_addr_set(
+		iface, &ctx->ipv6_prefix_cfg, sink_long_rd_id, child_long_rd_id, true,
 		&ass_list_item->local_ipv6_addr_set, &ass_list_item->local_ipv6_addr,
 		&ass_list_item->global_ipv6_addr_set, &ass_list_item->global_ipv6_addr);
-#endif
 }
 
 void dect_net_l2_ipv6_addressing_child_removed_handle(
@@ -1721,13 +1731,7 @@ void dect_net_l2_ipv6_addressing_child_removed_handle(
 	if (ass_list_item == NULL) {
 		return;
 	}
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_nbr_remove(
-		iface,
-		ass_list_item);
-#endif
-	ass_list_item->global_ipv6_addr_set = false;
-	ass_list_item->local_ipv6_addr_set = false;
+	dect_net_l2_ipv6_util_peer_addr_clear(iface, ass_list_item, true);
 }
 
 void dect_net_l2_ipv6_global_addressing_child_removed_handle(
@@ -1736,7 +1740,6 @@ void dect_net_l2_ipv6_global_addressing_child_removed_handle(
 	if (ass_list_item == NULL) {
 		return;
 	}
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
 	if (ass_list_item->global_ipv6_addr_set) {
 #if defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
 		{
@@ -1748,12 +1751,14 @@ void dect_net_l2_ipv6_global_addressing_child_removed_handle(
 			}
 		}
 #endif
-		if (!net_ipv6_nbr_rm(iface, &ass_list_item->global_ipv6_addr)) {
+#if defined(CONFIG_NET_IPV6_NBR_CACHE)
+		if (dect_net_l2_ipv6_child_needs_global_nbr_cache() &&
+		    !net_ipv6_nbr_rm(iface, &ass_list_item->global_ipv6_addr)) {
 			LOG_ERR("Failed to remove global IPv6 neighbor %s on iface %p",
 				net_sprint_ipv6_addr(&ass_list_item->global_ipv6_addr), iface);
 		}
-	}
 #endif
+	}
 	ass_list_item->global_ipv6_addr_set = false;
 }
 
@@ -1764,13 +1769,11 @@ void dect_net_l2_ipv6_global_addressing_child_changed_handle(struct dect_net_l2_
 		return;
 	}
 
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_global_nbr_add(
+	dect_net_l2_ipv6_util_global_addr_set(
 		iface, &ctx->ipv6_prefix_cfg,
 		dect_net_l2_ipv6_sink_long_rd_id_get(iface, ctx->transmitter_long_rd_id),
-		ass_list_item->target_long_rd_id,
+		ass_list_item->target_long_rd_id, true,
 		&ass_list_item->global_ipv6_addr_set, &ass_list_item->global_ipv6_addr);
-#endif
 }
 
 void dect_net_l2_ipv6_parent_addressing_removed_handle(
@@ -1780,11 +1783,7 @@ void dect_net_l2_ipv6_parent_addressing_removed_handle(
 	struct dect_net_l2_context *ctx = net_if_l2_data(iface);
 	bool removed;
 
-#if defined(CONFIG_NET_IPV6_NBR_CACHE)
-	dect_net_l2_ipv6_util_nbr_remove(
-		iface,
-		ass_list_item);
-#endif
+	dect_net_l2_ipv6_util_peer_addr_clear(iface, ass_list_item, false);
 #if defined(CONFIG_NET_L2_DECT_ULA)
 	dect_net_l2_ipv6_ula_remove(iface, ctx);
 #endif
