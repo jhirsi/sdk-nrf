@@ -1015,6 +1015,12 @@ bool dect_phy_mac_handle(struct dect_phy_commmon_op_pdc_rcv_params *rcv_params)
 				}
 			}
 		}
+		if (type_header.type != DECT_PHY_MAC_HEADER_TYPE_BEACON &&
+		    dect_phy_mac_client_associated_by_target_short_rd_id(
+			    rcv_params->last_received_pcc_transmitter_short_rd_id)) {
+			dect_phy_mac_client_parent_rx_activity(
+				rcv_params->last_received_pcc_transmitter_short_rd_id);
+		}
 		if (beacon_msg != NULL && beacon_token != NULL &&
 		    type_header.type == DECT_PHY_MAC_HEADER_TYPE_BEACON) {
 			/* TS 103 636-4 V2.2.1, clause 5.8.4: a PT without security copies the

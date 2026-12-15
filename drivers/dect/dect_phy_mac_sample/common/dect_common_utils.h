@@ -31,13 +31,17 @@ uint16_t dect_common_utils_get_next_channel_in_band_range(uint16_t band_nbr,
 							  bool use_harmonize_std);
 uint16_t dect_common_utils_channel_count_on_band(uint16_t band_nbr, bool use_harmonize_std);
 
-/* Distance in channel numbers to the next carrier in band #1 */
+/* Guard span in channel numbers on each side of an occupied carrier.
+ * ETSI TS 103 636-2 V1.3.1, Table 5.4.2-1 spaces carrier numbers by 0.864 MHz
+ * (half of a 1.728 MHz beta=1 carrier): +/- 1 overlaps half the carrier and
+ * +/- 2 is the immediately adjacent non-overlapping carrier.
+ */
 #define DECT_COMMON_UTILS_CHANNEL_GUARD_STEP 2
 
-/* Adds the channels next to each centre, one carrier below and above, to the list. Only band #1
- * has guard channels, so the list is unchanged on other bands. A channel that is not on the band
- * or is in the list already is skipped. Returns the new count of the list, which holds max
- * entries at most.
+/* Adds the guard channels around each centre (+/- 1 and +/- 2 channel numbers) to the list.
+ * Channels that are unsupported on the band (such as even numbers on band #1 with odd-only
+ * operation, ETSI EN 301 406-2 V3.0.1, clause 4.3.2.3) or already in the list are skipped.
+ * Returns the new count of the list, which holds max entries at most.
  */
 int dect_common_utils_channel_guards_add(uint16_t band_nbr, const uint16_t *centres,
 					 int centre_count, uint16_t *list, int count, int max);

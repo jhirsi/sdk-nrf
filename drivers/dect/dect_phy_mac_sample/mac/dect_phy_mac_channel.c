@@ -20,6 +20,11 @@
 #include "dect_phy_mac_nwb.h"
 #include "dect_phy_mac_channel.h"
 #include "dect_phy_mac_radio.h"
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#include "dect_phy_mac_client.h"
+#include "dect_phy_mac_mem.h"
+#include "dect_phy_mac_sa.h"
+#endif
 
 extern struct k_work_q dect_phy_ctrl_work_q;
 
@@ -30,10 +35,17 @@ extern struct k_work_q dect_phy_ctrl_work_q;
 #define CHANNEL_RESELECT_DWELL_MS 10
 #define CHANNEL_RESELECT_SPAN_MS 5000
 #define CHANNEL_RESELECT_RETRY_MS 100
+/* Peak RSSI margin (dB) within which equal-possible usable channels prefer larger separation
+ * from excluded channels (parents, other clusters, and the fixed Network Beacon channel).
+ * Absorbs normal noise-floor jitter across quiet carriers while keeping genuinely quieter
+ * channels (> 4 dB lower peak RSSI) preferred.
+ */
+#define CHANNEL_DISTANCE_RSSI_MARGIN_DB 4
 
 struct channel_candidate {
 	uint16_t channel;
 	uint16_t samples;
+	uint16_t distance;
 	bool usable;
 	/* The channel of the running cluster, sampled to rank the others against it */
 	bool current;
@@ -63,8 +75,7 @@ static struct {
 	uint16_t best_channel;
 	int best_possible;
 	int8_t best_rssi;
-	uint16_t window_count;
-	bool window_has_free;
+	int8_t best_min_rssi;
 	/* The channels that the survey leaves out: the parents, the clusters of the network and
 	 * the Network Beacon channel, with the channels next to them
 	 */
@@ -241,22 +252,81 @@ bool dect_phy_mac_channel_rssi(const struct nrf_modem_dect_phy_rssi_event *event
 	return true;
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+static bool channel_window_overlaps_parent(const struct dect_phy_mac_sa_map *parent,
+					   uint64_t map_base,
+					   const struct dect_phy_mac_radio_window *window)
+{
+	const int64_t slot = DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+	const int64_t cycle_slots = (int64_t)parent->frames * DECT_PHY_MAC_SA_FRAME_SLOTS;
+	uint64_t start = window->start - window->before;
+	uint64_t end = window->start + window->duration + window->after;
+	int64_t s_diff = (int64_t)(start - map_base);
+	int64_t e_diff = (int64_t)(end - map_base) + slot - 1;
+	int64_t first = (s_diff >= 0 ? s_diff / slot : -((-s_diff + slot - 1) / slot)) - 1;
+	int64_t last = (e_diff >= 0 ? e_diff / slot : -((-e_diff + slot - 1) / slot)) + 1;
+
+	for (int64_t idx = first; idx < last; idx++) {
+		int64_t wrapped = ((idx % cycle_slots) + cycle_slots) % cycle_slots;
+
+		if (parent->busy[wrapped / DECT_PHY_MAC_SA_FRAME_SLOTS] &
+		    BIT(wrapped % DECT_PHY_MAC_SA_FRAME_SLOTS)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+#endif
+
 /* Admit RSSI survey airtime in dect_radio_resource_ctrl before queueing the scheduler item.
  * Steps along the frame grid up to latest_start and binary-searches the longest contiguous
  * span of frames that fits without conflicting with other owners (beacon, parent, raw PHY).
+ * On a PT-FT relay during channel reselection, also avoids parent scheduled access places
+ * and RA windows so background reselection scans do not block relay PT burst traffic.
  * On success, window->duration and *token are filled for channel_schedule() to copy into
  * sched_config.radio_reservation; list_item_add only orders dispatch and does not reserve.
  */
 static int channel_window_reserve(struct dect_phy_mac_radio_window *window, uint32_t frames,
-				  uint64_t latest_start, dect_phy_mac_radio_token_t *token)
+				  uint64_t latest_start, bool reselect,
+				  dect_phy_mac_radio_token_t *token)
 {
 	const uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	uint64_t step = frame;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	struct dect_phy_mac_sa_map *parent = NULL;
+	uint64_t map_base = window->start;
 
-	for (; window->start <= latest_start; window->start += frame) {
+	if (reselect &&
+	    dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
+		parent = dect_phy_mac_mem_alloc(sizeof(*parent));
+		if (parent) {
+			if (dect_phy_mac_sa_map_init(parent, DECT_PHY_MAC_SA_MAP_FRAMES_MAX) ||
+			    dect_phy_mac_client_sa_map_busy_parents(parent, map_base)) {
+				dect_phy_mac_mem_free(parent);
+				parent = NULL;
+			} else {
+				/* Reselection samples are single frames with no grid anchor,
+				 * so half-frame stepping fits gaps regardless of phase.
+				 */
+				step = frame / 2;
+			}
+		}
+	}
+#else
+	ARG_UNUSED(reselect);
+#endif
+
+	for (; window->start <= latest_start; window->start += step) {
 		uint32_t fit = 1;
 		uint32_t limit = frames;
 
 		window->duration = frame;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+		if (parent && channel_window_overlaps_parent(parent, map_base, window)) {
+			continue;
+		}
+#endif
 		if (!dect_phy_mac_radio_available(window)) {
 			continue;
 		}
@@ -264,6 +334,12 @@ static int channel_window_reserve(struct dect_phy_mac_radio_window *window, uint
 			uint32_t trial = fit + (limit - fit + 1) / 2;
 
 			window->duration = trial * frame;
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			if (parent && channel_window_overlaps_parent(parent, map_base, window)) {
+				limit = trial - 1;
+				continue;
+			}
+#endif
 			if (dect_phy_mac_radio_available(window)) {
 				fit = trial;
 			} else {
@@ -272,9 +348,19 @@ static int channel_window_reserve(struct dect_phy_mac_radio_window *window, uint
 		}
 		window->duration = fit * frame;
 		if (!dect_phy_mac_radio_reserve(window, token)) {
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+			if (parent) {
+				dect_phy_mac_mem_free(parent);
+			}
+#endif
 			return 0;
 		}
 	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	if (parent) {
+		dect_phy_mac_mem_free(parent);
+	}
+#endif
 	return -EBUSY;
 }
 
@@ -323,7 +409,7 @@ static int channel_schedule(bool next_window)
 	 * reservation if allocation or list_item_add fails (scheduler queue overlap).
 	 */
 	ret = channel_window_reserve(&window, frames,
-		window.start + MS_TO_MODEM_TICKS(span_ms), &token);
+		window.start + MS_TO_MODEM_TICKS(span_ms), survey.reselect, &token);
 	if (ret) {
 		return ret;
 	}
@@ -489,6 +575,90 @@ static void channel_reselect_next(void)
 	}
 }
 
+static uint16_t channel_min_distance(uint16_t channel, const uint16_t *excluded, int count)
+{
+	uint16_t min_dist = UINT16_MAX;
+
+	if (!count) {
+		return 0;
+	}
+	for (int i = 0; i < count; i++) {
+		uint16_t dist = channel > excluded[i] ?
+			channel - excluded[i] : excluded[i] - channel;
+
+		if (dist < min_dist) {
+			min_dist = dist;
+		}
+	}
+	return min_dist;
+}
+
+/* Record one usable start-survey channel.
+ * Primary key: fewest possible subslots. Within CHANNEL_DISTANCE_RSSI_MARGIN_DB of the lowest
+ * peak RSSI for that possible count, prefer the largest distance from excluded channels so
+ * multi-relay chains spread across the band, then lower peak RSSI, then scan order.
+ * Keeps at most one candidate per integer peak in [best_min_rssi, best_min_rssi + margin].
+ */
+static void channel_start_record(uint16_t channel, int possible, int8_t peak)
+{
+	uint16_t distance = channel_min_distance(channel, survey.parents, survey.parent_count);
+
+	if (survey.candidate_count && possible > survey.best_possible) {
+		return;
+	}
+	if (!survey.candidate_count || possible < survey.best_possible) {
+		survey.best_possible = possible;
+		survey.best_min_rssi = peak;
+		survey.candidate_count = 0;
+	} else if (peak < survey.best_min_rssi) {
+		survey.best_min_rssi = peak;
+	}
+
+	int limit = (int)survey.best_min_rssi + CHANNEL_DISTANCE_RSSI_MARGIN_DB;
+	int kept = 0;
+	bool updated = false;
+
+	for (int i = 0; i < survey.candidate_count; i++) {
+		struct channel_candidate c = survey.candidates[i];
+
+		if ((int)c.peak > limit) {
+			continue;
+		}
+		if (c.peak == peak) {
+			if (distance > c.distance) {
+				c.channel = channel;
+				c.distance = distance;
+			}
+			updated = true;
+		}
+		survey.candidates[kept++] = c;
+	}
+	if (!updated && (int)peak <= limit && kept < ARRAY_SIZE(survey.candidates)) {
+		survey.candidates[kept++] = (struct channel_candidate) {
+			.channel = channel,
+			.distance = distance,
+			.possible = possible,
+			.peak = peak,
+		};
+	}
+	survey.candidate_count = kept;
+
+	const struct channel_candidate *best = NULL;
+
+	for (int i = 0; i < survey.candidate_count; i++) {
+		const struct channel_candidate *c = &survey.candidates[i];
+
+		if (!best || c->distance > best->distance ||
+		    (c->distance == best->distance && c->peak < best->peak)) {
+			best = c;
+		}
+	}
+	if (best) {
+		survey.best_channel = best->channel;
+		survey.best_rssi = best->peak;
+	}
+}
+
 static void channel_worker(struct k_work *work)
 {
 	k_spinlock_key_t key = k_spin_lock(&survey.lock);
@@ -542,15 +712,10 @@ static void channel_worker(struct k_work *work)
 	}
 	if (completed && usable) {
 		/* The fixed layout cannot omit busy subslots. Among usable channels,
-		 * prefer fewer possible subslots, then lower peak RSSI.
+		 * prefer fewer possible subslots, then larger separation from excluded
+		 * channels within CHANNEL_DISTANCE_RSSI_MARGIN_DB, then lower peak RSSI.
 		 */
-		if (!survey.best_channel || possible < survey.best_possible ||
-		    (possible == survey.best_possible &&
-		     survey.diagnostics.high < survey.best_rssi)) {
-			survey.best_channel = survey.channel;
-			survey.best_possible = possible;
-			survey.best_rssi = survey.diagnostics.high;
-		}
+		channel_start_record(survey.channel, possible, survey.diagnostics.high);
 	} else if (completed) {
 		dect_mac_print("Cluster channel %u rejected: busy or incomplete RSSI measurement",
 			   survey.channel);
@@ -604,6 +769,8 @@ int dect_phy_mac_channel_start(uint16_t band, const uint16_t *parents, int paren
 	survey.best_channel = 0;
 	survey.best_possible = INT_MAX;
 	survey.best_rssi = INT8_MAX;
+	survey.best_min_rssi = INT8_MAX;
+	survey.candidate_count = 0;
 	survey.parent_count = parent_count;
 	if (parent_count) {
 		memcpy(survey.parents, parents, parent_count * sizeof(*parents));
@@ -663,6 +830,7 @@ int dect_phy_mac_channel_reselect_start(uint16_t band, uint16_t current,
 		}
 		candidates[count++] = (struct channel_candidate) {
 			.channel = ch,
+			.distance = channel_min_distance(ch, excluded, excluded_count),
 			.usable = true,
 		};
 	}
@@ -706,16 +874,36 @@ uint16_t dect_phy_mac_channel_reselect_best(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&survey.lock);
 	const struct channel_candidate *best = NULL;
+	int min_possible = INT_MAX;
+	int8_t min_peak = INT8_MAX;
 
 	for (int i = 0; survey.active && survey.reselect && i < survey.candidate_count; i++) {
 		const struct channel_candidate *candidate = &survey.candidates[i];
 
-		/* Same ranking as the start survey: fewer possible subslots, then lower peak. */
 		if (!candidate->samples || !candidate->usable || candidate->current) {
 			continue;
 		}
-		if (!best || candidate->possible < best->possible ||
-		    (candidate->possible == best->possible && candidate->peak < best->peak)) {
+		if (candidate->possible < min_possible ||
+		    (candidate->possible == min_possible && candidate->peak < min_peak)) {
+			min_possible = candidate->possible;
+			min_peak = candidate->peak;
+		}
+	}
+	for (int i = 0; survey.active && survey.reselect && i < survey.candidate_count &&
+			min_possible < INT_MAX;
+	     i++) {
+		const struct channel_candidate *candidate = &survey.candidates[i];
+
+		/* Same ranking as the start survey: fewer possible subslots, then larger
+		 * distance from excluded channels within the RSSI margin, then lower peak.
+		 */
+		if (!candidate->samples || !candidate->usable || candidate->current ||
+		    candidate->possible != min_possible ||
+		    (int)candidate->peak > (int)min_peak + CHANNEL_DISTANCE_RSSI_MARGIN_DB) {
+			continue;
+		}
+		if (!best || candidate->distance > best->distance ||
+		    (candidate->distance == best->distance && candidate->peak < best->peak)) {
 			best = candidate;
 		}
 	}
@@ -741,7 +929,9 @@ uint16_t dect_phy_mac_channel_reselect_least_busy(void)
 			current = candidate;
 		} else if (!best || candidate->possible < best->possible ||
 			   (candidate->possible == best->possible &&
-			    candidate->peak < best->peak)) {
+			    (candidate->peak < best->peak ||
+			     (candidate->peak == best->peak &&
+			      candidate->distance > best->distance)))) {
 			best = candidate;
 		}
 	}

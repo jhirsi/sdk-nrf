@@ -17,6 +17,7 @@
 #include "dect_phy_mac_mem.h"
 #include "dect_phy_mac_stats.h"
 #include "dect_phy_mac_capture.h"
+#include "dect_phy_mac_security.h"
 #include "dect_phy_common_rx.h"
 
 #include "dect_phy_ctrl.h"
@@ -61,6 +62,7 @@ static atomic_t done_list_item_count;
 #define DECT_PHY_API_EVENT_SCHEDULER_LED_TX_OFF			7
 #define DECT_PHY_API_EVENT_SCHEDULER_OP_SUSPEND			8
 #define DECT_PHY_API_EVENT_SCHEDULER_OP_RESUME			9
+#define DECT_PHY_API_EVENT_SCHEDULER_TX_CANCEL_STALE		10
 
 /* Bounded by modem operations in flight plus a few control events. */
 #define DECT_PHY_API_SCHEDULER_EVENT_QUEUE_LEN 64
@@ -73,6 +75,7 @@ struct dect_phy_api_scheduler_event {
 	union {
 		struct dect_phy_common_op_completed_params op_completed;
 		uint32_t phy_handle;
+		uint32_t receiver_long_rd_id;
 	};
 };
 
@@ -87,6 +90,21 @@ static struct dect_phy_api_scheduler_data {
 	enum dect_phy_api_scheduler_state state;
 } scheduler_data;
 
+/* Avoid sending a non-urgent modem IPC while an already-submitted operation is
+ * inside its startup and LBT launch window: handling a new IPC inside the last
+ * ~1.5 ms before an in-flight LBT TX starts can cause ERR_OP_START_TIME_LATE
+ * in the modem even when the operation was submitted well ahead of time. Keep
+ * the base window tight (1800 us + 250 us) so back-to-back SA burst PDUs still
+ * leave open IPC gaps, and add 1000 us only when the queued TX performs
+ * dispatch-time payload preparation (e.g. Mode 1 beacon encoding ~600-800 us).
+ */
+#define DECT_SCHED_INFLIGHT_LAUNCH_URGENT_MS   5U
+#define DECT_SCHED_INFLIGHT_LAUNCH_BEFORE_US   1800U
+#define DECT_SCHED_INFLIGHT_LAUNCH_PREPARE_US  1000U
+#define DECT_SCHED_INFLIGHT_LAUNCH_AFTER_US    250U
+#define DECT_SCHED_INFLIGHT_LAUNCH_MARGIN_US   100U
+#define DECT_SCHED_INFLIGHT_LAUNCH_MAX_WAIT_US 3200U
+
 /* Completion bookkeeping for one operation accepted by radio resource admission. A combined
  * TX/RX operation uses one record for both modem completions.
  */
@@ -100,8 +118,11 @@ struct dect_phy_api_scheduler_inflight {
 	uint32_t phy_op_handle;
 	uint32_t radio_rx_handle;
 	uint32_t scheduler_generation;
+	uint32_t receiver_long_rd_id;
+	uint32_t security_epoch;
 	bool radio_tx_completed;
 	bool radio_rx_completed;
+	bool radio_lbt_tx;
 };
 
 /* One record per modem operation in flight; dispatch waits when the pool is empty. */
@@ -367,6 +388,46 @@ void dect_phy_api_scheduler_th_list_item_remove_dealloc_by_phy_op_handle(uint32_
 	};
 
 	(void)dect_phy_api_scheduler_event_put(&event);
+}
+
+void dect_phy_api_scheduler_th_stale_tx_cancel(uint32_t receiver_long_rd_id)
+{
+	struct dect_phy_api_scheduler_event event = {
+		.id = DECT_PHY_API_EVENT_SCHEDULER_TX_CANCEL_STALE,
+		.receiver_long_rd_id = receiver_long_rd_id,
+	};
+
+	(void)dect_phy_api_scheduler_event_put(&event);
+}
+
+static void dect_phy_api_scheduler_stale_tx_cancel(uint32_t receiver_long_rd_id)
+{
+	uint32_t current_epoch = dect_phy_mac_security_epoch_get(receiver_long_rd_id);
+	struct dect_phy_api_scheduler_list_item *item, *safe_item;
+	struct dect_phy_api_scheduler_inflight *record;
+
+	k_mutex_lock(&to_be_sheduled_list_mutex, K_FOREVER);
+	SYS_DLIST_FOR_EACH_CONTAINER_SAFE(&to_be_sheduled_list, item, safe_item, dnode) {
+		struct dect_phy_api_scheduler_list_item_config *conf = &item->sched_config;
+
+		if (DECT_PHY_API_SCHEDULER_PRIORITY_IS_TX(item->priority) &&
+		    conf->security_epoch &&
+		    conf->address_info.receiver_long_rd_id == receiver_long_rd_id &&
+		    conf->security_epoch != current_epoch) {
+			sys_dlist_remove(&item->dnode);
+			dect_phy_api_scheduler_list_item_dealloc(item);
+		}
+	}
+	k_mutex_unlock(&to_be_sheduled_list_mutex);
+
+	SYS_DLIST_FOR_EACH_CONTAINER(&done_sheduled_list, record, dnode) {
+		if (record->security_epoch &&
+		    record->receiver_long_rd_id == receiver_long_rd_id &&
+		    record->security_epoch != current_epoch) {
+			(void)nrf_modem_dect_phy_cancel(record->phy_op_handle);
+			record->security_epoch = 0;
+		}
+	}
 }
 
 void dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle(uint32_t handle)
@@ -1003,6 +1064,37 @@ static void dect_phy_api_scheduler_done_list_mdm_op_complete(
 	}
 }
 
+static uint32_t dect_phy_api_scheduler_inflight_launch_wait_us(uint64_t time_now,
+							       bool late_payload)
+{
+	uint64_t guard_before = US_TO_MODEM_TICKS(DECT_SCHED_INFLIGHT_LAUNCH_BEFORE_US +
+		(late_payload ? DECT_SCHED_INFLIGHT_LAUNCH_PREPARE_US : 0U));
+	uint64_t guard_after = US_TO_MODEM_TICKS(DECT_SCHED_INFLIGHT_LAUNCH_AFTER_US);
+	uint64_t defer_until = 0;
+	struct dect_phy_api_scheduler_inflight *it;
+
+	SYS_DLIST_FOR_EACH_CONTAINER(&done_sheduled_list, it, dnode) {
+		if (!it->radio_lbt_tx) {
+			continue;
+		}
+		uint64_t win_start = it->frame_time > guard_before ?
+			it->frame_time - guard_before : 0;
+		uint64_t win_end = it->frame_time + guard_after;
+
+		if (time_now >= win_start && time_now < win_end) {
+			defer_until = MAX(defer_until, win_end);
+		}
+	}
+	if (defer_until <= time_now) {
+		return 0;
+	}
+	uint64_t wait_us = ((defer_until - time_now) * 1000) /
+				   NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ +
+			   DECT_SCHED_INFLIGHT_LAUNCH_MARGIN_US;
+
+	return MIN(wait_us, DECT_SCHED_INFLIGHT_LAUNCH_MAX_WAIT_US);
+}
+
 /* Completes an operation that never got an in-flight record. */
 static void dect_phy_api_scheduler_list_item_op_complete(
 	struct dect_phy_common_op_completed_params *params,
@@ -1133,6 +1225,13 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 	if (scheduler_data.state == SCHEDULER_STATE_SUSPENDED) {
 		/* Don't schedule to modem when suspended. Complete immediately. */
 		err = -EAGAIN; /* We use this error value for this purpose */
+	} else if (DECT_PHY_API_SCHEDULER_PRIORITY_IS_TX(list_item->priority) &&
+		   list_item->sched_config.security_epoch &&
+		   dect_phy_mac_security_epoch_get(
+			   list_item->sched_config.address_info.receiver_long_rd_id) !=
+			   list_item->sched_config.security_epoch) {
+		/* Drop pre-encrypted TX from a previous security epoch before modem submission. */
+		err = -ESTALE;
 	} else {
 		{
 			struct dect_phy_api_scheduler_list_item_config *conf =
@@ -1224,6 +1323,8 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 				.cb_radio_retire = conf->cb_radio_retire,
 				.phy_op_handle = list_item->phy_op_handle,
 				.scheduler_generation = conf->scheduler_generation,
+				.receiver_long_rd_id = conf->address_info.receiver_long_rd_id,
+				.security_epoch = conf->security_epoch,
 			};
 			if (DECT_PHY_API_SCHEDULER_PRIORITY_IS_TX(list_item->priority)) {
 				if (conf->tx.combined_tx_rx_use) {
@@ -1251,6 +1352,9 @@ dect_phy_api_scheduler_core_mdm_phy_op(struct dect_phy_api_scheduler_list_item *
 				return -EBUSY;
 			}
 			record->radio_submit_time = dect_app_modem_time_now();
+			record->radio_lbt_tx =
+				DECT_PHY_API_SCHEDULER_PRIORITY_IS_TX(list_item->priority) &&
+				conf->tx.phy_lbt_period > 0;
 			if (conf->cb_radio_prepare) {
 				err = conf->cb_radio_prepare(conf->radio_reservation,
 					list_item->phy_op_handle, admission_start, duration,
@@ -1766,6 +1870,22 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 				goto exit;
 			}
 
+			if (time_to_frame >
+			    MS_TO_MODEM_TICKS(DECT_SCHED_INFLIGHT_LAUNCH_URGENT_MS)) {
+				bool late_payload =
+					DECT_PHY_API_SCHEDULER_PRIORITY_IS_TX(iterator->priority) &&
+					iterator->sched_config.tx.cb_payload_prepare != NULL;
+				uint32_t launch_wait_us =
+					dect_phy_api_scheduler_inflight_launch_wait_us(
+						dect_app_modem_time_now(), late_payload);
+
+				if (launch_wait_us) {
+					k_timer_start(&scheduler_timer, K_USEC(launch_wait_us),
+						      K_NO_WAIT);
+					goto exit;
+				}
+			}
+
 			const uint64_t op_start_offset =
 				iterator->sched_config.subslot_used
 					? (iterator->sched_config.start_subslot *
@@ -1799,8 +1919,9 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 					NRF_MODEM_DECT_PHY_TEMP_NOT_MEASURED;
 				if (ret != 0) {
 					sched_op_completed_params.status =
-						ret == -ENODATA ? DECT_SCHEDULER_OP_SKIPPED :
-								 DECT_SCHEDULER_OP_TO_MODEM_ERROR;
+						(ret == -ENODATA || ret == -ESTALE)
+							? DECT_SCHEDULER_OP_SKIPPED
+							: DECT_SCHEDULER_OP_TO_MODEM_ERROR;
 				}
 				iterator->sched_config.cb_op_to_mdm(
 					&sched_op_completed_params,
@@ -1865,7 +1986,7 @@ static void dect_phy_api_scheduler_core_tick_th_schedule_next_frame(void)
 				sched_op_completed_params.temperature =
 					NRF_MODEM_DECT_PHY_TEMP_NOT_MEASURED;
 
-				if (ret == -ENODATA) {
+				if (ret == -ENODATA || ret == -ESTALE) {
 					sched_op_completed_params.status =
 						DECT_SCHEDULER_OP_SKIPPED;
 				} else if (ret != -EAGAIN) {
@@ -1999,6 +2120,10 @@ static void dect_phy_api_scheduler_th_handler(void)
 		case DECT_PHY_API_EVENT_SCHEDULER_OP_RESUME: {
 			scheduler_data.state = SCHEDULER_STATE_NORMAL;
 			dect_phy_api_scheduler_resumed_evt_send();
+			break;
+		}
+		case DECT_PHY_API_EVENT_SCHEDULER_TX_CANCEL_STALE: {
+			dect_phy_api_scheduler_stale_tx_cancel(event.receiver_long_rd_id);
 			break;
 		}
 		default:

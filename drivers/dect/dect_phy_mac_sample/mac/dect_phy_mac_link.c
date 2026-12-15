@@ -30,6 +30,8 @@
 #define LINK_ACK_UP_THRESHOLD	5
 #define LINK_ACK_UP_EXTRA	3
 #define LINK_NACK_DOWN_THRESHOLD 2
+/* Hold off RX-SNR MCS climb after a HARQ NACK so HARQ adaptation stays in control */
+#define LINK_RX_UP_HOLDOFF_MS	5000
 
 /* Lowest SNR (dB) of the received packets for MCS n. Starting values; calibrate on target. */
 static const int8_t link_mcs_min_snr_db[LINK_MCS_MAX + 1] = {INT8_MIN, 6, 10, 14, 20};
@@ -39,11 +41,13 @@ struct link_peer {
 	int32_t path_loss_q; /* Peer TX power minus RSSI */
 	uint32_t rx_ms;
 	uint32_t power_ms;
+	uint32_t nack_ms;
 	int16_t snr_x4;
 	int8_t tx_dbm;
 	uint8_t mcs;
 	uint8_t ack_streak;
 	uint8_t nack_streak;
+	uint8_t rx_up_streak;
 	uint8_t in_use: 1;
 	uint8_t path_loss_valid: 1;
 	uint8_t snr_valid: 1;
@@ -237,6 +241,25 @@ void dect_phy_mac_link_rx(uint32_t long_rd_id, int8_t peer_tx_dbm, int16_t rssi_
 			mcs_changed = true;
 			peer->mcs = ceiling;
 			peer->mcs_valid = 1;
+			peer->rx_up_streak = 0;
+		} else if (peer->mcs < ceiling &&
+			   (!peer->dropped_recently ||
+			    link_age_ms(now_ms, peer->nack_ms) >= LINK_RX_UP_HOLDOFF_MS)) {
+			/* Recover MCS on sustained high-SNR RX when HARQ is idle (e.g. SA burst) */
+			uint8_t need = LINK_ACK_UP_THRESHOLD +
+				       (peer->dropped_recently ? LINK_ACK_UP_EXTRA : 0);
+
+			if (peer->rx_up_streak < UINT8_MAX) {
+				peer->rx_up_streak++;
+			}
+			if (peer->rx_up_streak >= need) {
+				peer->mcs++;
+				peer->rx_up_streak = 0;
+				peer->dropped_recently = 0;
+				mcs_changed = true;
+			}
+		} else {
+			peer->rx_up_streak = 0;
 		}
 	}
 	peer->rx_ms = now_ms;
@@ -272,6 +295,7 @@ void dect_phy_mac_link_rx(uint32_t long_rd_id, int8_t peer_tx_dbm, int16_t rssi_
 
 void dect_phy_mac_link_harq_result(uint32_t long_rd_id, bool ack)
 {
+	uint32_t now_ms = k_uptime_get_32();
 	k_spinlock_key_t key = k_spin_lock(&link_lock);
 	struct link_peer *peer = link_peer_get_locked(long_rd_id, false, 0);
 	uint8_t ceiling;
@@ -295,10 +319,13 @@ void dect_phy_mac_link_harq_result(uint32_t long_rd_id, bool ack)
 		if (peer->ack_streak >= need && peer->mcs < ceiling) {
 			peer->mcs++;
 			peer->ack_streak = 0;
+			peer->rx_up_streak = 0;
 			peer->dropped_recently = 0;
 		}
 	} else {
 		peer->ack_streak = 0;
+		peer->rx_up_streak = 0;
+		peer->nack_ms = now_ms;
 		if (peer->nack_streak < UINT8_MAX) {
 			peer->nack_streak++;
 		}

@@ -422,16 +422,18 @@ uint16_t dect_common_utils_channel_count_on_band(uint16_t band_nbr, bool use_har
 int dect_common_utils_channel_guards_add(uint16_t band_nbr, const uint16_t *centres,
 					 int centre_count, uint16_t *list, int count, int max)
 {
-	if (band_nbr != 1) {
-		return count;
-	}
+	/* ETSI TS 103 636-2 V1.3.1, Table 5.4.2-1: carrier numbers step by 0.864 MHz
+	 * (half of a 1.728 MHz beta=1 carrier), so +/- 1 overlaps half the occupied
+	 * carrier and +/- 2 is the immediately adjacent carrier. On band #1 with odd-only
+	 * channels (EN 301 406-2 V3.0.1, clause 4.3.2.3), +/- 1 are unsupported and skipped.
+	 */
 	for (int i = 0; i < centre_count; i++) {
-		for (int side = -1; side <= 1; side += 2) {
-			int channel = (int)centres[i] +
-				      side * DECT_COMMON_UTILS_CHANNEL_GUARD_STEP;
+		for (int offset = -DECT_COMMON_UTILS_CHANNEL_GUARD_STEP;
+		     offset <= DECT_COMMON_UTILS_CHANNEL_GUARD_STEP; offset++) {
+			int channel = (int)centres[i] + offset;
 			bool listed = false;
 
-			if (channel <= 0 || channel > UINT16_MAX ||
+			if (!offset || channel <= 0 || channel > UINT16_MAX ||
 			    !dect_common_utils_channel_is_supported(band_nbr, channel, true)) {
 				continue;
 			}

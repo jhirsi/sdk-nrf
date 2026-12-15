@@ -872,25 +872,6 @@ static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_p
 	sys_dlist_init(&sdu_list);
 	sys_dlist_append(&sdu_list, &beacon_sdu_list_item->dnode);
 
-	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN) &&
-	    !dect_phy_mac_security_enabled()) {
-		/* TS 103 636-4 V2.2.1, clause 5.8.2: a beacon without MAC security carries the
-		 * Beacon Nonce in an Access Token IE after the Cluster Beacon message.
-		 */
-		uint32_t nonce;
-		int nonce_err = dect_phy_mac_cluster_beacon_nonce_next(&nonce);
-
-		if (nonce_err) {
-			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
-			return nonce_err;
-		}
-		nonce_err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
-		if (nonce_err) {
-			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
-			return nonce_err;
-		}
-	}
-
 	/* RACH IE encoding */
 	dect_phy_mac_sdu_t *rach_sdu_list_item = dect_phy_mac_sdu_alloc(0);
 
@@ -987,9 +968,10 @@ static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_p
 		sys_dlist_append(&sdu_list, &paging_sdu_list_item->dnode);
 	}
 
-	/* ETSI TS 103 636-4 V2.2.1, clause 5.6, sets no order among IEs. The Source Routing IE
-	 * goes last so that a receiver that stops decoding at an IE type it does not know still
-	 * gets the paging IEs.
+	/* ETSI TS 103 636-4 V2.2.1, clause 5.6, sets no order among IEs. Release 2 IEs
+	 * (Source Routing IE and Access Token IE) go last so that a Release 1 receiver that
+	 * stops decoding at an IE type it does not know still gets the RACH, route, and paging
+	 * IEs.
 	 */
 	dect_phy_mac_source_routing_t source_routing;
 	bool source_routing_present = dect_phy_mac_ssr_info_get(&source_routing);
@@ -1009,6 +991,25 @@ static int dect_phy_mac_cluster_beacon_encode(struct dect_phy_mac_beacon_start_p
 		sdu->message_type = DECT_PHY_MAC_MESSAGE_SOURCE_ROUTING;
 		sdu->message.source_routing = source_routing;
 		sys_dlist_append(&sdu_list, &sdu->dnode);
+	}
+
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN) &&
+	    !dect_phy_mac_security_enabled()) {
+		/* TS 103 636-4 V2.2.1, clause 5.8.2: a beacon without MAC security carries the
+		 * Beacon Nonce in an Access Token IE.
+		 */
+		uint32_t nonce;
+		int nonce_err = dect_phy_mac_cluster_beacon_nonce_next(&nonce);
+
+		if (nonce_err) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return nonce_err;
+		}
+		nonce_err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
+		if (nonce_err) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return nonce_err;
+		}
 	}
 
 	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
@@ -1197,23 +1198,6 @@ static int cluster_nw_beacon_encode(const struct dect_phy_mac_beacon_start_param
 	sys_dlist_init(&sdu_list);
 	sys_dlist_append(&sdu_list, &nw_sdu->dnode);
 
-	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN) &&
-	    !dect_phy_mac_security_enabled()) {
-		/* TS 103 636-4 V2.2.1, clause 5.8.2 and Table 6.4.3.19-1: the Beacon Nonce is also
-		 * in the Network Beacon.
-		 */
-		uint32_t nonce;
-		int err = dect_phy_mac_cluster_beacon_nonce_next(&nonce);
-
-		if (!err) {
-			err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
-		}
-		if (err) {
-			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
-			return err;
-		}
-	}
-
 	/* TS 103 636-4 V2.2.1, clause 6.4.2.2: a Network Beacon in Mesh mode includes the Route
 	 * Info IE. Room for it is always reserved, so that the length stays the same when the
 	 * route appears.
@@ -1236,6 +1220,24 @@ static int cluster_nw_beacon_encode(const struct dect_phy_mac_beacon_start_param
 		route_sdu->message_type = DECT_PHY_MAC_MESSAGE_ROUTE_INFO;
 		route_sdu->message.route_info = route;
 		sys_dlist_append(&sdu_list, &route_sdu->dnode);
+	}
+
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN) &&
+	    !dect_phy_mac_security_enabled()) {
+		/* TS 103 636-4 V2.2.1, clauses 5.6, 5.8.2 and Table 6.4.3.19-1: the Beacon Nonce
+		 * is also in the Network Beacon, placed after the Release 1 IEs so a Release 1
+		 * receiver that stops at an unknown IE type still decodes the Route Info IE.
+		 */
+		uint32_t nonce;
+		int err = dect_phy_mac_cluster_beacon_nonce_next(&nonce);
+
+		if (!err) {
+			err = dect_phy_mac_access_token_sdu_append(&sdu_list, nonce);
+		}
+		if (err) {
+			dect_phy_mac_cluster_beacon_sdu_list_free(&sdu_list);
+			return err;
+		}
 	}
 	pdu_ptr = dect_phy_mac_pdu_sdus_encode(pdu_ptr, &sdu_list);
 
@@ -1898,8 +1900,10 @@ static int cluster_follow_items_shift(int64_t shift, uint64_t not_before, bool a
 	if (ret < 0) {
 		return ret;
 	}
-	/* A Network Beacon on the cluster channel is in the frame before the Cluster Beacon */
-	if (beacon_data.nw_scheduled_slots && !beacon_data.nw_channel) {
+	/* Move the Network Beacon with the cluster so both cluster-channel and fixed-channel
+	 * beacons keep their phase relative to the cluster and parent schedules.
+	 */
+	if (beacon_data.nw_scheduled_slots) {
 		ret = dect_phy_api_scheduler_list_item_frame_time_shift_by_phy_op_handle_range(
 			DECT_PHY_MAC_BEACON_NW_TX_HANDLE, DECT_PHY_MAC_BEACON_NW_TX_HANDLE, shift,
 			not_before, apply);
@@ -1913,6 +1917,8 @@ static int cluster_follow_items_shift(int64_t shift, uint64_t not_before, bool a
 static void cluster_relay_follow_worker(struct k_work *work)
 {
 	struct dect_phy_mac_radio_window window;
+	struct dect_phy_mac_radio_window nw_window;
+	bool move_nw;
 	k_spinlock_key_t key;
 	int64_t pending;
 	int64_t step;
@@ -1950,6 +1956,15 @@ static void cluster_relay_follow_worker(struct k_work *work)
 		goto blocked;
 	}
 	window.start += (uint64_t)step;
+	move_nw = beacon_data.nw_scheduled_slots && beacon_data.nw_channel &&
+		  beacon_data.nw_reservation;
+	if (move_nw) {
+		nw_window = beacon_data.nw_window;
+		if (step < 0 && (uint64_t)(-step) > nw_window.start) {
+			goto blocked;
+		}
+		nw_window.start += (uint64_t)step;
+	}
 	not_before = dect_app_modem_time_now() + CLUSTER_FOLLOW_GUARD_TICKS;
 	if (cluster_follow_items_shift(step, not_before, false)) {
 		goto blocked;
@@ -1958,17 +1973,32 @@ static void cluster_relay_follow_worker(struct k_work *work)
 	if (ret) {
 		goto blocked;
 	}
+	if (move_nw) {
+		ret = dect_phy_mac_radio_replan(beacon_data.nw_reservation, &nw_window);
+		if (ret) {
+			window.start -= (uint64_t)step;
+			(void)dect_phy_mac_radio_replan(beacon_data.reservation, &window);
+			goto blocked;
+		}
+	}
 	ret = cluster_follow_items_shift(step, not_before, true);
 	if (ret) {
-		/* Not expected after the check: return the reservation to the item times */
+		/* Not expected after the check: return the reservations to the item times */
+		if (move_nw) {
+			nw_window.start -= (uint64_t)step;
+			(void)dect_phy_mac_radio_replan(beacon_data.nw_reservation, &nw_window);
+		}
 		window.start -= (uint64_t)step;
 		(void)dect_phy_mac_radio_replan(beacon_data.reservation, &window);
 		goto blocked;
 	}
 	beacon_data.reservation_window = window;
+	if (move_nw) {
+		beacon_data.nw_window = nw_window;
+	}
 	key = k_spin_lock(&cluster_direct_lock);
 	beacon_data.first_tx_frame_time += (uint64_t)step;
-	if (beacon_data.nw_scheduled_slots && !beacon_data.nw_channel) {
+	if (beacon_data.nw_scheduled_slots) {
 		beacon_data.nw_first_tx_time += (uint64_t)step;
 	}
 	k_spin_unlock(&cluster_direct_lock, key);
@@ -2998,7 +3028,7 @@ static int cluster_migration_survey_start(uint16_t channel)
 {
 	uint16_t excluded[1 + DECT_PHY_MAC_MAX_PARENTS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1 +
 			  CLUSTER_MIGRATION_FAILED_COUNT +
-			  2 * (DECT_PHY_MAC_MAX_PARENTS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1)];
+			  4 * (DECT_PHY_MAC_MAX_PARENTS + DECT_PHY_MAC_NWB_CHANNELS_MAX + 1)];
 	uint16_t failed[CLUSTER_MIGRATION_FAILED_COUNT];
 	uint16_t band = dect_common_settings_ref_get()->common.band_nbr;
 	bool has_failed = false;
@@ -3728,9 +3758,14 @@ bool dect_phy_mac_cluster_beacon_sa_time_clear(uint64_t start, uint64_t end)
 		/* The cluster has no places of its PTs yet, and its block yields to the window */
 		return true;
 	}
-	/* A slot of margin before and after: the switch between two operations takes less */
-	int64_t first = cluster_floor_div((int64_t)(start - beacon), slot_ticks) - 1;
-	int64_t last = cluster_floor_div((int64_t)(end - beacon) + slot_ticks - 1, slot_ticks) + 1;
+	/* A slot of margin before and after: the switch between two operations takes less.
+	 * A fraction under an eighth of a slot is clock drift of the devices, matching
+	 * dect_phy_mac_sa_map_busy_foreign().
+	 */
+	int64_t first = cluster_floor_div((int64_t)(start - beacon) + slot_ticks / 8,
+					  slot_ticks) - 1;
+	int64_t last = cluster_floor_div((int64_t)(end - beacon) - slot_ticks / 8 +
+					 slot_ticks - 1, slot_ticks) + 1;
 
 	if (last - first > DECT_PHY_MAC_SA_FRAME_SLOTS * 4) {
 		return false;
@@ -4054,9 +4089,11 @@ void dect_phy_mac_cluster_beacon_sa_allocate(void)
 		if (!entry) {
 			break;
 		}
-		(void)dect_phy_mac_sa_table_relay_set(entry->long_rd_id,
-						      dect_phy_mac_ft_assoc_peer_relay_capable(
-							      entry->long_rd_id));
+		if (dect_phy_mac_ft_assoc_pt_is_associated(entry->long_rd_id)) {
+			(void)dect_phy_mac_sa_table_relay_set(
+				entry->long_rd_id,
+				dect_phy_mac_ft_assoc_peer_relay_capable(entry->long_rd_id));
+		}
 	}
 	(void)dect_phy_mac_sa_table_reserve_allocated(map, 0);
 	for (uint8_t i = 0; i < DECT_PHY_MAC_SA_MAX_DEVICES; i++) {
@@ -6436,6 +6473,7 @@ static int cluster_sa_dl_pdu_send(uint32_t pt_long_rd_id, const struct dect_phy_
 	conf->address_info.network_id = current_settings->common.network_id;
 	conf->address_info.transmitter_long_rd_id = current_settings->common.transmitter_id;
 	conf->address_info.receiver_long_rd_id = pt_long_rd_id;
+	conf->security_epoch = tx_info.security_epoch;
 	conf->cb_op_completed = NULL;
 	conf->channel = beacon_data.start_params.beacon_channel;
 	conf->frame_time = start;
@@ -7047,9 +7085,18 @@ static void dect_phy_mac_cluster_beacon_harq_prepare_worker(struct k_work *work_
 			if (!dect_phy_mac_cluster_beacon_harq_data_prepare(pt_long_rd_ids[i])) {
 				break;
 			}
+			if (dect_phy_mac_security_enabled()) {
+				/* Yield cooperative work queue after software AES so the
+				 * scheduler and modem RX threads run between prepared PDUs.
+				 */
+				k_yield();
+			}
 		}
 		dect_phy_mac_cluster_beacon_harq_padding_refresh(pt_long_rd_ids[i], pt_long_rd_ids,
 								 pt_count);
+		if (dect_phy_mac_security_enabled()) {
+			k_yield();
+		}
 	}
 }
 
@@ -7065,6 +7112,9 @@ void dect_phy_mac_cluster_beacon_harq_try_prepare_pt(uint32_t pt_long_rd_id)
 	for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
 		if (!dect_phy_mac_cluster_beacon_harq_data_prepare(pt_long_rd_id)) {
 			break;
+		}
+		if (dect_phy_mac_security_enabled()) {
+			k_yield();
 		}
 	}
 	if (dect_phy_mac_security_enabled()) {

@@ -17,6 +17,11 @@
 #define DECT_PHY_MAC_SEC_MIC_SIZE 5
 #define DECT_PHY_MAC_SEC_INFO_SIZE 5
 #define DECT_PHY_MAC_SEC_REPLAY_WINDOW 64
+/* Maximum forward HPC jump accepted on a non-resynchronizing PDU (4096 sequence wraps = 16M
+ * lost PDUs). Rejects stale ONE_TIME_HPC PDUs from a previous random HPC epoch without blocking
+ * multi-wrap burst outages.
+ */
+#define DECT_PHY_MAC_SEC_MAX_HPC_ADVANCE 4096U
 
 enum dect_phy_mac_sec_iv_type {
 	DECT_PHY_MAC_SEC_ONE_TIME_HPC,

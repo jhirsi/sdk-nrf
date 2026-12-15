@@ -268,6 +268,7 @@ struct dect_phy_mac_client_association_data {
 	struct dect_phy_mac_liveness liveness;
 	struct k_work_delayable liveness_work;
 	uint8_t ul_period;
+	uint8_t liveness_phase_offset;
 	bool maintenance_keep_alive_pending;
 #endif
 };
@@ -962,6 +963,36 @@ static uint64_t client_harq_radio_available(void)
 	return available;
 }
 
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+/* Return the end of any pending HARQ TX+RX interval overlapping [start, end], or 0 if clear. */
+static uint64_t client_harq_busy_end(uint64_t start, uint64_t end)
+{
+	uint64_t margin = dect_phy_ctrl_modem_latency_min_margin_between_ops_get() +
+			  NRF_MODEM_DECT_LBT_PERIOD_MIN;
+	uint64_t busy_end = 0;
+
+	for (int i = 0; i < ARRAY_SIZE(client_data.associations); i++) {
+		for (int p = 0; p < DECT_PHY_MAC_HARQ_PROCESS_COUNT; p++) {
+			const struct client_harq_process *slot =
+				&client_data.associations[i].harq[p];
+			uint64_t busy_start;
+			uint64_t rx_end;
+
+			if (!client_harq_rx_pending(slot)) {
+				continue;
+			}
+			busy_start = slot->harq_timing.tx_start > margin ?
+				slot->harq_timing.tx_start - margin : 0;
+			rx_end = slot->harq_timing.rx_end + margin;
+			if (start < rx_end && end > busy_start) {
+				busy_end = MAX(busy_end, rx_end);
+			}
+		}
+	}
+	return busy_end;
+}
+#endif
+
 static bool dect_phy_mac_client_harq_tx_busy(uint32_t ft_long_rd_id)
 {
 	struct dect_phy_mac_client_association_data *association_data =
@@ -1326,6 +1357,32 @@ static int dect_phy_mac_client_harq_retx_schedule(uint32_t ft_long_rd_id, uint8_
 		header->transmit_power = dect_common_utils_dbm_to_phy_tx_power(tx_power_dbm);
 	}
 	not_before = client_harq_radio_available();
+	if (association_data->harq[process].harq_timing.tx_observed &&
+	    association_data->harq[process].harq_timing.tx_status ==
+		    NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY) {
+		int32_t beacon_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+			target_nbr->beacon_msg.cluster_beacon_period);
+		const dect_phy_mac_random_access_resource_ie_t *ra = &target_nbr->ra_ie;
+		bool sparse_ra = beacon_ms > 0 &&
+			ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
+			(uint64_t)ra->repetition * DECT_RADIO_FRAME_DURATION_MS >=
+				(uint64_t)beacon_ms;
+
+		if (sparse_ra) {
+			/* Spread concurrent LBT-busy retries across sparse RA periods */
+			uint32_t skip = sys_rand32_get() & 1U;
+
+			if (skip) {
+				uint64_t defer_ms = (uint64_t)beacon_ms +
+						    (uint64_t)beacon_ms / 2U;
+				uint64_t retry_after =
+					association_data->harq[process].harq_timing.tx_start +
+					MS_TO_MODEM_TICKS(defer_ms);
+
+				not_before = MAX(not_before, retry_after);
+			}
+		}
+	}
 	if (association_data->harq[process].harq_feedback_missed &&
 	    CONFIG_DECT_PHY_MAC_SAMPLE_HARQ_RETX_INTERVAL_MS) {
 		/* No feedback: give the parent time to recover before the next attempt */
@@ -1763,12 +1820,122 @@ static void client_liveness_release(struct dect_phy_mac_client_association_data 
 		DECT_PHY_MAC_ASSOCIATION_REL_CAUSE_BAD_RADIO_QUALITY);
 }
 
+/* Stagger maintenance Keep Alives across sparse parent RA periods in SA burst mode using the
+ * parent's shared SFN sequence and this PT's own SA place, so sibling leaves do not collide on
+ * the same sparse RA window.
+ */
+static uint32_t client_liveness_next_wait_ms(
+	const struct dect_phy_mac_client_association_data *association, uint32_t now_ms)
+{
+	uint32_t ul_period_ms = dect_phy_mac_ul_period_ms(association->ul_period);
+	uint32_t base_wait = dect_phy_mac_liveness_keep_alive_wait_ms(
+		&association->liveness, now_ms, ul_period_ms);
+
+	if (base_wait == UINT32_MAX || base_wait == 0 || association->liveness.failing) {
+		return base_wait;
+	}
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	const struct dect_phy_mac_nbr_info_list_item *target = association->target_nbr;
+
+	if (!client_sa_burst_active(association) || !target || !target->time_rcvd_mdm_ticks) {
+		return base_wait;
+	}
+	int32_t beacon_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
+		target->beacon_msg.cluster_beacon_period);
+	const dect_phy_mac_random_access_resource_ie_t *ra = &target->ra_ie;
+
+	if (beacon_ms <= 0 || ul_period_ms < 3U * (uint32_t)beacon_ms) {
+		return base_wait;
+	}
+	bool sparse_ra = ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_SINGLE ||
+		(ra->repeat == DECT_PHY_MAC_RA_REPEAT_TYPE_FRAMES &&
+		 (uint64_t)ra->repetition * DECT_RADIO_FRAME_DURATION_MS >= (uint64_t)beacon_ms);
+
+	if (!sparse_ra) {
+		return base_wait;
+	}
+	uint32_t slots = MIN(7U, (ul_period_ms / (uint32_t)beacon_ms) - 1U);
+	uint32_t lead_ms = slots * (uint32_t)beacon_ms;
+	uint32_t elapsed = now_ms - association->liveness.last_response_ms;
+
+	if (elapsed < ul_period_ms - lead_ms) {
+		return (ul_period_ms - lead_ms) - elapsed;
+	}
+
+	uint32_t step = ((uint32_t)beacon_ms / DECT_RADIO_FRAME_DURATION_MS) & 0xFFU;
+	uint32_t g = step ? step : 256U;
+	uint32_t b = 256U;
+
+	while (b) {
+		uint32_t tmp = g % b;
+
+		g = b;
+		b = tmp;
+	}
+	uint32_t mod = 256U / g;
+	uint32_t step_r = (step / g) % mod;
+	uint32_t inv = 1U;
+
+	for (uint32_t k = 1U; k < mod; k++) {
+		if ((step_r * k) % mod == 1U) {
+			inv = k;
+			break;
+		}
+	}
+	uint32_t sfn_seq = (((uint32_t)target->beacon_msg.system_frame_number / g) * inv) % mod;
+	uint64_t now_ticks = dect_app_modem_time_now();
+	uint64_t period_ticks = MS_TO_MODEM_TICKS((uint64_t)beacon_ms);
+	uint64_t since_ticks = now_ticks >= target->time_rcvd_mdm_ticks ?
+			       now_ticks - target->time_rcvd_mdm_ticks : 0;
+	uint32_t extra_beacons = (uint32_t)(since_ticks / period_ticks);
+	uint32_t in_period_ms =
+		(uint32_t)((since_ticks % period_ticks) / MS_TO_MODEM_TICKS(1U));
+	uint32_t cur_slot = (sfn_seq + extra_beacons) % mod % slots;
+	uint32_t min_pos = UINT32_MAX;
+
+	for (uint8_t p = 0; p < association->sa_count; p++) {
+		uint32_t pos = (uint32_t)association->sa_place[p].first_frame *
+			       DECT_PHY_MAC_SA_FRAME_SLOTS +
+			       association->sa_place[p].start_slot;
+
+		if (pos < min_pos) {
+			min_pos = pos;
+		}
+	}
+	uint32_t phase = ((min_pos == UINT32_MAX ? 0U : min_pos) +
+			  association->liveness_phase_offset) % slots;
+	uint32_t anchor_ms = MIN(300U, (uint32_t)beacon_ms / 3U);
+
+	if (cur_slot == phase) {
+		if (in_period_ms < anchor_ms) {
+			return MIN(anchor_ms - in_period_ms, base_wait);
+		}
+		if (in_period_ms <= anchor_ms + (uint32_t)beacon_ms / 2U) {
+			return 0;
+		}
+		uint32_t next_cycle = ((uint32_t)beacon_ms - in_period_ms) +
+				      (slots - 1U) * (uint32_t)beacon_ms + anchor_ms;
+
+		return MIN(next_cycle, base_wait);
+	}
+	uint32_t delta = (phase + slots - cur_slot) % slots;
+	uint32_t delay_ms = ((uint32_t)beacon_ms - in_period_ms) +
+			    (delta - 1U) * (uint32_t)beacon_ms + anchor_ms;
+
+	return MIN(delay_ms, base_wait);
+#else
+	return base_wait;
+#endif
+}
+
 static void client_liveness_start(struct dect_phy_mac_client_association_data *association)
 {
-	dect_phy_mac_liveness_start(&association->liveness, k_uptime_get_32());
+	uint32_t now_ms = k_uptime_get_32();
+
+	dect_phy_mac_liveness_start(&association->liveness, now_ms);
+	association->liveness_phase_offset = 0;
 	association->maintenance_keep_alive_pending = false;
-	client_liveness_schedule(association,
-				 dect_phy_mac_ul_period_ms(association->ul_period));
+	client_liveness_schedule(association, client_liveness_next_wait_ms(association, now_ms));
 }
 
 static void client_liveness_stop(struct dect_phy_mac_client_association_data *association)
@@ -1828,8 +1995,7 @@ static void client_liveness_worker_locked(struct k_work *work_item)
 		client_liveness_release(association, now_ms);
 		return;
 	}
-	wait_ms = dect_phy_mac_liveness_keep_alive_wait_ms(
-		&association->liveness, now_ms, dect_phy_mac_ul_period_ms(association->ul_period));
+	wait_ms = client_liveness_next_wait_ms(association, now_ms);
 	if (wait_ms == UINT32_MAX) {
 		return;
 	}
@@ -2633,17 +2799,25 @@ static uint64_t client_rach_packed_tx_commit(
 
 /* Scheduling delay for the refill of the RA windows, when it is shorter than the configured one:
  * the refill is planned from the end of an exchange and has to reach the next RA window.
+ * With Mode 1 software AES-128 CTR/CMAC taking ~2 to 4 ms on the 64 MHz Cortex-M33, keep extra
+ * lead so a concurrent RX decryption or FT prepare cannot push a refill past frame_time.
  */
-#define DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US 3500
+#define DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US     3500
+#define DECT_PHY_MAC_CLIENT_REFILL_SEC_SCHEDULING_DELAY_US 8000
 
 static uint64_t client_rach_tx_earliest_start(uint64_t not_before, bool refill)
 {
 	struct dect_phy_settings *current_settings = dect_common_settings_ref_get();
+	uint64_t delay_us = current_settings->scheduler.scheduling_delay_us;
+
+	if (refill) {
+		delay_us = dect_phy_mac_security_enabled()
+			? MAX(delay_us, DECT_PHY_MAC_CLIENT_REFILL_SEC_SCHEDULING_DELAY_US)
+			: MIN(delay_us, DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US);
+	}
 	uint64_t first_possible_tx = dect_app_modem_time_now() +
 		dect_phy_ctrl_modem_latency_for_next_op_get(true) +
-		US_TO_MODEM_TICKS(refill ? MIN(current_settings->scheduler.scheduling_delay_us,
-					       DECT_PHY_MAC_CLIENT_REFILL_SCHEDULING_DELAY_US) :
-					   current_settings->scheduler.scheduling_delay_us);
+		US_TO_MODEM_TICKS(delay_us);
 
 	if (refill) {
 		first_possible_tx += NRF_MODEM_DECT_LBT_PERIOD_MIN;
@@ -2941,6 +3115,17 @@ static uint64_t client_rach_tx_time_select_in(
 		uint64_t candidate = window_start + guard;
 		uint64_t end = window_start + length;
 
+		if (candidate > resources_valid_until ||
+		    duration > resources_valid_until - candidate) {
+			if (!service_probe) {
+				dect_phy_mac_client_parent_beacon_wait(target_nbr);
+			}
+			if (error) {
+				*error = service_probe ? -EBUSY : -EAGAIN;
+			}
+			return 0;
+		}
+
 		/* Refill may chain a second exchange in the same RA window when it still fits. */
 		{
 			uint64_t last_tx = chain_last_tx ? *chain_last_tx
@@ -3040,8 +3225,11 @@ static uint64_t client_rach_tx_time_select_in(
 				}
 				return selected;
 			}
-			backoff = DIV_ROUND_UP(candidate + backoff * unit + duration +
-					       response_room - end, unit);
+			/* ETSI TS 103 636-4 V1.5.1, clauses 5.3.1 and 5.3.3: backoff reached zero
+			 * inside this RA resource, but the remaining room cannot fit the PDU and
+			 * response window, so transmit at the start of the next RA resource.
+			 */
+			backoff = 0;
 		}
 		if (refill_skipped) {
 			(*refill_skipped)++;
@@ -3164,12 +3352,40 @@ static bool client_sa_ra_get(const struct dect_phy_mac_client_association_data *
 /* Extra scheduling lead when Mode 1 is active so software AES-128 CTR/CMAC on a full-size
  * burst PDU finishes before the scheduler dispatches the TX to the modem.
  */
-#define CLIENT_SA_BURST_SEC_LEAD_MS 10
+#define CLIENT_SA_BURST_SEC_LEAD_MS 15
+/* FT RX of a window starts 3 subslots after the window start (opening 2 symbols early); slot 0
+ * adds 3 subslots for modem startup after a downlink RX at the end of the preceding frame; the
+ * uplink ends 3 subslots before the downlink part so TX-to-RX switching meets the 375 us margin.
+ */
+#define CLIENT_SA_BURST_BASE_GUARD_SUBSLOTS        4U
+#define CLIENT_SA_BURST_SLOT0_EXTRA_GUARD_SUBSLOTS 3U
+#define CLIENT_SA_BURST_DL_GAP_SUBSLOTS            3U
+
+static uint64_t client_sa_burst_place_guard_ticks(const struct client_sa_place *place)
+{
+	uint32_t subslots = CLIENT_SA_BURST_BASE_GUARD_SUBSLOTS +
+		(place->start_slot == 0U ? CLIENT_SA_BURST_SLOT0_EXTRA_GUARD_SUBSLOTS : 0U);
+
+	return subslots * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+}
+
+static uint64_t client_sa_burst_place_window_ticks(const struct client_sa_place *place)
+{
+	uint64_t window = place->ul_slots * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+
+	if (place->dl_slots) {
+		uint64_t gap = CLIENT_SA_BURST_DL_GAP_SUBSLOTS *
+			       DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
+
+		window = window > gap ? window - gap : 0;
+	}
+	return window;
+}
 
 /* The TX time of a PDU of duration ticks in the places of the association: the first window of a
  * place where the PDU fits after the previous PDU of the burst. A window starts with the guard
  * of the TX, and the FT receives in it with one continuous RX. Returns 0 and -EAGAIN in error
- * when the time is beyond the horizon.
+ * when the time is beyond the horizon, or -EMSGSIZE if no place can fit the PDU duration.
  */
 static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_data *association,
 					 const struct dect_phy_mac_nbr_info_list_item *target_nbr,
@@ -3180,12 +3396,9 @@ static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_
 	int32_t interval_ms = dect_phy_mac_pdu_cluster_beacon_period_in_ms(
 		target_nbr->beacon_msg.cluster_beacon_period);
 	uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
-	/* The FT RX of a window starts 3 subslots after it (the downlink TX of the frame before
-	 * may be just ended), and the RX opens 2 symbols before the first PDU
-	 */
-	uint64_t base_guard = 4 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	uint64_t beacon = target_nbr->time_rcvd_mdm_ticks;
 	uint64_t best = UINT64_MAX;
+	bool any_place_fits = false;
 	uint64_t earliest;
 	uint64_t cycle;
 
@@ -3208,28 +3421,16 @@ static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_
 		uint64_t period = (uint64_t)place->period_frames * frame;
 		uint64_t slot = DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
 		uint64_t base = beacon + place->first_frame * frame + place->start_slot * slot;
-		/* The uplink part ends with a gap of three subslots, so that the PT can switch from
-		 * TX to the RX of the downlink part (the margin of the modem between two operations
-		 * is 375 us) and the RX of the FT, which ends two subslots early, has the whole PDU
-		 */
-		uint64_t window = place->ul_slots * slot;
-
-		if (place->dl_slots) {
-			window -= 3 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
-		}
+		uint64_t window = client_sa_burst_place_window_ticks(place);
+		uint64_t guard = client_sa_burst_place_guard_ticks(place);
 		uint64_t start = base;
 		uint64_t tx;
 		uint32_t occurrence = 0;
-		/* A place from the first slot of the frame may follow a place of the frame before,
-		 * whose downlink part RX ends at the start of the frame: the TX waits for the
-		 * startup of the modem after it (more than the 375 us between two operations).
-		 */
-		uint64_t guard = base_guard + (place->start_slot == 0U ?
-			3 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS : 0);
 
 		if (place->first_frame >= last_frame || guard + duration > window) {
 			continue;
 		}
+		any_place_fits = true;
 		if (start + window < earliest + duration) {
 			occurrence = DIV_ROUND_UP(earliest + duration - start - window, period);
 			start += occurrence * period;
@@ -3242,6 +3443,27 @@ static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_
 		if (tx + duration > start + window) {
 			continue;
 		}
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+		/* Avoid only the actual [tx_start, rx_end] span of any pending RA HARQ control
+		 * exchange so earlier SA burst UL places are not stalled behind a future RA op.
+		 */
+		uint64_t harq_end = client_harq_busy_end(tx, tx + duration);
+
+		if (harq_end) {
+			tx = MAX(tx, harq_end);
+			if (tx + duration > start + window) {
+				start += period;
+				if (place->first_frame + (start - base) / frame > last_frame) {
+					start = base + cycle;
+				}
+				tx = MAX(start + guard, harq_end);
+			}
+			if (tx + duration > start + window ||
+			    client_harq_busy_end(tx, tx + duration)) {
+				continue;
+			}
+		}
+#endif
 		if (dect_common_settings_mac_device_type_get() == DECT_PHY_MAC_DEVICE_TYPE_PT_FT) {
 			bool clear = dect_phy_mac_cluster_beacon_sa_time_clear(tx, tx + duration);
 
@@ -3253,12 +3475,19 @@ static uint64_t client_sa_burst_time_get(struct dect_phy_mac_client_association_
 				}
 				tx = MAX(start + guard, earliest);
 				if (tx + duration > start + window ||
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+				    client_harq_busy_end(tx, tx + duration) ||
+#endif
 				    !dect_phy_mac_cluster_beacon_sa_time_clear(tx, tx + duration)) {
 					continue;
 				}
 			}
 		}
 		best = MIN(best, tx);
+	}
+	if (!any_place_fits) {
+		*error = -EMSGSIZE;
+		return 0;
 	}
 	if (best == UINT64_MAX || best > dect_app_modem_time_now() +
 				     MS_TO_MODEM_TICKS(CLIENT_SA_BURST_HORIZON_MS)) {
@@ -3563,8 +3792,14 @@ static void dect_phy_mac_client_rach_tx_worker_locked(struct k_work *work_item)
 			sprintf(tmp_str, "{\"data\":\"%s\",\"m_tmp\":\"%d\"}",
 				cmd_params.tx_data_str, mdm_temperature);
 		}
-		memset(cmd_params.tx_data_str, 0, DECT_DATA_MAX_LEN);
-		strncpy(cmd_params.tx_data_str, tmp_str, DECT_DATA_MAX_LEN - 1);
+		if (strlen(tmp_str) >= sizeof(cmd_params.tx_data_str)) {
+			dect_mac_error("Data too long to be encoded into JSON with modem "
+				       "temperature");
+			data->active = false;
+			return;
+		}
+		memset(cmd_params.tx_data_str, 0, sizeof(cmd_params.tx_data_str));
+		memcpy(cmd_params.tx_data_str, tmp_str, strlen(tmp_str) + 1);
 	}
 
 	/* Get fresh nbr info */
@@ -3731,13 +3966,37 @@ static int client_dlc_capacity(const struct dect_phy_mac_nbr_info_list_item *nbr
 	uint64_t tail = 2 * DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	int capacity = -EMSGSIZE;
 
-	if (client_sa_burst_active(dect_phy_mac_client_association_data_get(nbr->long_rd_id))) {
-		/* The PDU is sent in a place, and not in the random access resource: the longest
-		 * PDU is the one the place and the modem allow.
+#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	struct dect_phy_mac_client_association_data *association =
+		dect_phy_mac_client_association_data_get(nbr->long_rd_id);
+
+	if (client_sa_burst_active(association)) {
+		/* The PDU is sent in a place, and not in the random access resource: bound the
+		 * PDU duration to the widest usable uplink place so fragmentation never builds
+		 * a PDU that cannot fit in client_sa_burst_time_get().
 		 */
-		length = UINT32_MAX;
-		maximum = UINT32_MAX;
+		const uint16_t last_frame = client_sa_last_frame(nbr);
+		uint64_t max_pdu = 0;
+
+		for (int i = 0; i < association->sa_count; i++) {
+			const struct client_sa_place *place = &association->sa_place[i];
+			uint64_t window;
+			uint64_t guard;
+
+			if (place->first_frame >= last_frame) {
+				continue;
+			}
+			window = client_sa_burst_place_window_ticks(place);
+			guard = client_sa_burst_place_guard_ticks(place);
+			if (window > guard) {
+				max_pdu = MAX(max_pdu, window - guard);
+			}
+		}
+		length = max_pdu;
+		maximum = max_pdu;
+		tail = 0;
 	}
+#endif
 
 	for (int slots = 1; slots <= 8; slots++) {
 		int bytes = dect_common_utils_slots_in_bytes(slots - 1, mcs);
@@ -4188,14 +4447,16 @@ prepare:
 		goto exit;
 	}
 #if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
-	if (dect_phy_mac_client_harq_tx_busy(association->target_long_rd_id)) {
-		if (client_rach_refill_enabled(association)) {
-			association->rach_refill.busy++;
+	if (!client_sa_burst_active(association)) {
+		if (dect_phy_mac_client_harq_tx_busy(association->target_long_rd_id)) {
+			if (client_rach_refill_enabled(association)) {
+				association->rach_refill.busy++;
+			}
+			goto exit;
 		}
-		goto exit;
-	}
-	if (!dect_phy_mac_client_tx_queue_is_empty(association)) {
-		goto exit;
+		if (!dect_phy_mac_client_tx_queue_is_empty(association)) {
+			goto exit;
+		}
 	}
 #endif
 	int64_t fc_remaining = client_fc_hold_remaining(association);
@@ -4226,17 +4487,26 @@ prepare:
 	if (!client_dlc_has_data(association)) {
 		goto exit;
 	}
-#ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
-	/* Yield cooperative work queue after each secured burst PDU so the higher-priority
-	 * cooperative scheduler and modem RX threads can dispatch and drain without waiting
-	 * behind back-to-back software AES operations.
+	/* Yield cooperative work queue after each secured PDU before building another
+	 * encrypted PDU so the higher-priority cooperative scheduler and modem RX threads
+	 * can dispatch and drain without waiting behind back-to-back software AES operations.
 	 */
-	if (client_sa_burst_active(association) && dect_phy_mac_security_enabled()) {
-		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->dlc_work,
-					    K_NO_WAIT);
-		goto exit;
-	}
+	if (dect_phy_mac_security_enabled()) {
+		bool next_can_send = client_sa_burst_active(association);
+
+#if defined(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ)
+		next_can_send = next_can_send ||
+			(!dect_phy_mac_client_harq_tx_busy(association->target_long_rd_id) &&
+			 dect_phy_mac_client_tx_queue_is_empty(association));
+#else
+		next_can_send = true;
 #endif
+		if (next_can_send) {
+			k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &association->dlc_work,
+						    K_NO_WAIT);
+			goto exit;
+		}
+	}
 	goto prepare;
 failed:
 	if (ret == -EAGAIN || ret == -EBUSY ||
@@ -4548,7 +4818,8 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 		ret = 0;
 		ra_start_mdm_ticks = client_sa_burst_time_get(
 			association_data, target_nbr,
-			(packet_length + 1) * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS, 0, &ret);
+			(packet_length + 1) * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS,
+			0, &ret);
 		if (ra_start_mdm_ticks == 0) {
 			if (ret != -EAGAIN) {
 				dect_mac_error("(%s): Failed to get next RACH TX time: %d",
@@ -4625,6 +4896,7 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 	sched_list_item_conf->address_info.transmitter_long_rd_id =
 		current_settings->common.transmitter_id;
 	sched_list_item_conf->address_info.receiver_long_rd_id = params->target_long_rd_id;
+	sched_list_item_conf->security_epoch = params->security_epoch;
 
 	sched_list_item_conf->cb_op_completed = NULL;
 
@@ -5304,6 +5576,7 @@ static void dect_phy_mac_client_association_data_init(void)
 		k_work_init_delayable(&association_data->liveness_work, client_liveness_worker);
 		dect_phy_mac_liveness_start(&association_data->liveness, 0);
 		association_data->ul_period = dect_common_settings_mac_pt_ul_period_get();
+		association_data->liveness_phase_offset = 0;
 		association_data->maintenance_keep_alive_pending = false;
 #endif
 	}
@@ -7758,6 +8031,13 @@ void dect_phy_mac_client_harq_op_completed(
 				     params->status == NRF_MODEM_DECT_PHY_ERR_RF_START_TIME_LATE)) {
 					association->rach_refill.late++;
 				}
+				if (!slot->harq_timing.tx_observed &&
+				    params->status == NRF_MODEM_DECT_PHY_ERR_LBT_CHANNEL_BUSY) {
+					/* Shift maintenance phase away from colliding siblings */
+					association->liveness_phase_offset =
+						(association->liveness_phase_offset + 1U +
+						 (sys_rand32_get() % 3U)) % 7U;
+				}
 				slot->harq_timing.tx_completed = params->time;
 				slot->harq_timing.tx_status = params->status;
 				slot->harq_timing.tx_observed = true;
@@ -7780,6 +8060,23 @@ bool dect_phy_mac_client_harq_rx_completed(uint32_t phy_op_handle)
 	result = dect_phy_mac_client_harq_rx_completed_locked(phy_op_handle);
 	k_mutex_unlock(&client_lock);
 	return result;
+}
+
+void dect_phy_mac_client_parent_rx_activity(uint16_t parent_short_rd_id)
+{
+	k_mutex_lock(&client_lock, K_FOREVER);
+	for (int i = 0; i < DECT_PHY_MAC_MAX_PARENTS; i++) {
+		struct dect_phy_mac_client_association_data *association =
+			&client_data.associations[i];
+
+		if (association->state == DECT_PHY_MAC_CLIENT_ASSOCIATION_STATE_ASSOCIATED &&
+		    association->target_nbr != NULL &&
+		    association->target_nbr->short_rd_id == parent_short_rd_id) {
+			client_liveness_response(association);
+			break;
+		}
+	}
+	k_mutex_unlock(&client_lock);
 }
 
 void dect_phy_mac_client_harq_tx_op_failed(uint32_t phy_op_handle)

@@ -111,7 +111,14 @@ bool dect_phy_mac_client_harq_tx_ongoing(void);
 
 /* Drop a precomputed RACH exchange plan when the parent beacon time changes. */
 void dect_phy_mac_client_parent_beacon_timing_updated(uint32_t long_rd_id);
+
+/* Authenticated unicast traffic received from the parent refreshes PT liveness. */
+void dect_phy_mac_client_parent_rx_activity(uint16_t parent_short_rd_id);
 #else
+static inline void dect_phy_mac_client_parent_rx_activity(uint16_t parent_short_rd_id)
+{
+	(void)parent_short_rd_id;
+}
 static inline bool dect_phy_mac_client_harq_tx_ongoing(void)
 {
 	return false;

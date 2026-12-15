@@ -408,10 +408,9 @@ static void dect_phy_mac_ctrl_beacon_start_work_handler(struct k_work *work_item
 			centres[centre_count++] = nwb_channel;
 		}
 
-		/* A transmitter next to the channel of a cluster or a Network Beacon leaks into it,
-		 * so the survey leaves out the channel one carrier below and above each of them in
-		 * band #1.
-		 * It takes them only when no other channel is usable.
+		/* A transmitter on an overlapping (+/- 1) or adjacent (+/- 2) carrier leaks into
+		 * the channel of a cluster or a Network Beacon, so the survey leaves those guard
+		 * channels out and takes them only when no other channel is usable.
 		 */
 		data->guard_avoided = false;
 		if (!data->guard_fallback) {

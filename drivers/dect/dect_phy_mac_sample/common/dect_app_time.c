@@ -20,7 +20,9 @@ static struct k_spinlock time_lock;
 /* Current app processor time in modem bb ticks. */
 static uint64_t dect_app_ztime_now_in_mdm_ticks(void)
 {
-	uint64_t time_now_ns = k_ticks_to_ns_floor64(sys_clock_tick_get());
+	/* Sample once: k_ticks_to_ns_floor64() is a macro that evaluates its argument twice. */
+	int64_t ticks = sys_clock_tick_get();
+	uint64_t time_now_ns = k_ticks_to_ns_floor64(ticks);
 
 	return time_now_ns / 1000 * NRF_MODEM_DECT_MODEM_TIME_TICK_RATE_KHZ / 1000;
 }
@@ -29,8 +31,9 @@ static uint64_t dect_app_ztime_now_in_mdm_ticks(void)
 uint64_t dect_app_modem_time_now(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&time_lock);
-	uint64_t time_now = m_last_modem_time_bb +
-		(dect_app_ztime_now_in_mdm_ticks() - m_last_app_time_bb);
+	uint64_t app_now = dect_app_ztime_now_in_mdm_ticks();
+	uint64_t delta = app_now >= m_last_app_time_bb ? app_now - m_last_app_time_bb : 0;
+	uint64_t time_now = m_last_modem_time_bb + delta;
 
 	k_spin_unlock(&time_lock, key);
 	return time_now;

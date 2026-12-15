@@ -115,6 +115,10 @@ struct dect_phy_api_scheduler_list_item_config {
 	dect_phy_api_scheduler_op_completed_callback_t cb_op_to_mdm;
 	/* Preserved in occurrence snapshots for submission and completion callbacks. */
 	uint32_t scheduler_generation;
+	/* Nonzero for pre-encrypted TX items: skipped or cancelled if the peer's security epoch
+	 * advances before transmission.
+	 */
+	uint32_t security_epoch;
 
 	/* The item is in a scheduled access place of the parent of this device. The admission of
 	 * its airtime then overlaps a reservation that yields to places (the own cluster of a
@@ -219,6 +223,7 @@ void dect_phy_api_scheduler_list_item_remove_dealloc_by_phy_op_handle_range(uint
 									    uint32_t range_end);
 
 void dect_phy_api_scheduler_th_list_item_remove_dealloc_by_phy_op_handle(uint32_t handle);
+void dect_phy_api_scheduler_th_stale_tx_cancel(uint32_t receiver_long_rd_id);
 
 void dect_phy_api_scheduler_list_item_pdu_payload_update_by_phy_handle(
 	uint32_t handle, uint8_t *new_encoded_payload_pdu, uint16_t size);

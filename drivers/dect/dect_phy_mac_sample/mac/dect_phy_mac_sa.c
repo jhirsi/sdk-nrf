@@ -679,6 +679,8 @@ static bool place_cap_fit(struct dect_phy_mac_sa_place *place, uint16_t cycle_fr
 			  uint32_t *rem_total, uint32_t *rem_ul, uint32_t *rem_dl)
 {
 	uint32_t occ;
+	uint8_t total_avail;
+	uint8_t ul_avail;
 	uint8_t ul;
 	uint8_t dl;
 	uint8_t min_ul;
@@ -698,8 +700,11 @@ static bool place_cap_fit(struct dect_phy_mac_sa_place *place, uint16_t cycle_fr
 	 * 1-slot uplink PDU; skip smaller leftovers so they do not waste places or DL budget.
 	 */
 	min_ul = sa_burst ? (place->alloc.ul_start_slot == 0U ? 6U : 5U) : 1U;
-	ul = MIN(place->service.ul_slots, (uint8_t)MIN(*rem_ul / occ, (uint32_t)UINT8_MAX));
+	total_avail = place->service.ul_slots + place->service.dl_slots;
 	dl = MIN(place->service.dl_slots, (uint8_t)MIN(*rem_dl / occ, (uint32_t)UINT8_MAX));
+	/* Reclaim DL-capped slots back into UL inside the same pattern width. */
+	ul_avail = dl < place->service.dl_slots ? total_avail - dl : place->service.ul_slots;
+	ul = MIN(ul_avail, (uint8_t)MIN(*rem_ul / occ, (uint32_t)UINT8_MAX));
 	max_tot = (uint8_t)MIN(*rem_total / occ, (uint32_t)UINT8_MAX);
 	if (ul < min_ul || !dl || max_tot < min_ul + 1U) {
 		return false;
@@ -725,6 +730,268 @@ static bool place_cap_fit(struct dect_phy_mac_sa_place *place, uint16_t cycle_fr
 	return true;
 }
 
+/* Maximum expanded sub-patterns across automatic burst PTs (matches CLUSTER_SA_RX_MAX). */
+#define SA_BURST_SPLIT_MAX 18U
+/* Target period ceiling when time-splitting frequent patterns among multiple burst PTs. */
+#define SA_BURST_SPLIT_PERIOD_MAX 20U
+
+/* Splits frequent patterns in time and partitions any upstream cap equally per PT so multiple
+ * non-relay burst PTs (for example sibling leaves behind a relay) receive balanced UL and DL
+ * capacity instead of letting one frequent pattern monopolize the DL cap or UL share.
+ */
+static bool share_apply_burst_equal(const struct dect_phy_mac_sa_share *share,
+				    const struct dect_phy_mac_sa_cap *cap, uint8_t pts,
+				    uint32_t rem_total, uint32_t rem_ul, uint32_t rem_dl,
+				    struct dect_phy_mac_sa_place
+					    pt_places[DECT_PHY_MAC_SA_MAX_DEVICES]
+						     [DECT_PHY_MAC_SA_MAX_PLACES],
+				    uint8_t pt_count[DECT_PHY_MAC_SA_MAX_DEVICES])
+{
+	struct dect_phy_mac_sa_pattern subs[SA_BURST_SPLIT_MAX];
+	bool sub_used[SA_BURST_SPLIT_MAX] = {0};
+	uint32_t pt_rem_tot[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t pt_rem_ul[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t pt_rem_dl[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t load_ul[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t load_dl[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t load_tot[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	uint32_t glob_rem_tot = rem_total;
+	uint32_t glob_rem_ul = rem_ul;
+	uint32_t glob_rem_dl = rem_dl;
+	uint8_t limit = MIN((uint8_t)(pts * DECT_PHY_MAC_SA_MAX_PLACES), SA_BURST_SPLIT_MAX);
+	uint8_t sub_count = 0;
+
+	if (!share->cycle_frames || pts < 2U) {
+		return false;
+	}
+	for (uint8_t i = 0; i < share->count && sub_count < limit; i++) {
+		uint8_t min_ul = share->pattern[i].start_slot == 0U ? 6U : 5U;
+
+		if (share->pattern[i].slots >= min_ul + 1U) {
+			subs[sub_count++] = share->pattern[i];
+		}
+	}
+
+	while (true) {
+		int best = -1;
+		uint32_t best_slots = 0;
+		uint16_t best_factor = 0;
+
+		for (uint8_t i = 0; i < sub_count; i++) {
+			uint16_t occ = subs[i].period_frames ?
+				share->cycle_frames / subs[i].period_frames : 0;
+			uint16_t factor = 0;
+
+			for (uint16_t d = 2U; d <= occ; d++) {
+				if (occ % d == 0U &&
+				    (uint32_t)subs[i].period_frames * d <=
+					    SA_BURST_SPLIT_PERIOD_MAX) {
+					factor = d;
+					break;
+				}
+			}
+			if (!factor || sub_count - 1U + factor > limit) {
+				continue;
+			}
+			uint32_t sz = (uint32_t)subs[i].slots * occ;
+
+			if (sz > best_slots) {
+				best_slots = sz;
+				best = i;
+				best_factor = factor;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		struct dect_phy_mac_sa_pattern orig = subs[best];
+
+		for (uint8_t i = (uint8_t)best; i + 1U < sub_count; i++) {
+			subs[i] = subs[i + 1U];
+		}
+		sub_count--;
+		for (uint16_t m = 0; m < best_factor; m++) {
+			subs[sub_count++] = (struct dect_phy_mac_sa_pattern){
+				.period_frames = orig.period_frames * best_factor,
+				.first_frame = orig.first_frame + m * orig.period_frames,
+				.start_slot = orig.start_slot,
+				.slots = orig.slots,
+			};
+		}
+	}
+
+	if (sub_count < pts) {
+		return false;
+	}
+
+	/* Sort sub-patterns descending by cycle slots, then slot width, then first frame */
+	for (uint8_t i = 1; i < sub_count; i++) {
+		struct dect_phy_mac_sa_pattern key = subs[i];
+		uint32_t key_sz = (uint32_t)key.slots * (share->cycle_frames / key.period_frames);
+		int j = (int)i - 1;
+
+		while (j >= 0) {
+			uint32_t cur_sz = (uint32_t)subs[j].slots *
+					  (share->cycle_frames / subs[j].period_frames);
+			bool swap = cur_sz < key_sz ||
+				    (cur_sz == key_sz && subs[j].slots < key.slots) ||
+				    (cur_sz == key_sz && subs[j].slots == key.slots &&
+				     subs[j].first_frame > key.first_frame);
+
+			if (!swap) {
+				break;
+			}
+			subs[j + 1] = subs[j];
+			j--;
+		}
+		subs[j + 1] = key;
+	}
+
+	for (uint8_t t = 0; t < pts; t++) {
+		pt_count[t] = 0;
+		if (cap->active) {
+			pt_rem_tot[t] = rem_total / pts + (t < rem_total % pts ? 1U : 0U);
+			pt_rem_ul[t] = rem_ul / pts + (t < rem_ul % pts ? 1U : 0U);
+			pt_rem_dl[t] = rem_dl / pts + (t < rem_dl % pts ? 1U : 0U);
+		}
+	}
+
+	for (uint8_t i = 0; i < sub_count; i++) {
+		uint32_t occ = share->cycle_frames / subs[i].period_frames;
+		uint8_t min_ul = subs[i].start_slot == 0U ? 6U : 5U;
+		uint32_t rem_occ_all = 0;
+		uint32_t rem_occ_pt;
+		bool tried[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+
+		for (uint8_t k = i + 1U; k < sub_count; k++) {
+			rem_occ_all += share->cycle_frames / subs[k].period_frames;
+		}
+		rem_occ_pt = (rem_occ_all + pts - 1U) / pts;
+
+		for (uint8_t attempt = 0; attempt < pts; attempt++) {
+			uint8_t pick = DECT_PHY_MAC_SA_NO_OWNER;
+
+			for (uint8_t t = 0; t < pts; t++) {
+				if (tried[t] || pt_count[t] >= DECT_PHY_MAC_SA_MAX_PLACES) {
+					continue;
+				}
+				if (pick == DECT_PHY_MAC_SA_NO_OWNER ||
+				    load_ul[t] < load_ul[pick] ||
+				    (load_ul[t] == load_ul[pick] && load_tot[t] < load_tot[pick]) ||
+				    (load_ul[t] == load_ul[pick] &&
+				     load_tot[t] == load_tot[pick] &&
+				     pt_count[t] < pt_count[pick])) {
+					pick = t;
+				}
+			}
+			if (pick == DECT_PHY_MAC_SA_NO_OWNER) {
+				break;
+			}
+			tried[pick] = true;
+
+			struct dect_phy_mac_sa_place cand;
+
+			place_make(&cand, &subs[i], subs[i].start_slot, subs[i].slots);
+			if (cap->active) {
+				uint32_t sub_tot = (uint32_t)subs[i].slots * occ;
+				uint32_t rem_after = pt_rem_tot[pick] > sub_tot ?
+						     pt_rem_tot[pick] - sub_tot : 0U;
+				uint32_t fit_rem_occ = MIN(rem_occ_pt, rem_after / (min_ul + 1U));
+				uint32_t dl_budget = pt_rem_dl[pick] > fit_rem_occ ?
+						     pt_rem_dl[pick] - fit_rem_occ :
+						     pt_rem_dl[pick];
+				uint32_t try_tot = pt_rem_tot[pick];
+				uint32_t try_ul = pt_rem_ul[pick];
+				uint32_t try_dl = dl_budget >= occ ? dl_budget : pt_rem_dl[pick];
+				uint32_t prev_dl = try_dl;
+
+				if (!place_cap_fit(&cand, share->cycle_frames, &try_tot, &try_ul,
+						   &try_dl)) {
+					continue;
+				}
+				pt_rem_tot[pick] = try_tot;
+				pt_rem_ul[pick] = try_ul;
+				pt_rem_dl[pick] -= prev_dl - try_dl;
+				glob_rem_tot -= (uint32_t)(cand.service.ul_slots +
+							   cand.service.dl_slots) * occ;
+				glob_rem_ul -= (uint32_t)cand.service.ul_slots * occ;
+				glob_rem_dl -= (uint32_t)cand.service.dl_slots * occ;
+			} else if (cand.service.ul_slots < min_ul) {
+				continue;
+			}
+
+			sub_used[i] = true;
+			pt_places[pick][pt_count[pick]++] = cand;
+			load_ul[pick] += (uint32_t)cand.service.ul_slots * occ;
+			load_dl[pick] += (uint32_t)cand.service.dl_slots * occ;
+			load_tot[pick] += (uint32_t)(cand.service.ul_slots +
+						     cand.service.dl_slots) * occ;
+			break;
+		}
+	}
+
+	/* Pass 2: assign any remaining sub-patterns against unused global cap, prioritizing the
+	 * PT with the lowest DL load so rounding at per-PT UL boundaries does not starve a leaf
+	 * of an equal DL place count.
+	 */
+	if (cap->active) {
+		for (uint8_t i = 0; i < sub_count; i++) {
+			if (sub_used[i]) {
+				continue;
+			}
+			uint32_t occ = share->cycle_frames / subs[i].period_frames;
+			bool tried[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+
+			for (uint8_t attempt = 0; attempt < pts; attempt++) {
+				uint8_t pick = DECT_PHY_MAC_SA_NO_OWNER;
+
+				for (uint8_t t = 0; t < pts; t++) {
+					if (tried[t] ||
+					    pt_count[t] >= DECT_PHY_MAC_SA_MAX_PLACES) {
+						continue;
+					}
+					if (pick == DECT_PHY_MAC_SA_NO_OWNER ||
+					    load_dl[t] < load_dl[pick] ||
+					    (load_dl[t] == load_dl[pick] &&
+					     load_ul[t] < load_ul[pick]) ||
+					    (load_dl[t] == load_dl[pick] &&
+					     load_ul[t] == load_ul[pick] &&
+					     load_tot[t] < load_tot[pick])) {
+						pick = t;
+					}
+				}
+				if (pick == DECT_PHY_MAC_SA_NO_OWNER) {
+					break;
+				}
+				tried[pick] = true;
+
+				struct dect_phy_mac_sa_place cand;
+				uint32_t try_tot = glob_rem_tot;
+				uint32_t try_ul = glob_rem_ul;
+				uint32_t try_dl = glob_rem_dl;
+
+				place_make(&cand, &subs[i], subs[i].start_slot, subs[i].slots);
+				if (!place_cap_fit(&cand, share->cycle_frames, &try_tot, &try_ul,
+						   &try_dl)) {
+					continue;
+				}
+				glob_rem_tot = try_tot;
+				glob_rem_ul = try_ul;
+				glob_rem_dl = try_dl;
+				sub_used[i] = true;
+				pt_places[pick][pt_count[pick]++] = cand;
+				load_ul[pick] += (uint32_t)cand.service.ul_slots * occ;
+				load_dl[pick] += (uint32_t)cand.service.dl_slots * occ;
+				load_tot[pick] += (uint32_t)(cand.service.ul_slots +
+							     cand.service.dl_slots) * occ;
+				break;
+			}
+		}
+	}
+
+	return true;
+}
+
 int dect_phy_mac_sa_table_share_apply(void)
 {
 	const struct dect_phy_mac_sa_share share = share_cache;
@@ -732,6 +999,11 @@ int dect_phy_mac_sa_table_share_apply(void)
 	/* Whole patterns: the PT of each pattern, when there are not more PTs than patterns */
 	uint8_t owner[DECT_PHY_MAC_SA_MAX_PLACES] = {0};
 	struct dect_phy_mac_sa_place assigned[DECT_PHY_MAC_SA_MAX_PLACES] = {0};
+	struct dect_phy_mac_sa_place
+		burst_places[DECT_PHY_MAC_SA_MAX_DEVICES][DECT_PHY_MAC_SA_MAX_PLACES];
+	uint8_t burst_count[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
+	bool burst_equal = false;
+	bool any_relay = false;
 	uint16_t load[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
 	uint8_t owned[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
 	uint32_t rem_total = cap.total_slots;
@@ -744,6 +1016,9 @@ int dect_phy_mac_sa_table_share_apply(void)
 
 	for (int i = 0; i < ARRAY_SIZE(sa_table); i++) {
 		if (sa_table[i].used && sa_table[i].automatic) {
+			if (sa_table[i].relay) {
+				any_relay = true;
+			}
 			pts++;
 		} else if (cap.active && sa_table[i].used && sa_table[i].allocated &&
 			   share.cycle_frames) {
@@ -761,7 +1036,11 @@ int dect_phy_mac_sa_table_share_apply(void)
 			}
 		}
 	}
-	if (usable && pts <= share.count) {
+	if (usable && sa_burst && pts > 1U && !any_relay) {
+		burst_equal = share_apply_burst_equal(&share, &cap, pts, rem_total, rem_ul,
+						      rem_dl, burst_places, burst_count);
+	}
+	if (usable && !burst_equal && pts <= share.count) {
 		bool relay[DECT_PHY_MAC_SA_MAX_DEVICES] = {0};
 		uint32_t cycle_slots = (uint32_t)share.cycle_frames * DECT_PHY_MAC_SA_FRAME_SLOTS;
 		uint8_t n = 0;
@@ -828,7 +1107,11 @@ int dect_phy_mac_sa_table_share_apply(void)
 		if (!entry->used || !entry->automatic) {
 			continue;
 		}
-		for (uint8_t j = 0; usable && j < share.count; j++) {
+		if (burst_equal) {
+			count = burst_count[index];
+			memcpy(places, burst_places[index], count * sizeof(places[0]));
+		}
+		for (uint8_t j = 0; usable && !burst_equal && j < share.count; j++) {
 			const struct dect_phy_mac_sa_pattern *pattern = &share.pattern[j];
 
 			if (pts <= share.count) {

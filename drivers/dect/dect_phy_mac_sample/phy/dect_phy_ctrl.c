@@ -868,6 +868,10 @@ static void dect_phy_ctrl_msgq_thread_handler(void)
 			break;
 		}
 		dect_phy_mac_mem_free(event.data);
+		/* Let higher-priority cooperative dect_phy_api_scheduler_th dispatch between
+		 * queued modem events (for example back-to-back Mode 1 RX decryptions).
+		 */
+		k_yield();
 	}
 }
 

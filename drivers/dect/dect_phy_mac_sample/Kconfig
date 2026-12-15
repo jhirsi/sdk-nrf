@@ -370,9 +370,9 @@ config DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN
 	default y
 	select CSPRNG_NEEDED
 	help
-	  An FT without MAC security adds the Access Token IE of ETSI TS 103 636-4 V2.2.1,
-	  clause 6.4.3.19, after the Cluster Beacon and Network Beacon messages, as required by
-	  clause 5.8.2.
+	  An FT without MAC security appends the Access Token IE of ETSI TS 103 636-4 V2.2.1,
+	  clause 6.4.3.19, to the Cluster Beacon and Network Beacon PDUs (after Release 1 IEs so
+	  Release 1 peers still decode RACH, route, and paging IEs), as required by clause 5.8.2.
 	  The Beacon Nonce starts from a true random value after a reboot and increases for
 	  every encoded beacon. A PT without keys copies the nonce into its Association
 	  Request, and the FT rejects a request with a nonce that it has not sent recently.
@@ -641,10 +641,11 @@ config DECT_PHY_MAC_SAMPLE_SA_RA_LENGTH_SLOTS
 	default 6
 	range 6 22
 	help
-	  The length of the random access resource that an FT or a relay advertises in the
-	  throughput profile, at most 22 slots. The slots that the random access resource and
-	  the response window of its requests take are not available for scheduled access. The
-	  minimum is what a PT needs for a request of one slot with the response window after it.
+	  The length of the random access resource that an FT advertises in the throughput profile,
+	  at most 22 slots. The slots that the random access resource and the response window of
+	  its requests take are not available for scheduled access. The default of 6 slots (12
+	  subslots) fits 2-slot MCS 0 Mode 1 Keep Alives and keeps the delayed response window
+	  inside SFN 1 (subslot 48) without spilling into SFN 2 SA patterns.
 
 config DECT_PHY_MAC_SAMPLE_SA_RA_REPETITION_FRAMES
 	int "Random access resource repetition of an FT with scheduled access in frames"
@@ -672,6 +673,36 @@ config DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_REPETITION_FRAMES
 	  a 1000 ms beacon period so random access stays sparse for associations and control
 	  exchanges while leaving most of the cycle for scheduled access places (including 2-relay
 	  chains, where a short repetition like 10 blocks downstream relay cluster admission).
+
+config DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_START_SUBSLOT
+	int "Random access start subslot of a relay with scheduled access"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 24
+	range 20 34
+	help
+	  Start subslot in the beacon frame for the random access resource advertised by a relay
+	  (PT-FT) in the throughput profile. Must leave room after the beacon and the child beacon
+	  tracking window (ends around slot 9 plus radio transition margin).
+
+config DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_LENGTH_SLOTS
+	int "Random access resource length of a relay with scheduled access in slots"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 6
+	range 6 12
+	help
+	  Length in slots of the random access resource advertised by a relay (PT-FT) in the
+	  throughput profile. The default of 6 slots (12 subslots) is the smallest window that fits
+	  2-slot MCS 0 Mode 1 Keep Alives and Association Releases while giving 1-slot MCS 1-4
+	  control TXs contention room and minimizing Frame 1 overlap for scheduled access places.
+
+config DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_RESP_WIN_LENGTH
+	int "Random access response window length of a relay with scheduled access in subslots"
+	depends on DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+	default 6
+	range 4 15
+	help
+	  Response window length (minus 1) in subslots advertised in the random access resource of
+	  a relay (PT-FT) in the throughput profile.
 
 config DECT_PHY_MAC_SAMPLE_SA_BURST_DL_SLOTS
 	int "Downlink slots of a scheduled access place in the burst mode"

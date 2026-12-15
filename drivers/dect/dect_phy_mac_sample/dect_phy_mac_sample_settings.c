@@ -183,6 +183,26 @@ static uint32_t period_ms(enum dect_cluster_beacon_period period)
 }
 
 #ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
+#define DECT_SA_RELAY_RA_START_SUBSLOT   CONFIG_DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_START_SUBSLOT
+#define DECT_SA_RELAY_RA_LENGTH_SLOTS    CONFIG_DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_LENGTH_SLOTS
+#define DECT_SA_RELAY_RA_RESP_WIN_LENGTH CONFIG_DECT_PHY_MAC_SAMPLE_SA_RELAY_RA_RESP_WIN_LENGTH
+/* Minimum control TX fit on the relay SA RA window: 2-subslot scheduling guard, 2-slot MCS 0
+ * Mode 1 Keep Alive / Association Release, and 6-subslot response room (4 delay + 2 min window).
+ */
+#define DECT_SA_RELAY_RA_TX_GUARD_SUBSLOTS 2U
+#define DECT_SA_RELAY_RA_MIN_TX_SLOTS      2U
+#define DECT_SA_RELAY_RA_RESP_ROOM_SUBSLOTS 6U
+
+BUILD_ASSERT(DECT_SA_RELAY_RA_LENGTH_SLOTS * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT >=
+	     DECT_SA_RELAY_RA_TX_GUARD_SUBSLOTS +
+		     DECT_SA_RELAY_RA_MIN_TX_SLOTS * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT +
+		     DECT_SA_RELAY_RA_RESP_ROOM_SUBSLOTS,
+	     "Relay SA RA window must fit at least a 2-slot MCS 0 control TX");
+BUILD_ASSERT(DECT_SA_RELAY_RA_START_SUBSLOT +
+		     DECT_SA_RELAY_RA_LENGTH_SLOTS * DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT <=
+	     DECT_RADIO_FRAME_SUBSLOT_COUNT,
+	     "Relay SA RA window must fit within the beacon frame");
+
 /* A random access resource in every frame leaves no slot for scheduled access, so an FT or a relay
  * of a build with scheduled access advertises the resource of the Kconfig options.
  */
@@ -193,6 +213,10 @@ static void profile_sa_rach_apply(struct dect_settings *s)
 	s->rach.max_transmission_length_slots =
 		MIN(s->rach.max_transmission_length_slots, s->rach.length_slots);
 	s->rach.repetition = CONFIG_DECT_PHY_MAC_SAMPLE_SA_RA_REPETITION_FRAMES;
+	/* Scheduled access places carry the data; keep random back-off on the sparse RA window
+	 * so multiple children sharing it for control PDUs do not collide on every occurrence.
+	 */
+	s->rach.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG;
 }
 
 /* The places of a relay for its own PTs are placed in the cycle of its cluster, between the places
@@ -208,16 +232,20 @@ static void profile_sa_relay_rach_apply(struct dect_settings *s)
 	/* The resource is in the beacon frame, after the beacon (see
 	 * dect_phy_mac_cluster_beacon_ra_sfn()). The PT of a child tracks the beacon with a window
 	 * of 15 slots that ends about 9 slots after the start of the frame, and the windows of the
-	 * radio need a transition margin on both sides, so the resource starts in the slot 12. It
-	 * takes 5 slots (the PT needs a TX slot, the guard and the response room), and its response
-	 * window ends before the end of the frame. The PDUs of the resource are the control PDUs of
-	 * the PTs of the relay.
+	 * radio need a transition margin on both sides, so the resource starts at
+	 * DECT_SA_RELAY_RA_START_SUBSLOT (default slot 12 / subslot 24). Its length
+	 * (DECT_SA_RELAY_RA_LENGTH_SLOTS, default 6 slots = 12 subslots) fits a 2-slot MCS 0 Mode 1
+	 * Keep Alive or Association Release (plus the 2-subslot guard and 6-subslot response room)
+	 * while giving 1-slot MCS 1-4 control TXs contention room and minimizing Frame 1 overlap
+	 * for scheduled access places. Random back-off prevents multiple children from colliding on
+	 * the same subslot.
 	 */
-	s->rach.start_subslot = 24;
-	s->rach.length_slots = MIN(s->rach.length_slots, 5);
+	s->rach.start_subslot = DECT_SA_RELAY_RA_START_SUBSLOT;
+	s->rach.length_slots = MIN(s->rach.length_slots, DECT_SA_RELAY_RA_LENGTH_SLOTS);
 	s->rach.max_transmission_length_slots =
 		MIN(s->rach.max_transmission_length_slots, s->rach.length_slots);
-	s->cluster.rach_conf_resp_win_length = 6;
+	s->cluster.rach_conf_resp_win_length = DECT_SA_RELAY_RA_RESP_WIN_LENGTH;
+	s->rach.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG;
 }
 #endif
 
