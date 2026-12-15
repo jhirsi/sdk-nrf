@@ -9,6 +9,7 @@ menuconfig DECT_TETHER_IPV6_LIB
 	depends on NET_IPV6 && NET_L2_DECT && NET_SOCKETS && NET_UDP
 	depends on NET_ROUTE && NET_ROUTING && NET_IPV6_NBR_CACHE
 	select EXPERIMENTAL
+	imply NET_IPV6_ND_NA_ROUTER_FLAG
 	help
 	  Experimental library that turns this device into an IPv6 tethering gateway for a
 	  tethered host on Ethernet (typically a PC). On the Ethernet leg, it sends
@@ -19,6 +20,10 @@ menuconfig DECT_TETHER_IPV6_LIB
 	  the DECT interface toward the parent and /128 routes plus neighbor entries on
 	  Ethernet after DHCPv6 bind. An optional AF_PACKET mDNS forwarder bridges
 	  service discovery between the Ethernet leg and the DECT NR+ leg without IID NAT.
+
+	  Implies NET_IPV6_ND_NA_ROUTER_FLAG, so the Neighbor Advertisements of this router
+	  carry the R flag. Without it, a host such as Windows drops its IPv6 default
+	  route after a Neighbor Unreachability Detection probe is answered with R=0.
 
 if DECT_TETHER_IPV6_LIB
 

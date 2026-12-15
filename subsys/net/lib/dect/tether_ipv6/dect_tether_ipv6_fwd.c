@@ -149,6 +149,10 @@ static int tether_one_addr(struct net_if *eth, const struct net_in6_addr *addr,
 	 * route until the next DHCPv6 Renew. Remove first: net_ipv6_nbr_add()
 	 * keeps existing state on update, so a fresh STATIC entry needs an
 	 * explicit rm beforehand.
+	 *
+	 * A solicited NA for a STATIC entry arms the reachable timer, which then
+	 * hits the "Static entry shall never timeout" assert in Zephyr unless
+	 * net_ipv6_nbr_set_reachable_timer() skips STATIC entries.
 	 */
 	(void)net_ipv6_nbr_rm(eth, (struct net_in6_addr *)addr);
 	nbr = net_ipv6_nbr_add(eth, addr, lla, false, NET_IPV6_NBR_STATE_STATIC);
@@ -208,6 +212,8 @@ void dect_tether_ipv6_fwd_tether_update(struct net_if *eth,
 
 	if (!eth_peer_ll_lookup(eth, cli, client_duid, client_duid_len, &lla)) {
 		LOG_WRN("fwd: no Ethernet link-layer for tether (DUID-LL/LLT or neighbor on fe80)");
+		/* The routes are already removed, so do not leave their neighbors behind. */
+		tether_neighbors_remove_locked(eth);
 		k_mutex_unlock(&tether_mu);
 		return;
 	}
@@ -274,7 +280,18 @@ void dect_tether_ipv6_fwd_parent_assoc_created(struct net_if *dect)
 
 void dect_tether_ipv6_fwd_parent_assoc_released(void)
 {
+	/* Keep the PC's /128 routes and static neighbors on a parent release: a PC
+	 * that keeps its address does not run DHCPv6 again after the parent returns,
+	 * and without the routes downlink traffic for the PC is sent back out the
+	 * DECT interface ("Unassigned IPv6 destination") until the next Renew.
+	 * The DHCPv6 server removes them with dect_tether_ipv6_fwd_teardown() once
+	 * the debounced lease revoke is done, and the next DHCPv6 binding replaces them.
+	 */
 	dect_parent_router_clear();
+}
+
+void dect_tether_ipv6_fwd_teardown(void)
+{
 	k_mutex_lock(&tether_mu, K_FOREVER);
 	tether_teardown_locked(dect_tether_ipv6_host_eth_iface());
 	k_mutex_unlock(&tether_mu);
@@ -295,9 +312,7 @@ int dect_tether_ipv6_fwd_init(void)
 void dect_tether_ipv6_fwd_deinit(void)
 {
 	dect_parent_router_clear();
-	k_mutex_lock(&tether_mu, K_FOREVER);
-	tether_teardown_locked(dect_tether_ipv6_host_eth_iface());
-	k_mutex_unlock(&tether_mu);
+	dect_tether_ipv6_fwd_teardown();
 }
 
 bool dect_tether_ipv6_host_dst_is_leased(const struct net_in6_addr *dst)

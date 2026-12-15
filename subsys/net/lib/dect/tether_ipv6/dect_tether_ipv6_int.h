@@ -95,6 +95,8 @@ int dect_tether_ipv6_fwd_init(void);
 void dect_tether_ipv6_fwd_deinit(void);
 void dect_tether_ipv6_fwd_parent_assoc_created(struct net_if *dect);
 void dect_tether_ipv6_fwd_parent_assoc_released(void);
+/** Removes the Ethernet /128 routes and static neighbors of the tethered host. */
+void dect_tether_ipv6_fwd_teardown(void);
 void dect_tether_ipv6_fwd_tether_update(struct net_if *eth,
 					      const struct sockaddr_in6 *cli,
 					      const uint8_t *client_duid, uint16_t client_duid_len,

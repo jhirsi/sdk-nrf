@@ -690,6 +690,8 @@ static int dhcp_open_bound_socket(struct net_if **eth_out)
 	return fd;
 }
 
+static void dhcp_fwd_restore_from_lease(void);
+
 /* Handles one round of pending lease revokes (uplink lost). */
 static void dhcp_process_pending_revoke(int fd)
 {
@@ -729,6 +731,16 @@ static void dhcp_process_pending_revoke(int fd)
 
 	if (pending_done) {
 		atomic_set(&dhcp_pending_revoke, 0);
+
+		/* The client has been told to drop its addresses, so stop forwarding
+		 * to them. The uplink may have returned meanwhile (uplink_restored()
+		 * runs in another thread and may have installed the routes before this
+		 * teardown), so install them again in that case.
+		 */
+		dect_tether_ipv6_fwd_teardown();
+		if (atomic_get(&dhcp_uplink_present)) {
+			dhcp_fwd_restore_from_lease();
+		}
 	}
 }
 
@@ -1107,10 +1119,11 @@ void dect_tether_ipv6_dhcpv6_srv_uplink_lost(void)
 			K_SECONDS(CONFIG_DECT_TETHER_IPV6_DHCPV6_REVOKE_DEBOUNCE_SEC));
 }
 
-/* Parent release tears down Ethernet /128 routes immediately; uplink restore
- * does not run DHCP. Reinstall forwarding from the cached lease (bound, or
- * unbound after a debounced revoke) so return traffic reaches the tethered
- * host without an Ethernet link flap.
+/* Parent release keeps the Ethernet /128 routes and static neighbors, the
+ * debounced revoke removes them, and uplink restore does not run DHCP. Install
+ * forwarding again from the cached lease (bound, or unbound after a debounced
+ * revoke), so return traffic reaches the tethered host without an Ethernet
+ * link flap.
  */
 static void dhcp_fwd_restore_from_lease(void)
 {
