@@ -760,9 +760,12 @@ static void dect_pt_nd_proxy_na_work_handler(struct k_work *work)
 }
 
 /* Queue solicited NA for a matching PT GUA (ICMP handler or unicast intercept). */
-static bool dect_pt_nd_proxy_ns_schedule(struct net_if *rx, const struct net_in6_addr *tgt,
-				      const struct net_in6_addr *ns_src, const char *via)
+static bool dect_pt_nd_proxy_ns_schedule(struct net_if *rx,
+					 const struct net_in6_addr *tgt,
+					 const uint8_t *ns_src_raw,
+					 const char *via)
 {
+	struct net_in6_addr ns_src;
 	struct net_in6_addr na_dst;
 	int qret;
 
@@ -770,13 +773,14 @@ static bool dect_pt_nd_proxy_ns_schedule(struct net_if *rx, const struct net_in6
 		return false;
 	}
 
+	net_ipv6_addr_copy_raw(ns_src.s6_addr, ns_src_raw);
 	LOG_INF("SINK: solicited NS for PT %s from %s, scheduling ND proxy NA (%s)",
-		net_sprint_ipv6_addr(tgt), net_sprint_ipv6_addr(ns_src), via);
+		net_sprint_ipv6_addr(tgt), net_sprint_ipv6_addr(&ns_src), via);
 
-	if (net_ipv6_is_addr_unspecified(ns_src)) {
+	if (net_ipv6_is_addr_unspecified(&ns_src)) {
 		net_ipv6_addr_create_ll_allnodes_mcast(&na_dst);
 	} else {
-		na_dst = *ns_src;
+		na_dst = ns_src;
 	}
 
 	qret = dect_pt_nd_proxy_na_enqueue(rx, tgt, &na_dst);
@@ -863,9 +867,8 @@ static bool dect_pt_nd_proxy_unicast_ns_npf_test(struct npf_test *test, struct n
 		return false;
 	}
 
-	return dect_pt_nd_proxy_ns_schedule(rx, &tgt,
-					 (const struct net_in6_addr *)&hdr->src,
-					 "unicast intercept");
+	return dect_pt_nd_proxy_ns_schedule(rx, &tgt, hdr->src,
+					    "unicast intercept");
 }
 
 static struct npf_test dect_pt_nd_proxy_unicast_ns_npf_test_inst = {
@@ -930,9 +933,7 @@ static enum net_verdict dect_net_l2_ipv6_pt_nd_proxy_ns_handler(struct net_icmp_
 		return NET_CONTINUE;
 	}
 
-	(void)dect_pt_nd_proxy_ns_schedule(rx, &tgt,
-					(const struct net_in6_addr *)&ip_hdr->ipv6->src,
-					"icmp");
+	(void)dect_pt_nd_proxy_ns_schedule(rx, &tgt, ip_hdr->ipv6->src, "icmp");
 
 	return NET_CONTINUE;
 }
