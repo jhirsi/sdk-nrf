@@ -78,6 +78,38 @@ config DECT_DEFAULT_NW_ID
 	help
 	  Default network ID.
 
+choice DECT_DEFAULT_BAND_CHOICE
+	prompt "Default operating band"
+	default DECT_DEFAULT_BAND_2 if DECT_PHY_MAC_SAMPLE
+	default DECT_DEFAULT_BAND_1
+	help
+	  Default DECT NR+ operating band number (supported bands: 1, 2, 4, 9, 22).
+
+config DECT_DEFAULT_BAND_1
+	bool "Band 1"
+
+config DECT_DEFAULT_BAND_2
+	bool "Band 2"
+
+config DECT_DEFAULT_BAND_4
+	bool "Band 4"
+
+config DECT_DEFAULT_BAND_9
+	bool "Band 9"
+
+config DECT_DEFAULT_BAND_22
+	bool "Band 22"
+
+endchoice
+
+config DECT_DEFAULT_BAND
+	int
+	default 1 if DECT_DEFAULT_BAND_1
+	default 2 if DECT_DEFAULT_BAND_2
+	default 4 if DECT_DEFAULT_BAND_4
+	default 9 if DECT_DEFAULT_BAND_9
+	default 22 if DECT_DEFAULT_BAND_22
+
 choice DECT_DEFAULT_LONG_RD_ID_TYPE
 	prompt "Select default long RD ID type"
 	default DECT_DEFAULT_LONG_RD_ID_TYPE_RANDOM
