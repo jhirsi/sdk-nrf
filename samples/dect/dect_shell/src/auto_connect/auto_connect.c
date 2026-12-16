@@ -402,9 +402,9 @@ int auto_connect_init(void)
 #endif
 	context.connected = false;
 	context.iface = net_if_get_by_index(
-		net_if_get_by_name(CONFIG_DECT_MDM_DEVICE_NAME));
+		net_if_get_by_name(CONFIG_DECT_DEVICE_NAME));
 	if (!context.iface) {
-		printk("Interface %s not found\n", CONFIG_DECT_MDM_DEVICE_NAME);
+		printk("Interface %s not found\n", CONFIG_DECT_DEVICE_NAME);
 	}
 
 	/* Settings init. sett_auto_connect_{enabled,delay_secs} hold the

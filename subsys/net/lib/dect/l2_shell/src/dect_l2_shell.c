@@ -41,12 +41,10 @@
 #include <net/dect/dect_net_l2_mgmt.h>
 #include <net/dect/dect_net_l2_shell_util.h>
 
-#if defined(CONFIG_DECT_PHY_MAC_SAMPLE)
-#define DECT_SHELL_NET_IF_NAME "dect0"
-#elif defined(CONFIG_DECT_MDM)
-#define DECT_SHELL_NET_IF_NAME CONFIG_DECT_MDM_DEVICE_NAME
+#if defined(CONFIG_DECT_DEVICE_NAME)
+#define DECT_SHELL_NET_IF_NAME CONFIG_DECT_DEVICE_NAME
 #else
-#error "DECT L2 shell requires CONFIG_DECT_MDM"
+#error "DECT L2 shell requires CONFIG_DECT_DEVICE_NAME"
 #endif
 
 #define DECT_L2_SHELL_STR_BUFF_SIZE 128

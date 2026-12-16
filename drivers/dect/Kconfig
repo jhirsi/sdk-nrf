@@ -56,6 +56,14 @@ config DECT_PHY_MAC_SAMPLE
 
 endchoice
 
+config DECT_DEVICE_NAME
+	string "DECT NR+ network interface name"
+	default DECT_MDM_DEVICE_NAME if DECT_MDM
+	default "dect0"
+	help
+	  Common DECT NR+ network interface name (dect_mdm and
+	  dect_phy_mac_sample).
+
 config DECT_CLUSTER_MAX_CHILD_ASSOCIATION_COUNT
 	int "Maximum number of associations"
 	default 20
