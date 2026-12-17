@@ -15,6 +15,7 @@ It covers the following topics:
 - `Phase order`_
 - `Target architecture`_
 - `Interoperability with the modem MAC`_
+- `MAC security`_
 - `DLC segmentation`_
 - `Random access contention`_
 - `HARQ`_
@@ -126,7 +127,7 @@ PHY MAC driver (``drivers/dect/dect_phy_mac_sample``):
 - Data: per-peer DLC TX queues, DLC service type 1 with segmentation and reassembly of
   SDUs up to 1536 bytes, and per-peer HARQ with one process, prepared FT responses and
   bounded reply polls (see `DLC segmentation`_ and `HARQ`_).
-- Security: optional Mode 1 AES-128 CTR/CMAC with HARQ.
+- Security: optional Mode 1 AES-128 CTR/CMAC with HARQ (see `MAC security`_).
 - Link adaptation: per-peer TX power and MCS selection. The FT caps data MCS at the
   peer Max MCS (see `Link adaptation`_).
 - Routing: the Release 2 DLC routing header and bitmap, backend and broadcast addressing,
@@ -1743,7 +1744,478 @@ that parent would take as sent by the PT.
 The modem MAC announces Release 1 and sends its Association Request without the Access Token
 IE of the Beacon Nonce procedure (ETSI TS 103 636-4 V2.2.1, clauses 5.8.4 and 5.8.5).
 The sample FT rejects such a request unless ``CONFIG_DECT_PHY_MAC_SAMPLE_ACCEPT_RELEASE1_WITHOUT_NONCE``
-is on.
+is on, see the Beacon Nonce limitations in `MAC security`_.
+
+MAC security
+------------
+
+This section describes Mode 1 for the independent driver. The opt-in
+``CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO`` implements ocrypto primitives,
+IV construction and MIC/encryption helpers. With HARQ enabled, Mode 1 settings
+connect them to live beacons, association, Keep Alive, release and data.
+The first secured integration requires HARQ; non-HARQ security preparation
+remains deferred. The benchmark remains available in either build.
+
+Requirements from the spec
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following points are taken from TS 103 636-4 and match the reference implementation:
+
+- The MAC header type has a 2-bit ``security`` field with these values:
+
+  - 0: not used.
+  - 1: used, without a Security Info IE.
+  - 2: used, with a Security Info IE as the first IE after the MAC common header.
+
+- Security Mode 1 uses AES-128 for integrity and for ciphering.
+  The reference uses ``EIA2`` (AES-CMAC) for integrity and ``EEA2`` (AES-CTR) for ciphering.
+- The Message Integrity Code (MIC) is 5 bytes and is the last field of the MAC PDU (``DECT_MAC_COMMON_MIC_SIZE`` in the reference).
+- The MIC is calculated over the whole MAC PDU before the MIC, including the MAC headers.
+- Ciphering starts after the clear part, which is the MAC header type, the MAC common header, and the Security Info IE when present.
+  The ciphered part includes the MIC.
+- The IV (TS 103 636-4 table 5.9.1.3-1) is 16 bytes, in big-endian byte order:
+
+  - Bytes 0 to 3: transmitter long RD ID.
+  - Bytes 4 to 7: receiver long RD ID.
+  - Bytes 8 to 11: Hyper Packet Counter (HPC).
+  - Bytes 12 to 15: the 12-bit MAC sequence number in the most significant bits, with the rest set to zero.
+    The AES-CTR block counter runs in the lower bits.
+
+- The Security Info IE (TS 103 636-4 clause 6.4.3.1) is 5 bytes and carries these fields:
+
+  - Security mode, where 0 is Mode 1.
+  - Key index.
+  - Security IV type: one-time HPC, resynchronizing HPC, or one-time HPC with HPC request.
+  - A 32-bit HPC.
+
+- The HPC and the 12-bit sequence number together make the IV unique.
+  The HPC is incremented when the sequence number wraps.
+- Each link has one shared bidirectional HPC and separate TX/RX sequence
+  tracking. An authenticated resynchronizing HPC replaces the link HPC for
+  future TX and RX. A one-time HPC applies only to the current PDU; it must
+  not overwrite the shared link counter.
+- Initial locally generated link/beacon HPCs use the cryptographic random
+  generator. Local counter exhaustion fails explicitly rather than wrapping.
+
+The following decisions apply to the first version:
+
+- When security is on, all MAC PDUs are secured, as in the reference:
+
+  - Cluster beacons carry a Security Info IE with a one-time HPC (``dect_mac_lrc_state_cluster_active.c``).
+  - The association request carries a Security Info IE and the association response is secured (``dect_mac_neighbor_control_proc.c``).
+  - Random access PDUs (Keep Alive, data) are secured.
+
+- The on-air format must interoperate with the reference MAC, so its test vectors are mandatory.
+
+Foundation checks against TS 103 636-4 V1.5.1 and the reference:
+
+- Security Info uses two mode bits (Mode 1 is zero), two key-index bits and four
+  IV-type bits, followed by big-endian HPC. IV types 0, 1 and 2 are supported;
+  reserved modes/types are rejected. The codec handles the five-byte payload,
+  not its MAC MUX header.
+- Clause 5.9.1.2 requires AES-CMAC over the complete PDU excluding the MIC,
+  truncated to five octets. NIST SP 800-38B truncation takes the leftmost bits.
+- Reference beacon RX uses receiver long RD ID ``0xffffffff`` in the IV.
+- Reference ciphering bypasses the common header and Security Info IE and
+  encrypts the remaining payload, padding and MIC.
+- The reference layer security tests mock the cipher and MIC. They verify
+  procedure parameters, not cryptographic known answers. The new foundation
+  suite instead uses NIST vectors and an OpenSSL-generated synthetic PDU.
+
+Securing all PDU types is the initial interoperability policy. Actual
+reference-peer exchanges and on-target timing are still required. Raw PDU
+injection is rejected in Mode 1 rather than bypassing that policy.
+
+Mode 1 TODOs (tracked as R2-07 in `Release 2 implementation TODOs`_; the code
+marks each gap with ``TODO R2-07``):
+
+- **Nonce exchange:** the Beacon Nonce and Association Nonce exchange and
+  validation (TS 103 636-4 V2.2.1 clauses 5.8.4, 5.8.5, 5.9.1.1 and 6.4.3.19)
+  are implemented, so association is bound to fresh nonces. The Data Nonce
+  procedure is missing.
+- **Other resynchronization PDUs:** a PDU with Resynchronizing HPC that is not an
+  Association Request or Response is accepted with any HPC, so a captured one can
+  roll the link HPC back until the next resynchronization. The standard defines no
+  freshness proof for it, and the reference may randomize a lower recovery HPC.
+- **HPC lifetime:** local TX beacon and link HPC ceilings are persisted in
+  Zephyr ``settings`` (``dect_phy_mac_sample_sec/hpc``) in blocks of 4096,
+  bound to ``own_id`` and an AES-CMAC tag of the configured keys, and refilled
+  asynchronously on ``k_sys_work_q`` so TX never blocks on flash I/O (TS 103
+  636-4 V2.2.1, clause 5.9.1.1). When ``CONFIG_SETTINGS`` is disabled, counters
+  fall back to RAM-only random starts. Changing keys or local RD ID resets the
+  persisted floor.
+- **Keys:** only key index 0 is supported. RX drops other indexes, and there is
+  no key set, key update or rekeying procedure. Keys are static settings.
+- **Non-HARQ security:** Mode 1 requires ``CONFIG_DECT_PHY_MAC_SAMPLE_HARQ``;
+  secured TX without HARQ is rejected.
+- **Qualification:** restart, reassociation, nonce mismatch, HPC exhaustion and
+  reference-peer interoperability on target remain untested.
+- **Mode 1 throughput optimizations (TODO):** ``keyed_ctr()`` and ``keyed_cmac()``
+  batch 8 AES-CTR blocks per Oberon call and use 32-bit word XORs. Remaining
+  throughput opportunities on single-hop high-rate links (>750 kbit/s):
+  (1) omit the 7-byte Security Info IE (and full-payload ``memmove()`` on TX/RX)
+  on steady-state ``ONE_TIME_HPC`` PDUs using ``SECURITY_USED`` without IE
+  (keeping the IE on beacons, ``RESYNC_HPC``, and every 64th PDU including
+  every ``sequence 0`` HPC wrap for burst-mode recovery); requires a per-peer
+  ``dect_phy_mac_security_overhead_for(receiver)`` API across the ~10 TX
+  packing/padding call sites in ``dect_phy_mac_client.c`` and
+  ``dect_phy_mac_cluster_beacon.c`` so plaintext padding matches the actual
+  5-byte vs. 12-byte overhead (expected gain ~1 %, ~5.5 us per 700 B PDU);
+  (2) evaluate hardware AES (CryptoCell CC310) if NS-to-S batching can beat
+  software Oberon AES on Cortex-M33; and
+  (3) increase FT RX drain / MAC heap headroom when MAC capture UART and Mode 1
+  are both active.
+
+In practice, Mode 1 provides AES-128 ciphering, MIC integrity, replay
+filtering and nonce-bound association between peers with the same keys, but
+not the lifetime guarantees of the full procedure.
+
+Beacon Nonce, Association Nonce and replay protection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+TS 103 636-4 V2.2.1, clauses 5.8.2, 5.8.4 and 5.8.5, bind an association to
+beacons that the FT really sent. The nonces travel in the Access Token IE
+(clause 6.4.3.19, 8-bit length option, 4 bytes, big-endian):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Mode
+     - Beacon Nonce
+     - Association Request
+     - Association Response
+   * - Security off
+     - Counter in the Access Token IE of every beacon, from a random start
+       (``CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN``)
+     - The PT copies the nonce of the beacon. The FT rejects a request without a
+       recent nonce with cause 5 (security error).
+     - No token. Clause 5.8.5 asks for the Association Nonce only when the
+       request was ciphered.
+   * - Mode 1
+     - The HPC of the ciphered beacon, so the beacon has no token
+     - The PT copies the beacon HPC into the token and sends the request with
+       Resynchronizing HPC. The FT checks the nonce and the replay record below.
+     - The FT returns the HPC of the request as the Association Nonce, also in a
+       rejection. The PT accepts the response once, and only with the HPC of its
+       last request.
+
+Acceptance window. Clause 5.8.5, NOTE 1, leaves the number of earlier nonces to
+implementation. The sample limits the age of a nonce instead of the count, because
+the beacon period ranges from 10 ms to 32 s and a beacon is re-encoded more than
+once for each transmission, so a count does not tell the age. The age is the larger
+of ``CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_NONCE_AGE_MS`` (10 s) and two beacon
+periods plus one second: the next beacon is encoded when the previous one has been
+sent, so a nonce on air is up to two periods old when the request arrives.
+``dect_phy_mac_nonce.h`` keeps the window as marks of the first nonce and the last
+time of a time step, so a nonce is accepted for the age plus at most one step
+(age/16). A window has 32 marks of 12 bytes, 408 bytes in all, and an FT has two of
+them, one for the plain-text beacons and one for the secured beacons. The times are
+32-bit offsets from a base that moves forward before the offsets reach half of their
+range, and a window whose marks are all older than the age is emptied when the next
+nonce is issued. The window is cleared when the keys or the age change, and a restart
+of the FT starts a new random counter. The request records of the FT are kept for as
+many PTs as an FT can have associated, and the oldest one is replaced when they are
+full.
+
+What is covered:
+
+- Beacon replay: a PT drops a beacon whose HPC is not above the last one of the FT
+  (Mode 1).
+- Replay of an Association Request in Mode 1: the FT keeps, for each PT, the Beacon
+  Nonce and the HPC of the last accepted request, also after the PT has been
+  released. It drops, before the link state changes, a request with a stale or
+  unknown nonce, an older nonce, or the same nonce with an HPC that is not higher.
+  A PT that has just booted has a lower random HPC, which is accepted with a newer
+  nonce. A retry in the same beacon period has a higher HPC, so it is accepted.
+- Replay of an Association Response in Mode 1: the response is used once. A replay,
+  a response with another Association Nonce, and any PDU with a token that no
+  pending request or beacon of the device explains, are dropped before the link
+  state changes.
+- Stale requests in both modes are rejected with the security error cause.
+- Replay of other PDUs: the HPC and sequence number window of the link.
+- A cluster start waits for the Association Release TX that the device scheduled
+  when it left a parent, because both cannot be on air together.
+
+What is not covered:
+
+- Security off has no integrity protection: the nonce proves only that the PT has
+  heard a recent beacon, and the request can be replayed or forged inside the
+  window.
+- A replayed resynchronization PDU that is not an association message, see the
+  Mode 1 TODOs above.
+- Replay state is in RAM: after an FT reboot the FT forgets its records, but it
+  also starts a new random beacon counter, so old requests do not match. A PT
+  reboot starts from a random HPC, which clause 5.9.1.1 forbids without
+  persistence (R2-07).
+- The record table has one entry for each possible peer. When it is full, an
+  entry with an expired nonce is reused first, and then the oldest.
+- A Release 1 peer, such as the modem-MAC PT of dect_mdm, sends no token. The
+  FT rejects its request, as clause 5.8.5 says, with the security error cause. With
+  ``CONFIG_DECT_PHY_MAC_SAMPLE_ACCEPT_RELEASE1_WITHOUT_NONCE`` the FT accepts a
+  request without a token when the RD Capability IE of the peer announces Release 1,
+  with or without MAC security, and answers without the Association Nonce. The
+  option is off by default and
+  :file:`samples/dect/dect_shell/overlay-phy-mac-mdm-compat.conf` turns it on. A
+  request with a token is still checked, and a Release 2 peer must send one. The
+  option allows the replay of a recorded request of a Release 1 peer, so use it
+  only in networks that have such peers. The FT logs a warning for every request
+  that it accepts this way, and ``dect mac status`` shows the RD Capability IE of
+  each child and parent, and "Beacon Nonce: none" for such a child. This is
+  project-specific behavior.
+- The PT side towards a Release 1 modem-MAC FT is untested: this PT sends the
+  token IE in its request, and a decoder that stops at an unknown IE would ignore
+  the IEs after it.
+- A keyed PT that hears a plain beacon, and a PT and FT in different security
+  modes, are not supported.
+- The Data Nonce of DWA operation is not implemented.
+- A request that changes the operating mode of an existing association (setup
+  cause "change operating mode") carries no nonce and is not checked.
+- The FT sends one nonce counter to all PTs, so any PT that heard a beacon can
+  use it. It is a freshness proof, not an identity proof.
+- A PT does not check the freshness of a plain beacon, so it accepts a replayed
+  beacon of an FT. With Mode 1 the beacon HPC check stops this.
+- A change of the beacon period resets the nonce window, so a request that was
+  prepared from an earlier beacon is rejected once, and the PT retries with a
+  new nonce.
+- The nonce is a project-defined counter in security-off mode, because clause
+  5.9.1.1 defines the counters only for Mode 1.
+- Nothing has been tested on target or against a modem-MAC peer: the unit,
+  integration and security suites use a simulated modem, and a decoder that
+  stops at an unknown IE would also hide the Access Token IE.
+
+PDU layout and code changes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The secured MAC PDU has the following layout:
+
+.. code-block:: none
+
+   | type hdr | common hdr | [Security Info IE] | MUX hdr + SDUs ... | padding | MIC (5) |
+   |<------------- clear ------------------->|<------------- ciphered ------------------>|
+   |<------------------------- MIC input ----------------------------------->|
+
+Implemented integration:
+
+- ``dect_phy_mac_security.c`` wraps the existing header/MUX codec and crypto
+  helpers. TX always includes a five-byte Security Info payload with a
+  two-byte MUX header; RX accepts normal fixed/8-bit/16-bit MUX encodings
+  and secured PDUs without an explicit HPC.
+- PDU encoders reserve Security Info plus MIC before calculating transport
+  size and padding. Client fragmentation and FT queue selection subtract
+  the same 12-byte overhead before taking DLC data.
+- ``dect_phy_mac_sec.c`` now supplies ``protect()`` and ``unprotect()`` helpers
+  taking keys, IV and a caller-provided clear length. Length includes the
+  reserved MIC. Authentication failure restores ciphertext and returns
+  ``-EBADMSG``; successful RX leaves the MIC for the caller to exclude.
+  The live adapter excludes MIC/Security Info before SDU decoding.
+- ``dect_phy_mac_handle()`` and ``dect_phy_mac_direct_pdc_handle()`` decode the type
+  and common headers, resolve the sender, and call ``dect_phy_mac_security_rx()``
+  before decoding the SDUs.
+  A PDU that fails the MIC check is dropped and counted. Direct reception
+  records authentication in the event passed to the thread, so it is not
+  decrypted or committed twice. Ordinary data is authenticated in the thread;
+  unicast controls needing a direct response use the modem callback.
+- FT downlink data is protected in the existing HARQ preparation worker.
+  The radio callback copies prepared ciphertext or builds a short secured
+  padding/release response. No non-HARQ large-data encryption fallback is
+  used in that callback.
+- Encoding returns the peer's security epoch with the ciphertext. HARQ checks
+  it both when installing a prepared/new PDU and when selecting prepared/retry
+  data. Resynchronization advances the epoch and flushes old HARQ state;
+  a concurrent worker cannot install ciphertext from the previous epoch
+  after that flush. Crypto remains outside spinlocks.
+
+Per-peer security context
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each peer has a security context with the following fields:
+
+- ``hpc``: shared link HPC, matching TS 103 636-4 clause 5.9.1.3 and the reference.
+- ``tx_sequence``: own 12-bit sequence number towards this peer.
+  The earlier global FT/PT sequence counters remain only for cleartext.
+- ``rx_hpc``, ``rx_sequence`` and a 64-bit receive window: authenticated replay
+  tracking. Beacon replay state is separate from unicast link state.
+- ``resync_needed``: set when a MIC check fails or the peer requests an HPC, so the next TX to the peer carries a Security Info IE with a resynchronizing HPC.
+- Counters: MIC failures, replays, and resynchronizations.
+
+The following HPC rules apply, following ``dect_mac_neighbor_rach.c`` and
+``dect_mac_neighbor.c`` in the reference:
+
+- Initial association requests carry a resynchronizing HPC. Initial responses
+  use sequence zero and increment the request HPC; the reference can omit
+  Security Info in the response. Own initial responses include it.
+- TX sequence zero increments the shared HPC. RX reset/zero and a sequence
+  wrap larger than the reference's 200-sequence hysteresis increment it only
+  after authentication. Out-of-order packets within the receive window are
+  accepted once; duplicates do not increment the counter.
+- Implicit-HPC RX also checks the current/pre-wrap counter when necessary:
+  the reference snapshots the link HPC before its own TX. Each candidate
+  must pass the complete MIC check before any state is committed.
+- An authenticated one-time HPC never replaces the shared counter. An HPC
+  request triggers resynchronization on the next TX. Authenticated
+  resynchronization invalidates old HARQ TX and RX duplicate state.
+- An authenticated duplicate is delivered only once. The existing HARQ
+  process can ACK its current duplicate; an unrelated replay cannot become
+  a successful MAC reception. The modem's automatic FT PHY ACK is CRC-based,
+  not an indication that the MAC MIC passed. PHY feedback itself is not
+  covered by the MAC MIC.
+
+Replay protection is deliberately limited to the current epoch/lifecycle.
+The reference randomizes the HPC during recovery, including values below the
+previous counter. For interoperability, an authenticated resynchronizing HPC
+is accepted as a new epoch even when lower. This resets the replay window;
+it does not establish freshness against replay of an older authenticated
+resynchronization. Association retirement, discovery reset and reboot also
+remove receive history. Stronger cross-epoch/reboot freshness requires a
+separate higher-layer design; it is not claimed by this implementation.
+
+Contexts are bounded to the existing combined neighbor/child capacity.
+Association retirement releases a peer context, and clearing discovery
+releases beacon-only contexts. Unrelated settings updates retain counters;
+key, local-ID or mode changes reset contexts while the driver is idle.
+The zero-payload Security Info marker for partially plaintext signaling is
+rejected in this first integration.
+
+Keys
+~~~~
+
+Mode 1 uses two 128-bit keys: an integrity key and a cipher key.
+The keys come from a higher layer and are not derived in the MAC.
+This matches both the reference, where the mesh layer owns the keys, and the ``dect_net_l2`` API, which already carries them in ``struct dect_settings_security_conf`` (``integrity_key``, ``cipher_key``, and ``mode``) with ``DECT_SETTINGS_WRITE_SCOPE_SECURITY_CONFIGURATION``.
+
+In dect_shell, the keys are set with new ``dect sett`` options and stored with the other dect_shell settings.
+The key index in the Security Info IE is fixed to 0 until key rollover is designed.
+
+Crypto backend
+~~~~~~~~~~~~~~
+
+The reference used the modem's ``l2crypto`` engine, which is not available on the application core.
+The following options are available in NCS for the nRF91 Series application core, built with TF-M (``nrf9151dk/nrf9151/ns``):
+
+- **PSA Crypto API through TF-M.**
+  ``psa_cipher_*`` with ``PSA_ALG_CTR`` and ``psa_mac_compute()`` with ``PSA_ALG_CMAC``.
+  In the current build, TF-M runs the crypto partition with the CC3XX (CryptoCell 310) and Oberon drivers (``CONFIG_PSA_CRYPTO_DRIVER_CC3XX``, ``CONFIG_PSA_CRYPTO_DRIVER_OBERON``).
+  Imported keys can be kept in the TF-M key store. Existing settings and
+  provisioning still expose key material in non-secure RAM; using PSA alone
+  does not remove that exposure.
+  Each PSA call is a non-secure to secure call, and a cipher operation with a caller-given IV needs several of them (setup, set IV, update, finish).
+  PSA calls can't be made from interrupt context.
+  The sample's minimal TF-M profile copies the inputs and outputs of each call through a 512-byte buffer, so one CTR update takes less than 256 bytes and one CMAC less than 512 bytes.
+- **Oberon ocrypto, linked into the non-secure image.**
+  ``ocrypto_aes_ctr_init()`` and ``ocrypto_aes_ctr_update()`` from ``ocrypto_aes_ctr.h``, and ``ocrypto_aes_cmac_authenticate()`` from ``ocrypto_aes_cmac.h`` (``nrfxlib/crypto/nrf_oberon``, with a Cortex-M33 build of the library).
+  It is plain function calls with no secure calls and no locking, so it can run in interrupt context.
+  The keys are in non-secure RAM.
+
+The selected implementation and later alternatives are:
+
+- The backend is behind ``dect_phy_mac_sec.c`` CTR/CMAC helpers, so it can be
+  changed without touching the MAC.
+- The current backend uses ocrypto, with keys in non-secure RAM, because the
+  interrupt-context paths need it (see `Timing budget`_).
+- Keep PSA as a later option for key storage, for example by importing the keys into PSA and running only thread-context operations through it, after the measurements show whether the secure call overhead fits.
+
+Key storage and isolation
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The current Mode 1 backend does not provide isolated key storage. The complete
+L2 settings record, including both keys, is saved as plaintext in non-secure
+NVS. Runtime settings, the security configuration and cached AES key schedules
+also reside in non-secure RAM. Expanded key schedules are sensitive key material.
+The shared ``dect sett -r`` command prints both keys, and the built-in default
+keys are public test values. Extracting the shared network keys from one device
+exposes traffic protected by those keys throughout that network.
+
+Hardening must distinguish protection at rest from runtime isolation:
+
+- Stop printing keys, avoid public defaults in deployed networks, and erase
+  temporary key copies after provisioning. These reduce accidental exposure;
+  they do not isolate the keys from compromised non-secure firmware.
+- Production debug protection can restrict debugger access to flash and RAM.
+  Consider both application and secure debug protection and the destructive
+  device-recovery procedure. This is not a substitute for runtime isolation.
+- TF-M persistent keys backed by Internal Trusted Storage, with authenticated
+  encryption using a device-root key, can protect storage. Exporting those keys
+  back into non-secure RAM for ocrypto would still leave runtime exposure.
+- Non-exportable PSA keys require all operations using them to execute in secure
+  context. Provisioning must also stop retaining keys in ordinary settings.
+  Existing interrupt-context RX authentication and HARQ response fallbacks
+  cannot call PSA through TF-M; those paths need a measured scheduling redesign.
+
+The nRF9151 sample currently uses the minimal TF-M profile, without ITS/PS flash
+partitions or TF-M builtin-key support. Enabling secure storage is not a single
+Kconfig switch. The stock full-crypto SRAM layout reserves 88 KiB for secure RAM,
+compared with the current 32 KiB, reducing application RAM by 56 KiB. The stock
+crypto flash layout reserves 384 KiB for the secure image rather than 32 KiB.
+These are reference-layout costs, not minimum requirements for a tailored
+secure-storage service. A tailored TF-M profile, flash migration, provisioning
+policy, memory measurements and radio-deadline qualification are required
+before selecting isolated keys. CVG/CDD memory must be included in that budget.
+
+Timing budget
+~~~~~~~~~~~~~
+
+The following paths are time critical:
+
+- **FT data in the random access response window.**
+  When the FT's response budget fits the normal window, the RA IE in the cluster beacon announces ``DECT delay`` 0: the response window starts 3 subslots after the end of the PT's request and is 16 subslots long.
+  The budget is the RX stop and scheduled TX startup latencies of the active radio mode from the modem latency info, plus the minimum LBT, the submission guard and a measured allowance for processing and response airtime.
+  The response also must end within one subslot after the RA resource, for the ``dect_mdm`` PT (see ``README.rst``).
+  Otherwise, as with the standby radio mode of the ``power`` profile, the FT announces ``DECT delay`` 1: the window starts half a frame (5 ms) after the start of the request (ETSI TS 103 636-4 V2.2.1, clause 6.4.3.4).
+  The request is up to 4 slots long (``Max RACH length: 4``), which is about 1.67 ms with 24 slots in a 10 ms frame.
+  The PDC callback arrives after the request ends, so with ``DECT delay`` 1 at least about 3.3 ms remain for the MIC check of the Keep Alive, building the data PDU, and the modem TX lead time.
+- **FT association response and PT keep-alive and data RX.**
+  These have the same response window budget.
+- **RX of data in the ctrl thread.**
+  This path isn't tied to a radio deadline, but it must keep up with the RX rate.
+
+The plan to stay within the budget is the following:
+
+- Measure first. ``dect mac sec_bench`` measures ocrypto AES-CTR and AES-CMAC,
+  one-shot and with the cached key schedules, and the keyed protect of a PDU,
+  on 17, 50, 200 and 700-byte buffers using ``k_cycle_get_32()``. It reports
+  minimum/average/maximum over 16 batches of 64 operations after a warm-up.
+  Batching avoids zero-duration short operations on the 32768 Hz system timer;
+  results are amortized costs, not single-operation worst-case ISR latency.
+  With ``overlay-phy-mac-psa-bench.conf`` it also measures PSA AES-CTR (setup,
+  set IV, update and finish) and AES-CMAC through the minimal TF-M profile.
+  The design numbers are fixed after measurement, not estimated.
+- The keys are expanded once when they change: the AES key schedules of both keys and the
+  CMAC subkeys (RFC 4493). One-shot ocrypto calls expand the key on every call, which the
+  one-shot ``sec_bench`` results put at about 45 us per call on the nRF9151, a large part
+  of a short PDU.
+- On the FT, secure the data PDU ahead of time in the ctrl work queue, when the beacon that pages the PT is encoded.
+  The PDU is built for the PT's MCS and slot limit, ciphered with the next (HPC, sequence number), and stored in the peer.
+  The Keep Alive handler in interrupt context then only checks the Keep Alive MIC (a short PDU) and submits the ready PDU.
+  If the PT doesn't respond, the same ciphertext is sent at the next occasion, so the IV is never reused with different content.
+- Check the MIC of short control PDUs (Keep Alive, association request) in interrupt context with ocrypto.
+  Decipher and check data PDUs in the ctrl thread.
+
+Failure handling
+~~~~~~~~~~~~~~~~
+
+The MAC handles security failures as follows:
+
+- MIC failure on RX: drop the PDU, count it, and set ``resync_needed`` for the peer.
+- Repeated-failure association release and a configurable threshold are deferred;
+  the current integration counts failures and requests resynchronization.
+- Cleartext association requests while security is on are dropped before SDU
+  parsing. An explicit ``DECT_ASSOCIATION_REJECT_CAUSE_SECURITY_NEEDED`` response
+  remains a possible later policy, not current behavior.
+- Security off (mode none): the MAC behaves as in phase 1, and secured PDUs from peers are dropped.
+
+Testing
+~~~~~~~
+
+The plan for testing security is the following:
+
+- Implemented: known-answer tests for IV construction, AES-CTR and CMAC using
+  NIST vectors, plus an OpenSSL-calculated secured PDU and tamper rejection.
+  These execute the actual Oberon Cortex-M33 library under QEMU, not crypto mocks.
+- Next: compare complete secured exchanges with a real reference-MAC peer.
+- On target: association, ``rach_tx``, and ``ul_tx`` with matching keys, then
+  mismatched keys (expect failed association or dropped data/MIC failures),
+  recovery with matching keys, and a sequence wrap starting near 4095.
+- Interoperability with a modem running the reference MAC, if one is available.
 
 DLC segmentation
 ----------------

@@ -1,0 +1,10 @@
+tests:
+  drivers.dect.phy_mac_sample.security:
+    platform_allow:
+      - mps2/an521/cpu0
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - mps2/an521/cpu0
+    tags:
+      - dect
+      - crypto

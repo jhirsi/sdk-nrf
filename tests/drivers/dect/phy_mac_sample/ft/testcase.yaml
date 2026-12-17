@@ -32,3 +32,19 @@ tests:
     tags:
       - dect
       - harq
+  drivers.dect.phy_mac_sample.ft.security:
+    platform_allow:
+      - mps2/an521/cpu0
+    integration_platforms:
+      - mps2/an521/cpu0
+    extra_configs:
+      - CONFIG_NRF_OBERON=y
+      - CONFIG_TEST_RANDOM_GENERATOR=y
+      - CONFIG_TEST_CSPRNG_GENERATOR=y
+      - CONFIG_ZTEST_STACK_SIZE=8192
+      - CONFIG_CBPRINTF_FP_SUPPORT=y
+    timeout: 120
+    tags:
+      - dect
+      - harq
+      - crypto

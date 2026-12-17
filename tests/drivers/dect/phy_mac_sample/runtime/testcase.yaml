@@ -29,3 +29,32 @@ tests:
       - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
     tags:
       - dect
+  drivers.dect.phy_mac_sample.runtime.security_bench:
+    build_only: true
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO=y
+    tags:
+      - dect
+      - crypto
+  drivers.dect.phy_mac_sample.runtime.security_bench.noharq:
+    build_only: true
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_HARQ=n
+    tags:
+      - dect
+      - crypto

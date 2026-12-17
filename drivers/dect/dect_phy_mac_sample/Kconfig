@@ -117,6 +117,25 @@ config DECT_PHY_MAC_SAMPLE_RA_TIMING_DIAG
 	  RX restart failure is logged as a single warning. Uses about 2.2 KB of
 	  RAM.
 
+config DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO
+	bool "Mode 1 security and crypto benchmark"
+	depends on CPU_CORTEX_M33
+	select NRF_OBERON
+	select CSPRNG_NEEDED
+	help
+	  Build AES-128 CTR/CMAC helpers and the optional shell sec_bench command.
+	  With HARQ enabled, allow Mode 1 in the security settings to secure
+	  beacons, association and traffic. Non-HARQ builds support only the
+	  benchmark and cleartext operation. Keys are in non-secure RAM.
+
+config DECT_PHY_MAC_SAMPLE_DEFAULT_SECURITY_MODE_1
+	bool "Enable MAC security Mode 1 by default"
+	depends on DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO && DECT_PHY_MAC_SAMPLE_HARQ
+	default y
+	help
+	  Boot default for sec_conf.mode when Mode 1 crypto and HARQ are built in.
+	  Disable to default to cleartext (DECT_SECURITY_MODE_NONE).
+
 choice DECT_PHY_MAC_SAMPLE_DEFAULT_PROFILE
 	prompt "Default MAC performance profile"
 	default DECT_PHY_MAC_SAMPLE_DEFAULT_PROFILE_THROUGHPUT

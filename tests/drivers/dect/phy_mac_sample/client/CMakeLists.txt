@@ -80,3 +80,11 @@ target_sources(app PRIVATE
   ${DECT_MAC_SOURCE_DIR}/common/dect_phy_mac_stats.c
 )
 target_sources(app PRIVATE src/driver_settings.c)
+if(CONFIG_NRF_OBERON)
+  target_compile_definitions(app PRIVATE CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO=1)
+  target_sources(app PRIVATE
+    ${DECT_MAC_SOURCE_DIR}/mac/dect_phy_mac_sec.c
+    ${DECT_MAC_SOURCE_DIR}/mac/dect_phy_mac_security.c
+  )
+  target_link_libraries(app PRIVATE nrfxlib_crypto)
+endif()

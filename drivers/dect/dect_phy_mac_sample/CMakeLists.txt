@@ -68,6 +68,13 @@ zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
   mac/dect_phy_mac_slot_status.c
   mac/dect_phy_mac_slot_scan.c
 )
+if(CONFIG_DECT_PHY_MAC_SAMPLE_SECURITY_CRYPTO)
+  zephyr_library_sources(mac/dect_phy_mac_sec.c)
+  zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_HARQ
+    mac/dect_phy_mac_security.c
+  )
+  zephyr_library_link_libraries(nrfxlib_crypto)
+endif()
 zephyr_library_sources_ifdef(CONFIG_DECT_PHY_MAC_SAMPLE_SHELL
   shell/dect_phy_mac_sample_shell.c
 )
