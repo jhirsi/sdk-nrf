@@ -13,11 +13,11 @@
 #include <nrf_rpc_cbor.h>
 #include <net/dect/dect_net_l2.h>
 
-/** Shell-over-DECT NR+ RPC: match L2 DECT shell capacity .
- *  L2 "sett" subcommand uses 1..19 args; others use up to 8 (such as scan, tx, rx).
+/** Shell-over-DECT NR+ RPC: match L2 DECT shell capacity.
+ *  L2 "sett" subcommand uses 1..32 args; others use up to 8 (such as scan, tx, rx).
  */
-#define DECT_RPC_SHELL_MAX_ARGC      20   /* subcmd + 19 args (sett) */
-#define DECT_RPC_SHELL_ARG_LEN       96   /* max length per DECT NR+ argv string */
+#define DECT_RPC_SHELL_MAX_ARGC      33   /* subcmd + 32 args (sett) */
+#define DECT_RPC_SHELL_ARG_LEN       64   /* max length per DECT NR+ argv string */
 #define DECT_RPC_SHELL_OUTPUT_LEN    1024 /* max captured output from DECT NR+ server */
 
 /** Max child associations in DECT_RPC_CMD_IF_STATUS (client and server must match). */

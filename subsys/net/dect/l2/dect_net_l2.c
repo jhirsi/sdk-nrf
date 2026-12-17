@@ -563,6 +563,7 @@ void dect_net_l2_status_info_fill_cvg_data(struct net_if *iface,
 		return;
 	}
 
+	status_info_out->cvg.supported = true;
 	status_info_out->cvg.hc_enabled = IS_ENABLED(CONFIG_NET_L2_DECT_CVG_HC);
 	status_info_out->cvg.hc_ready = ctx->cvg_hc_ready;
 	status_info_out->cvg.cdd_fallback = ctx->cvg_cdd_fallback;

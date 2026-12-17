@@ -99,6 +99,16 @@ ZTEST(dect_rpc_client_status, test_dect_status_shell_full)
 	zassert_not_null(strstr(output, "    Child #1 long RD ID:"), "%s", output);
 	zassert_not_null(strstr(output, "    Child #2 long RD ID:"), "%s", output);
 	zassert_not_null(strstr(output, "  Border router global IPv6 prefix/64:"), "%s", output);
+	zassert_not_null(strstr(output, "  Mesh:"), "%s", output);
+	zassert_not_null(strstr(output, "    Route cost:                 2 hops"), "%s", output);
+	zassert_not_null(strstr(output, "    Last scan status:           -11"), "%s", output);
+	zassert_not_null(strstr(output, "  RD ID conflicts:"), "%s", output);
+	zassert_not_null(strstr(output, "    Short RD ID regenerations:  2"), "%s", output);
+	zassert_not_null(strstr(output, "  CVG: HC enabled=1 hc_ready=1 cdd_fallback=0 "
+					"cdd_dns=1 cdd_asn=7"),
+			 "%s", output);
+	zassert_not_null(strstr(output, "  CDD 6Lo (last applied):"), "%s", output);
+	zassert_not_null(strstr(output, "    GUA cid=1 "), "%s", output);
 	zassert_not_null(strstr(output, "  Modem FW version:             fw-1.2.3"), "%s", output);
 }
 

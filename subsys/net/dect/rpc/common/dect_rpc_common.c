@@ -165,10 +165,50 @@ void dect_rpc_status_init_empty(struct dect_status_info *status)
 	status->fw_version_str[0] = '\0';
 }
 
+static void dect_rpc_status_encode_cdd_6lo_ctx(struct nrf_rpc_cbor_ctx *ctx,
+					       const struct dect_cdd_6lo_ctx_status *c)
+{
+	nrf_rpc_encode_bool(ctx, c->present);
+	if (c->present) {
+		nrf_rpc_encode_uint(ctx, (uint32_t)c->context_id);
+		nrf_rpc_encode_buffer(ctx, &c->prefix, sizeof(struct in6_addr));
+	}
+}
+
+static bool dect_rpc_status_decode_cdd_6lo_ctx(struct nrf_rpc_cbor_ctx *ctx,
+					       struct dect_cdd_6lo_ctx_status *c)
+{
+	const uint8_t *p;
+	size_t sz;
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		return false;
+	}
+
+	c->present = nrf_rpc_decode_bool(ctx);
+	if (!c->present) {
+		c->context_id = 0;
+		memset(&c->prefix, 0, sizeof(c->prefix));
+		return true;
+	}
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		return false;
+	}
+	c->context_id = (uint8_t)nrf_rpc_decode_uint(ctx);
+	p = nrf_rpc_decode_buffer_ptr_and_size(ctx, &sz);
+	if (!p || sz < sizeof(struct in6_addr)) {
+		return false;
+	}
+	memcpy(&c->prefix, p, sizeof(struct in6_addr));
+	return true;
+}
+
 size_t dect_rpc_status_rsp_encode_size(const struct dect_status_info *status)
 {
 	int n_child = status->child_count;
 	size_t fw_len;
+	size_t ext_len = 3;
 
 	if (n_child > DECT_RPC_MAX_STATUS_CHILDREN) {
 		n_child = DECT_RPC_MAX_STATUS_CHILDREN;
@@ -177,9 +217,18 @@ size_t dect_rpc_status_rsp_encode_size(const struct dect_status_info *status)
 	if (fw_len == 0) {
 		fw_len = 1;
 	}
+	if (status->mesh.supported) {
+		ext_len += 72;
+	}
+	if (status->rd_id.supported) {
+		ext_len += 36;
+	}
+	if (status->cvg.supported) {
+		ext_len += 84;
+	}
 
 	return 4 + 2 + 4 + 2 + 2 + (status->parent_count > 0 ? (4 + 16 + 1 + 16) : 0) +
-	       n_child * (4 + 16 + 1 + 16) + 1 + 16 + 4 + 4 + fw_len;
+	       n_child * (4 + 16 + 1 + 16) + 1 + 16 + 4 + 4 + fw_len + ext_len;
 }
 
 void dect_rpc_status_rsp_encode(struct nrf_rpc_cbor_ctx *ctx, const struct dect_status_info *status)
@@ -215,6 +264,51 @@ void dect_rpc_status_rsp_encode(struct nrf_rpc_cbor_ctx *ctx, const struct dect_
 		nrf_rpc_encode_buffer(ctx, (const uint8_t *)"", 1);
 	} else {
 		nrf_rpc_encode_buffer(ctx, status->fw_version_str, fw_len);
+	}
+
+	nrf_rpc_encode_bool(ctx, status->mesh.supported);
+	if (status->mesh.supported) {
+		nrf_rpc_encode_bool(ctx, status->mesh.connection_requested);
+		nrf_rpc_encode_bool(ctx, status->mesh.enabled);
+		nrf_rpc_encode_bool(ctx, status->mesh.route_info_enabled);
+		nrf_rpc_encode_bool(ctx, status->mesh.automatic);
+		nrf_rpc_encode_bool(ctx, status->mesh.auto_band);
+		nrf_rpc_encode_bool(ctx, status->mesh.cluster_owned);
+		nrf_rpc_encode_bool(ctx, status->mesh.reachable);
+		nrf_rpc_encode_uint(ctx, status->mesh.target_parent_long_rd_id);
+		nrf_rpc_encode_uint(ctx, status->mesh.attempting_parent_long_rd_id);
+		nrf_rpc_encode_uint(ctx, status->mesh.sink_long_rd_id);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->mesh.route_cost);
+		nrf_rpc_encode_bool(ctx, status->mesh.scan_pending);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->mesh.scan_channel);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->mesh.scan_duration_ms);
+		nrf_rpc_encode_uint(ctx, status->mesh.scans_scheduled);
+		nrf_rpc_encode_uint(ctx, status->mesh.scans_completed);
+		nrf_rpc_encode_int(ctx, (int32_t)status->mesh.scan_status);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->mesh.recovery);
+		nrf_rpc_encode_uint(ctx, status->mesh.recovery_remaining_ms);
+	}
+
+	nrf_rpc_encode_bool(ctx, status->rd_id.supported);
+	if (status->rd_id.supported) {
+		nrf_rpc_encode_uint(ctx, status->rd_id.long_rd_id_conflicts);
+		nrf_rpc_encode_uint(ctx, status->rd_id.last_long_rd_id);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->rd_id.last_short_rd_id);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->rd_id.last_channel);
+		nrf_rpc_encode_uint(ctx, status->rd_id.short_rd_id_conflicts);
+		nrf_rpc_encode_uint(ctx, status->rd_id.short_rd_id_regenerations);
+	}
+
+	nrf_rpc_encode_bool(ctx, status->cvg.supported);
+	if (status->cvg.supported) {
+		nrf_rpc_encode_bool(ctx, status->cvg.hc_enabled);
+		nrf_rpc_encode_bool(ctx, status->cvg.hc_ready);
+		nrf_rpc_encode_bool(ctx, status->cvg.cdd_fallback);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->cvg.cdd_dns_count);
+		nrf_rpc_encode_uint(ctx, (uint32_t)status->cvg.cdd_profile_asn);
+		dect_rpc_status_encode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_gua);
+		dect_rpc_status_encode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_ula);
+		dect_rpc_status_encode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_ll);
 	}
 }
 
@@ -308,6 +402,65 @@ bool dect_rpc_status_rsp_decode(struct nrf_rpc_cbor_ctx *ctx, struct dect_status
 		}
 		memcpy(status->fw_version_str, p, sz);
 		status->fw_version_str[sz] = '\0';
+	}
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		return false;
+	}
+
+	status->mesh.supported = nrf_rpc_decode_bool(ctx);
+	if (status->mesh.supported) {
+		status->mesh.connection_requested = nrf_rpc_decode_bool(ctx);
+		status->mesh.enabled = nrf_rpc_decode_bool(ctx);
+		status->mesh.route_info_enabled = nrf_rpc_decode_bool(ctx);
+		status->mesh.automatic = nrf_rpc_decode_bool(ctx);
+		status->mesh.auto_band = nrf_rpc_decode_bool(ctx);
+		status->mesh.cluster_owned = nrf_rpc_decode_bool(ctx);
+		status->mesh.reachable = nrf_rpc_decode_bool(ctx);
+		status->mesh.target_parent_long_rd_id = nrf_rpc_decode_uint(ctx);
+		status->mesh.attempting_parent_long_rd_id = nrf_rpc_decode_uint(ctx);
+		status->mesh.sink_long_rd_id = nrf_rpc_decode_uint(ctx);
+		status->mesh.route_cost = (uint8_t)nrf_rpc_decode_uint(ctx);
+		status->mesh.scan_pending = nrf_rpc_decode_bool(ctx);
+		status->mesh.scan_channel = (uint16_t)nrf_rpc_decode_uint(ctx);
+		status->mesh.scan_duration_ms = (uint16_t)nrf_rpc_decode_uint(ctx);
+		status->mesh.scans_scheduled = nrf_rpc_decode_uint(ctx);
+		status->mesh.scans_completed = nrf_rpc_decode_uint(ctx);
+		status->mesh.scan_status = (int)nrf_rpc_decode_int(ctx);
+		status->mesh.recovery = (enum dect_mesh_recovery_state)nrf_rpc_decode_uint(ctx);
+		status->mesh.recovery_remaining_ms = nrf_rpc_decode_uint(ctx);
+	}
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		return false;
+	}
+
+	status->rd_id.supported = nrf_rpc_decode_bool(ctx);
+	if (status->rd_id.supported) {
+		status->rd_id.long_rd_id_conflicts = nrf_rpc_decode_uint(ctx);
+		status->rd_id.last_long_rd_id = nrf_rpc_decode_uint(ctx);
+		status->rd_id.last_short_rd_id = (uint16_t)nrf_rpc_decode_uint(ctx);
+		status->rd_id.last_channel = (uint16_t)nrf_rpc_decode_uint(ctx);
+		status->rd_id.short_rd_id_conflicts = nrf_rpc_decode_uint(ctx);
+		status->rd_id.short_rd_id_regenerations = nrf_rpc_decode_uint(ctx);
+	}
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		return false;
+	}
+
+	status->cvg.supported = nrf_rpc_decode_bool(ctx);
+	if (status->cvg.supported) {
+		status->cvg.hc_enabled = nrf_rpc_decode_bool(ctx);
+		status->cvg.hc_ready = nrf_rpc_decode_bool(ctx);
+		status->cvg.cdd_fallback = nrf_rpc_decode_bool(ctx);
+		status->cvg.cdd_dns_count = (uint8_t)nrf_rpc_decode_uint(ctx);
+		status->cvg.cdd_profile_asn = (uint8_t)nrf_rpc_decode_uint(ctx);
+		if (!dect_rpc_status_decode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_gua) ||
+		    !dect_rpc_status_decode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_ula) ||
+		    !dect_rpc_status_decode_cdd_6lo_ctx(ctx, &status->cvg.cdd_6lo_ll)) {
+			return false;
+		}
 	}
 
 	return nrf_rpc_decode_valid(ctx);

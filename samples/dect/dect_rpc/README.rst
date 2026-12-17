@@ -183,12 +183,16 @@ The sample provides predefined configuration files for typical use cases.
 You can find them in the sample directory.
 
 * :file:`prj.conf` - Default RPC client (nRF54L15 or nRF9151 without modem).
-* :file:`server.conf` - RPC server on the nRF9151 DK (DECT NR+ modem, conn_mgr on DECT NR+).
+* :file:`server.conf` - RPC server on the nRF9151 DK (DECT NR+ modem MAC ``dect_mdm``, conn_mgr on DECT NR+).
+* :file:`server-phy-mac.conf` - Switches the RPC server to the experimental application-core PHY MAC (``drivers/dect/dect_phy_mac_sample``) in Random Access (RA) mode with CVG/CDD, HARQ, Mode 1 security support, and automatic connection.
+* :file:`server-phy-mac-ssr.conf` - Enables Selective Source Routing (SSR) on the application-core MAC server (off in Kconfig; appended by default in the build instructions).
+* :file:`server-phy-mac-scheduled-access.conf` - Enables Scheduled Access (SA) on top of :file:`server-phy-mac.conf`.
 * :file:`nrf9151-server-modem.overlay` - Required with :file:`server.conf` (modem SHMEM).
 * :file:`dns.conf` and :file:`ping.conf` - Optional client networking (see :ref:`dect_rpc_build_client`).
 * :file:`debug-net.conf` - Verbose net stack logging (client or server).
 * :file:`rpc-large-rx.conf` - Larger RPC UART RX ring on the client.
 * :file:`iperf3-common.conf`, :file:`iperf3-tx.conf`, and :file:`iperf3-rx.conf` - iperf3 on the client.
+* :file:`zperf.conf` - zperf (iperf2 wire format, client and server) on the client; compatible with ``drivers/dect/dect_phy_mac_sample/tools`` test scripts.
 
 Additional configuration
 ========================
@@ -275,18 +279,79 @@ The RPC link uses a 1 Mbps UART, but UDP throughput on client ``dect0`` is lower
 With typical iperf payloads (for example ``-l 1220``), the client throughput is on the order of half a megabit in second to a parent FT.
 The :ref:`dect_shell_application` sample without RPC reaches roughly twice that for the same iperf settings.
 
+.. _dect_rpc_client_extra_zperf:
+
+zperf (client, optional)
+------------------------
+
+The :file:`zperf.conf` file enables the ``zperf`` shell command (both client and server, iperf2 wire format, 1232-byte max UDP payload) on the RPC client, matching :file:`samples/dect/dect_shell/zperf.conf` and the ``drivers/dect/dect_phy_mac_sample/tools`` test scripts (such as ``dect_chain_test.py``).
+Combine it with :file:`ping.conf` when running scripts that execute both ``ping`` and ``zperf``:
+
+.. code-block:: console
+
+   west build -p -d build/client -b nrf54l15dk/nrf54l15/cpuapp -- -DEXTRA_CONF_FILE="ping.conf;zperf.conf" && west flash -d build/client
+
+Example UDP commands on the client ``dect0`` after association and address sync:
+
+* Uplink to a peer running ``zperf udp download 5001``: ``zperf udp upload <peer_IPv6> 5001 10 1220 200K``
+* Downlink server on the client: ``zperf udp download 5001`` (stop with ``zperf udp download stop``)
+
 .. _dect_rpc_build_server:
 
 Building the RPC server
 =======================
 
-To build and flash the RPC server on the nRF9151 DK, use the following command:
+Run all server build commands from the sample directory (:file:`nrf/samples/dect/dect_rpc`).
+
+Modem MAC (``dect_mdm``, default)
+---------------------------------
+
+To build and flash the RPC server with the modem MAC stack on the nRF9151 DK, use the following command:
 
 .. code-block:: console
 
    west build -p -d build/server -b nrf9151dk/nrf9151/ns -- \
      -DEXTRA_CONF_FILE=server.conf \
      -DEXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay && west flash -d build/server
+
+.. _dect_rpc_build_server_phy_mac:
+
+Application-core MAC (``dect_phy_mac_sample``)
+----------------------------------------------
+
+The RPC server also supports the experimental application-core PHY MAC (:kconfig:option:`CONFIG_DECT_PHY_MAC_SAMPLE`) in both Random Access (RA) and Scheduled Access (SA) modes.
+The RPC client build uses the same build command and configuration (:ref:`dect_rpc_build_client`) with no extra client overlays.
+Rebuild and flash both client and server from the same tree so their RPC status and shell formats match.
+
+:file:`server-phy-mac-ssr.conf` enables Selective Source Routing (SSR), which stays off in Kconfig and is appended by default below.
+Build every application-core MAC node in a network with the same SSR choice; omit :file:`server-phy-mac-ssr.conf` if your peer FT/relays are built without SSR.
+
+Random Access (RA) mode
+~~~~~~~~~~~~~~~~~~~~~~~
+
+To build and flash the application-core MAC RPC server in RA mode (with SSR) on the nRF9151 DK:
+
+.. code-block:: console
+
+   west build -p -d build/server_phy_mac_ra -b nrf9151dk/nrf9151/ns -- \
+     -DEXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay && west flash -d build/server_phy_mac_ra
+
+Scheduled Access (SA) mode
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To build and flash the application-core MAC RPC server in SA mode (with SSR) on the nRF9151 DK:
+
+.. code-block:: console
+
+   west build -p -d build/server_phy_mac_sa -b nrf9151dk/nrf9151/ns -- \
+     -DEXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf;server-phy-mac-scheduled-access.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay && west flash -d build/server_phy_mac_sa
+
+.. note::
+   Settings are persisted in flash.
+   SA builds default to burst mode (``harq off``), which is not valid in RA builds.
+   When switching the server between RA and SA images, erase flash with ``west flash -d <build_dir> --recover`` or ``nrfjprog --chiperase`` (or reset settings with ``dect sett --reset``).
 
 Testing
 *******
@@ -307,6 +372,35 @@ Testing
    After association, ``dect status`` should show a connected DECT state on the server side.
 #. Optional: with the :file:`ping.conf` file, run ``ping -d <IPv6>`` on the client ``dect0``.
 #. On the server, use local ``dect`` and ``net`` commands as needed for your DECT scenario.
+
+Using the application-core MAC (RA and SA)
+==========================================
+
+Bring-up and normal operation match the ``dect_mdm`` server:
+
+* Start the client first, then the server (:ref:`dect_rpc_client_rpc_init`).
+* Automatic connection (:kconfig:option:`CONFIG_NET_L2_DECT_CONN_MGR_AUTO_CONNECT`) and persistence are enabled in :file:`server-phy-mac.conf`.
+  After modem initialization, the server activates the radio, joins the parent FT automatically (defaults: network ID ``0x12345678``, band 2, ``throughput`` profile, Mode 1 security, and SA burst mode ``--harq off`` in SA builds), obtains IPv6 addresses (ULA and CDD GUA/prefixes when served by an Ethernet sink), and notifies the RPC client so client ``dect0`` mirrors them automatically.
+* All client RPC commands work identically: ``dect rpc ping``, ``dect status``, ``dect connect``, ``dect disconnect``, ``dect sync``, ``dect run <subcmd>``, ``ping -d <IPv6>``, and ``iperf3``.
+
+When changing persisted DECT settings on the application-core MAC:
+
+#. Stop automatic Mesh and radio activity first with ``dect disconnect`` (on either the client or the server).
+   The application-core MAC rejects ``dect sett`` writes while Mesh or radio operations are active.
+#. Apply settings on the server (``dect sett ...``) or from the client (``dect run sett ...``), for example:
+
+   * Band, network ID, or performance profile: ``dect sett --band 2 --nw_id 0x12345678 --profile throughput``
+   * Security mode (``mode_1`` is enabled by default): ``dect sett --sec_mode none`` or ``dect sett --sec_mode mode_1``
+   * SA user-data HARQ (SA builds default to burst mode ``--harq off``): ``dect sett --harq on`` or ``dect sett --harq off``
+   * Associating with a ``dect_mdm`` FT (star network without Mesh Route Info IEs): ``dect sett --mesh off``
+
+#. Reconnect with ``dect connect`` (on either the client or the server).
+
+On the server serial terminal, application-core MAC diagnostics are available under ``dect mac``:
+
+* ``dect mac status`` - Link, HARQ, heap, and parent/route status.
+* ``dect mac stats`` - Radio, CRC, scheduler, and HARQ error counters.
+* ``dect mac sa`` - Scheduled access allocation and usage (SA build only).
 
 Troubleshooting
 ***************

@@ -21,6 +21,22 @@ tests:
     extra_args:
       - EXTRA_CONF_FILE=server.conf
       - EXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay
+  sample.dect.dect_rpc.server.phy_mac_ra:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_args:
+      - EXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf"
+      - EXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay
+  sample.dect.dect_rpc.server.phy_mac_sa:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_args:
+      - EXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf;server-phy-mac-scheduled-access.conf"
+      - EXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay
   sample.dect.dect_rpc.client:
     platform_allow:
       - nrf54l15dk/nrf54l15/cpuapp
@@ -32,6 +48,12 @@ tests:
     integration_platforms:
       - nrf54l15dk/nrf54l15/cpuapp
     extra_args: EXTRA_CONF_FILE="iperf3-common.conf;iperf3-tx.conf"
+  sample.dect.dect_rpc.client.zperf:
+    platform_allow:
+      - nrf54l15dk/nrf54l15/cpuapp
+    integration_platforms:
+      - nrf54l15dk/nrf54l15/cpuapp
+    extra_args: EXTRA_CONF_FILE="ping.conf;zperf.conf"
   sample.dect.dect_rpc.client.ping_dns:
     platform_allow:
       - nrf54l15dk/nrf54l15/cpuapp

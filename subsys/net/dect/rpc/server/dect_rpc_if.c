@@ -47,6 +47,12 @@ LOG_MODULE_DECLARE(dect_rpc, CONFIG_NET_DECT_RPC_LOG_LEVEL);
 #define DECT_RPC_MAX_ADDRS   8
 #define DECT_RPC_MAX_PREFIXES 4
 
+#if defined(CONFIG_DECT_DEVICE_NAME)
+#define DECT_RPC_SERVER_NET_IF_NAME CONFIG_DECT_DEVICE_NAME
+#else
+#error "DECT RPC server requires CONFIG_DECT_DEVICE_NAME"
+#endif
+
 static struct net_if *server_dect_if;
 
 K_MEM_SLAB_DEFINE_STATIC(dect_rpc_rx_slab, DECT_RPC_MAX_IP_PKT,
@@ -238,10 +244,10 @@ resubmit:
 	}
 }
 
-/** Resolve DECT NR+ interface by device name (CONFIG_DECT_MDM_DEVICE_NAME, e.g. "dect0"). */
+/** Resolve DECT NR+ interface by device name (for example "dect0"). */
 static struct net_if *get_server_dect_if(void)
 {
-	int idx = net_if_get_by_name(CONFIG_DECT_MDM_DEVICE_NAME);
+	int idx = net_if_get_by_name(DECT_RPC_SERVER_NET_IF_NAME);
 
 	if (idx < 0) {
 		return NULL;
@@ -371,11 +377,13 @@ static void dect_rpc_cmd_if_send(const struct nrf_rpc_group *group, struct nrf_r
 
 	/* Parse IPv6 header to get destination for lladdr (dst addr starts right after the
 	 * fixed 8-byte IPv6 header fields + 16-byte src addr, i.e. at offset 24).
+	 * With CONFIG_DECT_PHY_MAC_SAMPLE, L2 maps off-net and multicast destinations to
+	 * backend/broadcast routing IDs, so a zero extracted RD ID is valid.
 	 */
 	BUILD_ASSERT(24 + sizeof(struct in6_addr) == NET_IPV6H_LEN);
 	memcpy(&dst, pkt_data + 24, sizeof(struct in6_addr));
 	target_long_rd_id = dect_utils_lib_long_rd_id_from_ipv6_addr(&dst);
-	if (!target_long_rd_id) {
+	if (!target_long_rd_id && !IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE)) {
 		LOG_ERR("No long_rd_id from IPv6 dst");
 		goto out;
 	}
@@ -396,9 +404,12 @@ static void dect_rpc_cmd_if_send(const struct nrf_rpc_group *group, struct nrf_r
 	}
 
 	net_pkt_set_family(pkt, AF_INET6);
-	target_long_rd_id = htonl(target_long_rd_id);
-	net_pkt_lladdr_dst(pkt)->len = sizeof(target_long_rd_id);
-	memcpy(net_pkt_lladdr_dst(pkt)->addr, &target_long_rd_id, sizeof(target_long_rd_id));
+	if (target_long_rd_id != 0U) {
+		target_long_rd_id = htonl(target_long_rd_id);
+		net_pkt_lladdr_dst(pkt)->len = sizeof(target_long_rd_id);
+		memcpy(net_pkt_lladdr_dst(pkt)->addr, &target_long_rd_id,
+		       sizeof(target_long_rd_id));
+	}
 
 	/* Reset cursor so driver's net_pkt_read() reads from the start of the packet. */
 	net_pkt_cursor_init(pkt);
@@ -662,8 +673,9 @@ static void dect_rpc_cmd_shell(const struct nrf_rpc_group *group, struct nrf_rpc
 	size_t sz;
 	int i;
 #if defined(CONFIG_DECT_NR_RPC_SHELL)
-	char argv_bufs[DECT_RPC_SHELL_MAX_ARGC][DECT_RPC_SHELL_ARG_LEN];
+	static char argv_bufs[DECT_RPC_SHELL_MAX_ARGC][DECT_RPC_SHELL_ARG_LEN];
 	char *argv_ptrs[DECT_RPC_SHELL_MAX_ARGC];
+	bool locked = false;
 	int ret;
 #endif
 
@@ -677,6 +689,18 @@ static void dect_rpc_cmd_shell(const struct nrf_rpc_group *group, struct nrf_rpc
 	if (argc == 0 || argc > DECT_RPC_SHELL_MAX_ARGC) {
 		goto err_decode;
 	}
+#if defined(CONFIG_DECT_NR_RPC_SHELL)
+	if (dect_rpc_shell_session_try_lock() != 0) {
+		/* Server (local) shell is in use; RPC returns BUSY. */
+		nrf_rpc_decoding_done(group, ctx->in_packet);
+		NRF_RPC_CBOR_ALLOC(group, rsp_ctx, 32);
+		nrf_rpc_encode_uint(&rsp_ctx, 1);
+		nrf_rpc_encode_buffer(&rsp_ctx, (const uint8_t *)"BUSY", 4);
+		nrf_rpc_cbor_rsp_no_err(group, &rsp_ctx);
+		return;
+	}
+	locked = true;
+#endif
 	for (i = 0; i < (int)argc; i++) {
 		p = nrf_rpc_decode_buffer_ptr_and_size(ctx, &sz);
 		if (!p || sz >= DECT_RPC_SHELL_ARG_LEN) {
@@ -700,14 +724,6 @@ static void dect_rpc_cmd_shell(const struct nrf_rpc_group *group, struct nrf_rpc
 	nrf_rpc_cbor_rsp_no_err(group, &rsp_ctx);
 	return;
 #else
-	if (dect_rpc_shell_session_try_lock() != 0) {
-		/* Server (local) shell is in use; RPC returns BUSY. */
-		NRF_RPC_CBOR_ALLOC(group, rsp_ctx, 32);
-		nrf_rpc_encode_uint(&rsp_ctx, 1);
-		nrf_rpc_encode_buffer(&rsp_ctx, (const uint8_t *)"BUSY", 4);
-		nrf_rpc_cbor_rsp_no_err(group, &rsp_ctx);
-		return;
-	}
 	ret = dect_shell_exec_by_name(argv_ptrs[0], (int)argc, argv_ptrs, NULL, 0);
 	dect_rpc_shell_session_unlock();
 	/* Response is status only; output flushed per line via DECT_RPC_CMD_SHELL_LINE. */
@@ -718,6 +734,11 @@ static void dect_rpc_cmd_shell(const struct nrf_rpc_group *group, struct nrf_rpc
 #endif
 
 err_decode:
+#if defined(CONFIG_DECT_NR_RPC_SHELL)
+	if (locked) {
+		dect_rpc_shell_session_unlock();
+	}
+#endif
 	nrf_rpc_decoding_done(group, ctx->in_packet);
 	NRF_RPC_CBOR_ALLOC(group, rsp_ctx, 24);
 	nrf_rpc_encode_uint(&rsp_ctx, 1U);

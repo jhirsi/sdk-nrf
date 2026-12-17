@@ -72,7 +72,10 @@ static void tc_teardown(void *f)
 		CBOR_BSTR(16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),                     \
 		/* prefix, unused */                                                               \
 		CBOR_UINT_SMALL(0), /* prefix len, unused */                                       \
-		CBOR_BSTR(13, 'N', 'o', 't', ' ', 'a', 'v', 'a', 'i', 'l', 'a', 'b', 'l', 'e')
+		CBOR_BSTR(13, 'N', 'o', 't', ' ', 'a', 'v', 'a', 'i', 'l', 'a', 'b', 'l', 'e'),   \
+		CBOR_FALSE,         /* mesh.supported */                                           \
+		CBOR_FALSE,         /* rd_id.supported */                                          \
+		CBOR_FALSE          /* cvg.supported */
 
 ZTEST(dect_rpc_server_status, test_status_booted_unassociated)
 {

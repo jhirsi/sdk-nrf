@@ -56,6 +56,49 @@ void dect_rpc_test_status_fill_sample(struct dect_status_info *status)
 	status->br_net_iface = (struct net_if *)0x12345678U;
 
 	strncpy(status->fw_version_str, "fw-1.2.3", sizeof(status->fw_version_str) - 1);
+
+	status->mesh.supported = true;
+	status->mesh.connection_requested = true;
+	status->mesh.enabled = true;
+	status->mesh.route_info_enabled = true;
+	status->mesh.automatic = true;
+	status->mesh.auto_band = true;
+	status->mesh.cluster_owned = true;
+	status->mesh.reachable = true;
+	status->mesh.target_parent_long_rd_id = 0xabcd1234U;
+	status->mesh.attempting_parent_long_rd_id = 0xabcd1234U;
+	status->mesh.sink_long_rd_id = 0x00000001U;
+	status->mesh.route_cost = 2;
+	status->mesh.scan_pending = false;
+	status->mesh.scan_channel = 1665;
+	status->mesh.scan_duration_ms = 200;
+	status->mesh.scans_scheduled = 5;
+	status->mesh.scans_completed = 4;
+	status->mesh.scan_status = -11;
+	status->mesh.recovery = DECT_MESH_RECOVERY_DISCOVERY;
+	status->mesh.recovery_remaining_ms = 1500;
+
+	status->rd_id.supported = true;
+	status->rd_id.long_rd_id_conflicts = 1;
+	status->rd_id.last_long_rd_id = 0x22223333U;
+	status->rd_id.last_short_rd_id = 0x4567U;
+	status->rd_id.last_channel = 1667;
+	status->rd_id.short_rd_id_conflicts = 3;
+	status->rd_id.short_rd_id_regenerations = 2;
+
+	status->cvg.supported = true;
+	status->cvg.hc_enabled = true;
+	status->cvg.hc_ready = true;
+	status->cvg.cdd_fallback = false;
+	status->cvg.cdd_dns_count = 1;
+	status->cvg.cdd_profile_asn = 7;
+	status->cvg.cdd_6lo_gua.present = true;
+	status->cvg.cdd_6lo_gua.context_id = 1;
+	set_ipv6(&status->cvg.cdd_6lo_gua.prefix, 7);
+	status->cvg.cdd_6lo_ula.present = true;
+	status->cvg.cdd_6lo_ula.context_id = 2;
+	set_ipv6(&status->cvg.cdd_6lo_ula.prefix, 8);
+	status->cvg.cdd_6lo_ll.present = false;
 }
 
 static void assert_assoc_equal(const struct dect_association_data *exp,
@@ -106,6 +149,98 @@ void dect_rpc_test_status_assert_equal(const struct dect_status_info *expected,
 	zassert_is_null(got->br_net_iface, "br_net_iface must stay NULL over RPC");
 	zassert_mem_equal(expected->fw_version_str, got->fw_version_str,
 			  strlen(expected->fw_version_str) + 1, "fw_version_str");
+
+	zassert_equal(expected->mesh.supported, got->mesh.supported, "mesh.supported");
+	if (expected->mesh.supported) {
+		zassert_equal(expected->mesh.connection_requested, got->mesh.connection_requested,
+			      "mesh.connection_requested");
+		zassert_equal(expected->mesh.enabled, got->mesh.enabled, "mesh.enabled");
+		zassert_equal(expected->mesh.route_info_enabled, got->mesh.route_info_enabled,
+			      "mesh.route_info_enabled");
+		zassert_equal(expected->mesh.automatic, got->mesh.automatic, "mesh.automatic");
+		zassert_equal(expected->mesh.auto_band, got->mesh.auto_band, "mesh.auto_band");
+		zassert_equal(expected->mesh.cluster_owned, got->mesh.cluster_owned,
+			      "mesh.cluster_owned");
+		zassert_equal(expected->mesh.reachable, got->mesh.reachable, "mesh.reachable");
+		zassert_equal(expected->mesh.target_parent_long_rd_id,
+			      got->mesh.target_parent_long_rd_id, "mesh.target_parent");
+		zassert_equal(expected->mesh.attempting_parent_long_rd_id,
+			      got->mesh.attempting_parent_long_rd_id, "mesh.attempting_parent");
+		zassert_equal(expected->mesh.sink_long_rd_id, got->mesh.sink_long_rd_id,
+			      "mesh.sink_long_rd_id");
+		zassert_equal(expected->mesh.route_cost, got->mesh.route_cost, "mesh.route_cost");
+		zassert_equal(expected->mesh.scan_pending, got->mesh.scan_pending,
+			      "mesh.scan_pending");
+		zassert_equal(expected->mesh.scan_channel, got->mesh.scan_channel,
+			      "mesh.scan_channel");
+		zassert_equal(expected->mesh.scan_duration_ms, got->mesh.scan_duration_ms,
+			      "mesh.scan_duration_ms");
+		zassert_equal(expected->mesh.scans_scheduled, got->mesh.scans_scheduled,
+			      "mesh.scans_scheduled");
+		zassert_equal(expected->mesh.scans_completed, got->mesh.scans_completed,
+			      "mesh.scans_completed");
+		zassert_equal(expected->mesh.scan_status, got->mesh.scan_status,
+			      "mesh.scan_status");
+		zassert_equal(expected->mesh.recovery, got->mesh.recovery, "mesh.recovery");
+		zassert_equal(expected->mesh.recovery_remaining_ms,
+			      got->mesh.recovery_remaining_ms, "mesh.recovery_remaining_ms");
+	}
+
+	zassert_equal(expected->rd_id.supported, got->rd_id.supported, "rd_id.supported");
+	if (expected->rd_id.supported) {
+		zassert_equal(expected->rd_id.long_rd_id_conflicts,
+			      got->rd_id.long_rd_id_conflicts, "rd_id.long_rd_id_conflicts");
+		zassert_equal(expected->rd_id.last_long_rd_id, got->rd_id.last_long_rd_id,
+			      "rd_id.last_long_rd_id");
+		zassert_equal(expected->rd_id.last_short_rd_id, got->rd_id.last_short_rd_id,
+			      "rd_id.last_short_rd_id");
+		zassert_equal(expected->rd_id.last_channel, got->rd_id.last_channel,
+			      "rd_id.last_channel");
+		zassert_equal(expected->rd_id.short_rd_id_conflicts,
+			      got->rd_id.short_rd_id_conflicts, "rd_id.short_rd_id_conflicts");
+		zassert_equal(expected->rd_id.short_rd_id_regenerations,
+			      got->rd_id.short_rd_id_regenerations,
+			      "rd_id.short_rd_id_regenerations");
+	}
+
+	zassert_equal(expected->cvg.supported, got->cvg.supported, "cvg.supported");
+	if (expected->cvg.supported) {
+		zassert_equal(expected->cvg.hc_enabled, got->cvg.hc_enabled, "cvg.hc_enabled");
+		zassert_equal(expected->cvg.hc_ready, got->cvg.hc_ready, "cvg.hc_ready");
+		zassert_equal(expected->cvg.cdd_fallback, got->cvg.cdd_fallback,
+			      "cvg.cdd_fallback");
+		zassert_equal(expected->cvg.cdd_dns_count, got->cvg.cdd_dns_count,
+			      "cvg.cdd_dns_count");
+		zassert_equal(expected->cvg.cdd_profile_asn, got->cvg.cdd_profile_asn,
+			      "cvg.cdd_profile_asn");
+		zassert_equal(expected->cvg.cdd_6lo_gua.present, got->cvg.cdd_6lo_gua.present,
+			      "cvg.gua.present");
+		if (expected->cvg.cdd_6lo_gua.present) {
+			zassert_equal(expected->cvg.cdd_6lo_gua.context_id,
+				      got->cvg.cdd_6lo_gua.context_id, "cvg.gua.cid");
+			zassert_mem_equal(&expected->cvg.cdd_6lo_gua.prefix,
+					  &got->cvg.cdd_6lo_gua.prefix, sizeof(struct in6_addr),
+					  "cvg.gua.prefix");
+		}
+		zassert_equal(expected->cvg.cdd_6lo_ula.present, got->cvg.cdd_6lo_ula.present,
+			      "cvg.ula.present");
+		if (expected->cvg.cdd_6lo_ula.present) {
+			zassert_equal(expected->cvg.cdd_6lo_ula.context_id,
+				      got->cvg.cdd_6lo_ula.context_id, "cvg.ula.cid");
+			zassert_mem_equal(&expected->cvg.cdd_6lo_ula.prefix,
+					  &got->cvg.cdd_6lo_ula.prefix, sizeof(struct in6_addr),
+					  "cvg.ula.prefix");
+		}
+		zassert_equal(expected->cvg.cdd_6lo_ll.present, got->cvg.cdd_6lo_ll.present,
+			      "cvg.ll.present");
+		if (expected->cvg.cdd_6lo_ll.present) {
+			zassert_equal(expected->cvg.cdd_6lo_ll.context_id,
+				      got->cvg.cdd_6lo_ll.context_id, "cvg.ll.cid");
+			zassert_mem_equal(&expected->cvg.cdd_6lo_ll.prefix,
+					  &got->cvg.cdd_6lo_ll.prefix, sizeof(struct in6_addr),
+					  "cvg.ll.prefix");
+		}
+	}
 }
 
 static size_t status_cbor_encoded_len(struct nrf_rpc_cbor_ctx *ctx)
@@ -179,6 +314,10 @@ static void test_status_rsp_encode_wire_child_count(const struct dect_status_inf
 	} else {
 		nrf_rpc_encode_buffer(ctx, status->fw_version_str, fw_len);
 	}
+
+	nrf_rpc_encode_bool(ctx, false);
+	nrf_rpc_encode_bool(ctx, false);
+	nrf_rpc_encode_bool(ctx, false);
 }
 
 bool dect_rpc_test_status_decode_wire_extra_children(const struct dect_status_info *status,

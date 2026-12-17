@@ -56,6 +56,7 @@ ZTEST(dect_rpc_status_codec, test_decode_matches_no_dect_if_macro)
 		CBOR_UINT_SMALL(0), CBOR_FALSE,
 		CBOR_BSTR(16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
 		CBOR_UINT_SMALL(0), CBOR_BSTR(1, 0x00),
+		CBOR_FALSE, CBOR_FALSE, CBOR_FALSE,
 	};
 
 	zassert_true(dect_rpc_test_status_decode_cbor(cbor, sizeof(cbor), &out));

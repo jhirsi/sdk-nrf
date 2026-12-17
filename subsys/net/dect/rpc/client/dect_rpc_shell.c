@@ -87,6 +87,124 @@ static int cmd_dect_shell(const struct shell *shell, size_t argc, char **argv)
 	return 0;
 }
 
+static void print_dect_mesh_status_shell(const struct shell *shell,
+					 const struct dect_mesh_status *mesh)
+{
+	if (!mesh->supported) {
+		return;
+	}
+
+	shell_print(shell, "  Mesh:");
+	shell_print(shell, "    Connection requested:       %s",
+		    mesh->connection_requested ? "yes" : "no");
+	shell_print(shell, "    Management:                 %s",
+		    !mesh->enabled ? "stopped" : (mesh->automatic ? "automatic" : "manual"));
+	shell_print(shell, "    Route Info:                 %s",
+		    mesh->route_info_enabled ? "enabled" : "disabled");
+	shell_print(shell, "    Local cluster:              %s",
+		    mesh->cluster_owned ? "Mesh-managed" : "not Mesh-managed");
+	shell_print(shell, "    Upstream:                   %s",
+		    !mesh->enabled ? "stopped"
+				   : (mesh->reachable ? (mesh->route_cost ? "reachable" : "root")
+						      : "no usable route"));
+	if (mesh->target_parent_long_rd_id) {
+		shell_print(shell, "    Target parent long RD ID:   %u",
+			    mesh->target_parent_long_rd_id);
+	} else {
+		shell_print(shell, "    Target parent:              any eligible");
+	}
+	if (mesh->enabled && mesh->attempting_parent_long_rd_id) {
+		shell_print(shell, "    Selected parent long RD ID: %u",
+			    mesh->attempting_parent_long_rd_id);
+	}
+	if (mesh->enabled && mesh->sink_long_rd_id) {
+		shell_print(shell, "    Sink long RD ID:            %u", mesh->sink_long_rd_id);
+	}
+	if (mesh->reachable) {
+		shell_print(shell, "    Route cost:                 %u hops", mesh->route_cost);
+	}
+	if (mesh->scan_pending) {
+		shell_print(shell, "    Discovery:                  channel %u (%u ms)",
+			    mesh->scan_channel, mesh->scan_duration_ms);
+	} else {
+		shell_print(shell, "    Discovery:                  %s",
+			    !mesh->enabled ? "stopped" : (mesh->reachable ? "idle" : "waiting"));
+	}
+	if (mesh->enabled) {
+		shell_print(shell, "    Discovery scope:            %s",
+			    mesh->auto_band ? "configured band" : "explicit channels");
+	}
+	shell_print(shell, "    Scans scheduled/completed:  %u/%u", mesh->scans_scheduled,
+		    mesh->scans_completed);
+	shell_print(shell, "    Last scan status:           %d", mesh->scan_status);
+	shell_print(shell, "    Recovery:                   %s",
+		    mesh->recovery == DECT_MESH_RECOVERY_IDLE
+			    ? "idle"
+			    : (mesh->recovery == DECT_MESH_RECOVERY_DISCOVERY
+				       ? "local cluster paused"
+				       : "restoring local cluster"));
+	if (mesh->recovery == DECT_MESH_RECOVERY_DISCOVERY) {
+		shell_print(shell, "    Discovery pause remaining:  %u ms",
+			    mesh->recovery_remaining_ms);
+	}
+}
+
+static void print_dect_rd_id_status_shell(const struct shell *shell,
+					  const struct dect_rd_id_conflict_status *rd_id)
+{
+	if (!rd_id->supported) {
+		return;
+	}
+
+	shell_print(shell, "  RD ID conflicts:");
+	shell_print(shell, "    Long RD ID detections:      %u", rd_id->long_rd_id_conflicts);
+	if (rd_id->long_rd_id_conflicts) {
+		shell_print(shell,
+			    "    Last long RD ID conflict:   "
+			    "long RD ID %u, short RD ID %u, channel %u",
+			    rd_id->last_long_rd_id, rd_id->last_short_rd_id, rd_id->last_channel);
+	}
+	shell_print(shell, "    Short RD ID detections:     %u", rd_id->short_rd_id_conflicts);
+	shell_print(shell, "    Short RD ID regenerations:  %u",
+		    rd_id->short_rd_id_regenerations);
+}
+
+static void print_dect_cvg_status_shell(const struct shell *shell,
+					const struct dect_cvg_status *cvg)
+{
+	char addr_str[NET_INET6_ADDRSTRLEN];
+
+	if (!cvg->supported) {
+		return;
+	}
+
+	shell_print(shell,
+		    "  CVG: HC enabled=%d hc_ready=%d cdd_fallback=%d cdd_dns=%u cdd_asn=%u",
+		    cvg->hc_enabled, cvg->hc_ready, cvg->cdd_fallback, cvg->cdd_dns_count,
+		    cvg->cdd_profile_asn);
+	if (cvg->cdd_6lo_gua.present || cvg->cdd_6lo_ula.present || cvg->cdd_6lo_ll.present) {
+		shell_print(shell, "  CDD 6Lo (last applied):");
+		if (cvg->cdd_6lo_gua.present) {
+			in6_addr_to_str((const uint8_t *)&cvg->cdd_6lo_gua.prefix, addr_str,
+					sizeof(addr_str));
+			shell_print(shell, "    GUA cid=%u %s/64", cvg->cdd_6lo_gua.context_id,
+				    addr_str);
+		}
+		if (cvg->cdd_6lo_ula.present) {
+			in6_addr_to_str((const uint8_t *)&cvg->cdd_6lo_ula.prefix, addr_str,
+					sizeof(addr_str));
+			shell_print(shell, "    ULA cid=%u %s/64", cvg->cdd_6lo_ula.context_id,
+				    addr_str);
+		}
+		if (cvg->cdd_6lo_ll.present) {
+			in6_addr_to_str((const uint8_t *)&cvg->cdd_6lo_ll.prefix, addr_str,
+					sizeof(addr_str));
+			shell_print(shell, "    LL cid=%u %s/64", cvg->cdd_6lo_ll.context_id,
+				    addr_str);
+		}
+	}
+}
+
 static void print_dect_status_shell(const struct shell *shell, const struct dect_status_info *st)
 {
 	char addr_str[NET_INET6_ADDRSTRLEN];
@@ -100,6 +218,9 @@ static void print_dect_status_shell(const struct shell *shell, const struct dect
 	shell_print(shell, "  Cluster channel:              %u", st->cluster_channel);
 	shell_print(shell, "  Network beacon running:       %s",
 		      st->nw_beacon_running ? "yes" : "no");
+
+	print_dect_mesh_status_shell(shell, &st->mesh);
+	print_dect_rd_id_status_shell(shell, &st->rd_id);
 
 	if (st->parent_count > 0) {
 		shell_print(shell, "  Associations:");
@@ -144,6 +265,8 @@ static void print_dect_status_shell(const struct shell *shell, const struct dect
 	} else {
 		shell_print(shell, "  Border router global IPv6 address: not set");
 	}
+
+	print_dect_cvg_status_shell(shell, &st->cvg);
 
 	if (st->fw_version_str[0] != '\0') {
 		shell_print(shell, "  Modem FW version:             %s", st->fw_version_str);

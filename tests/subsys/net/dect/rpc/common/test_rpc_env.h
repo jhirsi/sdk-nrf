@@ -101,7 +101,10 @@
 		CBOR_BSTR(16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),                     \
 		/* prefix, unused */                                                               \
 		CBOR_UINT_SMALL(0), /* prefix len, unused */                                       \
-		CBOR_BSTR(1, 0x00)  /* fw_version_str: single NUL byte, not an empty string */
+		CBOR_BSTR(1, 0x00), /* fw_version_str: single NUL byte, not an empty string */     \
+		CBOR_FALSE,         /* mesh.supported */                                           \
+		CBOR_FALSE,         /* rd_id.supported */                                          \
+		CBOR_FALSE          /* cvg.supported */
 
 /*
  * Minimal IF_GET_ADDRS response: 0 addrs, 0 prefixes, MTU 1280, carrier on, dormant on.

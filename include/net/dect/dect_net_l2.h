@@ -1199,7 +1199,7 @@ struct dect_association_data {
 	struct in6_addr global_ipv6_addr;
 };
 
-#if defined(CONFIG_NET_L2_DECT_CVG)
+#if defined(CONFIG_NET_L2_DECT_CVG) || defined(CONFIG_DECT_NR_RPC)
 /** Last CDD-applied /64 prefix for one 6Lo context (mirrors Annex A PREFIX IE). */
 struct dect_cdd_6lo_ctx_status {
 	bool present;
@@ -1207,8 +1207,10 @@ struct dect_cdd_6lo_ctx_status {
 	struct in6_addr prefix;
 };
 
-/** CVG/CDD state exposed via @ref NET_REQUEST_DECT_STATUS_INFO_GET. */
+/** CVG/CDD state exposed by @ref NET_REQUEST_DECT_STATUS_INFO_GET. */
 struct dect_cvg_status {
+	/** Server provides this CVG/CDD snapshot (CONFIG_NET_L2_DECT_CVG). */
+	bool supported;
 	/** Build has header compression (CONFIG_NET_L2_DECT_CVG_HC). */
 	bool hc_enabled;
 	/** PT: 6Lo contexts from CDD applied; EP 0x8003 TX allowed when HC enabled. */
@@ -1281,7 +1283,7 @@ struct dect_status_info {
 	/** Modem firmware version */
 	char fw_version_str[100];
 
-#if defined(CONFIG_NET_L2_DECT_CVG)
+#if defined(CONFIG_NET_L2_DECT_CVG) || defined(CONFIG_DECT_NR_RPC)
 	/** Host CVG/CDD state (L2). */
 	struct dect_cvg_status cvg;
 #endif
