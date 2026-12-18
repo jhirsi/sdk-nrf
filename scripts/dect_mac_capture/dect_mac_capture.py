@@ -186,6 +186,8 @@ def main():
                         help='tap: link type 304 as the Wireshark dissector reads it, '
                         'spec: link type 304 as in the DSR specification, nr: link type 301 '
                         'without metadata (default: %(default)s)')
+    parser.add_argument('--no-rtscts', action='store_true',
+                        help='disable UART RTS/CTS hardware flow control')
     args = parser.parse_args()
 
     if (args.port is None) == (args.input_file is None):
@@ -196,7 +198,10 @@ def main():
         reader = lambda: source.read(65536)
     else:
         import serial
-        source = serial.Serial(args.port, args.baud, timeout=0.1)
+        source = serial.Serial(args.port, args.baud, timeout=0.1,
+                               rtscts=not args.no_rtscts)
+        if hasattr(source, 'set_buffer_size'):
+            source.set_buffer_size(rx_size=65536, tx_size=65536)
         reader = lambda: source.read(max(1, source.in_waiting))
 
     output = args.output or time.strftime('dect_mac_%Y%m%d_%H%M%S.pcap')

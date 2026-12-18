@@ -23,7 +23,7 @@ With sysbuild, the snippet is passed to the image, for example for the DECT shel
 
    west build -p -b nrf9151dk/nrf9151/ns -- -DEXTRA_CONF_FILE="overlay-phy-mac-sample.conf" -Ddect_shell_SNIPPET=nrf91-dect-mac-capture-uart
 
-The snippet enables ``CONFIG_DECT_PHY_MAC_SAMPLE_CAPTURE`` and ``uart1`` at 1 Mbaud.
+The snippet enables ``CONFIG_DECT_PHY_MAC_SAMPLE_CAPTURE`` and ``uart1`` at 1 Mbaud with hardware flow control.
 
 The capture cannot be combined with the UART backend of the modem trace.
 The build stops with an error if the ``nrf91-modem-trace-uart`` snippet or ``CONFIG_NRF_MODEM_LIB_TRACE_BACKEND_UART`` is used together with the capture.
