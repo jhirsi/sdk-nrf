@@ -77,6 +77,346 @@ Main command structure:
 Quick start tutorial
 ====================
 
+Experimental application-core MAC
+---------------------------------
+
+.. note::
+   ``dect_phy_mac_sample`` is an experimental sample and work in progress.
+   It is not a complete, fully tested, or production-ready MAC solution;
+   features, configuration options, and behavior may change.
+   MAC security keys and counters are stored in non-secure Zephyr settings
+   (with public default keys) rather than secure storage (TF-M / PSA) and
+   are intended for development and trials only.
+
+The default configuration uses the modem-side MAC (``dect_mdm``).
+The experimental application-core MAC (``dect_phy_mac_sample``) instead runs
+the DECT NR+ MAC and DLC layers on the nRF91 application core directly on top
+of the DECT PHY modem firmware (``nrf_modem_dect_phy``).
+It reuses the host L2 CVG/CDD and IPv6/Ethernet sink stack and adds Mesh
+routing, Mode 1 MAC security, HARQ, Scheduled Access (SA) burst mode, and
+``dect mac`` diagnostics.
+All builds below require compatible DECT PHY modem firmware and include
+:file:`overlay-phy-mac-ssr.conf` for Selective Source Routing (SSR); build
+every node in a network with the same SSR choice.
+Scheduled Access (SA) burst mode is the default configuration; Random Access (RA)
+variants omit :file:`overlay-phy-mac-scheduled-access.conf`.
+For driver settings, diagnostics, and throughput tuning, see
+:file:`nrf/drivers/dect/dect_phy_mac_sample/README.rst` and
+:file:`nrf/drivers/dect/dect_phy_mac_sample/TESTING_throughput.rst`.
+Optional overlays:
+
+* :file:`overlay-phy-mac-sa-perf.conf` -- disable network debug/HC and optimize for speed (max SA burst throughput).
+* :file:`overlay-phy-mac-mdm-compat.conf` -- allow Release 1 modem-MAC (``dect_mdm``) peers to associate with an FT.
+* :file:`overlay-phy-mac-harq-pipeline.conf` / :file:`overlay-phy-mac-harq-pipeline-pt.conf` -- two-process HARQ pipelining (included in the RA builds below; not needed for SA burst).
+
+All commands run from ``$NCS_ROOT/nrf/samples/dect/dect_shell``
+(``export NCS_ROOT="$(west topdir)"``).
+For the FT sink, omit ``eth-rx.overlay`` (it is for modem-MAC builds only).
+
+Scheduled Access (SA, default)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**FT (Seeed W5500 Ethernet sink):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_sa_ft_sink -- \
+     -DSHIELD=seeed_w5500 \
+     -DEXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;cvg_cdd_common.conf;cvg_cdd_ft_eth_sink.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-sink.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-scheduled-access.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=w5500-seeed.overlay
+
+**Relay (PT-FT):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_sa_relay -- \
+     -DEXTRA_CONF_FILE="cvg_cdd_common.conf;cvg_cdd_pt.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-pt.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-relay.conf;overlay-phy-mac-scheduled-access.conf"
+
+**Leaf (PT):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_sa_leaf -- \
+     -DEXTRA_CONF_FILE="cvg_cdd_common.conf;cvg_cdd_pt.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-pt.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-scheduled-access.conf"
+
+Random Access (RA)
+~~~~~~~~~~~~~~~~~~
+
+**FT (Seeed W5500 Ethernet sink):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_ra_ft_sink -- \
+     -DSHIELD=seeed_w5500 \
+     -DEXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;cvg_cdd_common.conf;cvg_cdd_ft_eth_sink.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-sink.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-harq-pipeline.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=w5500-seeed.overlay
+
+**Relay (PT-FT):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_ra_relay -- \
+     -DEXTRA_CONF_FILE="cvg_cdd_common.conf;cvg_cdd_pt.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-pt.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-harq-pipeline.conf;overlay-phy-mac-harq-pipeline-pt.conf;overlay-phy-mac-relay.conf"
+
+**Leaf (PT):**
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_ra_leaf -- \
+     -DEXTRA_CONF_FILE="cvg_cdd_common.conf;cvg_cdd_pt.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-pt.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-harq-pipeline.conf;overlay-phy-mac-harq-pipeline-pt.conf"
+
+MAC packet capture (pcap)
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Add ``-Ddect_shell_SNIPPET=nrf91-dect-mac-capture-uart`` to any app-core MAC
+build above to stream TX/RX PHY headers and MAC PDUs over the DK's second
+virtual COM port (``uart1`` at 1 Mbaud with hardware flow control; cannot be combined with
+``nrf91-modem-trace-uart``):
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -d build_sa_ft_sink_capt -- \
+     -DSHIELD=seeed_w5500 \
+     -Ddect_shell_SNIPPET=nrf91-dect-mac-capture-uart \
+     -DEXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;cvg_cdd_common.conf;cvg_cdd_ft_eth_sink.conf;overlay-phy-mac-sample.conf;overlay-phy-mac-sink.conf;overlay-phy-mac-ssr.conf;overlay-phy-mac-scheduled-access.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=w5500-seeed.overlay \
+     -Ddect_shell_CONFIG_DECT_PHY_MAC_SAMPLE_CAPTURE_BUFFER_SIZE=2048 \
+     -Ddect_shell_CONFIG_DECT_PHY_MAC_SAMPLE_CAPTURE_QUEUE_LEN=16
+
+Capture to a pcap file for Wireshark (4.6 or later) using the second COM port:
+
+.. code-block:: console
+
+   python "$NCS_ROOT/nrf/scripts/dect_mac_capture/dect_mac_capture.py" <VCOM1_PORT> -o capture.pcap
+
+To decrypt Mode 1 payloads (using the default trial cipher key; replace with
+your ``--sec_cipher_key`` if changed) and decode CDD / reassemble segmented SSR
+downlink PDUs in Wireshark, pass the cipher key and :file:`dect_nr_cdd.lua`
+(or copy the Lua file to Wireshark's personal Lua plugins folder under
+:guilabel:`Help` > :guilabel:`About Wireshark` > :guilabel:`Folders`):
+
+.. code-block:: console
+
+   wireshark -X lua_script:"$NCS_ROOT/nrf/scripts/dect_mac_capture/dect_nr_cdd.lua" \
+     -o dect_nr.cipher_key_0:4a7573744164656661756c7421212121 capture.pcap
+
+See :file:`nrf/scripts/dect_mac_capture/README.rst` for live Wireshark piping
+and layout options.
+
+Application-core MAC Internet sink trial
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The flash commands below use the default SA builds (substitute ``build_ra_*``
+for RA).
+
+**Flash terminal -- FT1:**
+
+.. code-block:: console
+
+   export NCS_ROOT="$(west topdir)"
+   cd "$NCS_ROOT/nrf/samples/dect/dect_shell"
+   read -r -p "FT1 debug probe serial number: " FT1_PROBE
+   west flash -d build_sa_ft_sink --dev-id "$FT1_PROBE"
+
+**Flash terminal -- PT3:**
+
+.. code-block:: console
+
+   export NCS_ROOT="$(west topdir)"
+   cd "$NCS_ROOT/nrf/samples/dect/dect_shell"
+   read -r -p "PT3 debug probe serial number: " PT3_PROBE
+   west flash -d build_sa_leaf --dev-id "$PT3_PROBE"
+
+Use compatible DECT PHY modem firmware. Settings persist across flashing;
+stop active roles before applying the settings below, and retry deactivation
+after disconnect completes if it reports busy.
+
+**FT1 serial terminal:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type FT -n 305419896 -t 1 -b 2 --nw_join_target 0 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect status
+   net iface
+   net route
+
+The FT terminates backend traffic automatically; PT-FT and PT devices do not,
+so no backend setting is needed.
+Wait for the cluster and an Ethernet IPv6 prefix/default router. All devices
+must use matching security keys; the public sample keys are for trials only.
+
+**PT3 serial terminal -- start with a two-device PT-to-FT trial:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type PT -n 305419896 -t 3 -b 2 --nw_join_target 1 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect status
+   ping -d fe80::1:0:1 -c 4
+   ping -d fe80::1:0:1 -c 4 -l 1452
+
+The second ping carries a 1500-byte IPv6 packet, including IPv6/ICMPv6 headers.
+Confirm CDD address installation before Internet traffic.
+
+To exercise multihop, add a third DK as PT-FT2:
+
+**Flash terminal -- PT-FT2:**
+
+.. code-block:: console
+
+   export NCS_ROOT="$(west topdir)"
+   cd "$NCS_ROOT/nrf/samples/dect/dect_shell"
+   read -r -p "PT-FT2 debug probe serial number: " RELAY2_PROBE
+   west flash -d build_sa_relay --dev-id "$RELAY2_PROBE"
+
+**PT-FT2 serial terminal:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type PT-FT -n 305419896 -t 2 -b 2 --nw_join_target 1 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect status
+
+Wait for parent 1 and the relay cluster, then reconfigure PT3:
+
+**PT3 serial terminal -- strict two-hop path:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type PT -n 305419896 -t 3 -b 2 --nw_join_target 2 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect status
+   ping -d fe80::1:0:1 -c 4
+   ping -d fe80::1:0:1 -c 4 -l 1452
+
+For the remaining four-device trial, keep FT1 and PT-FT2 running, flash or
+reconfigure device 3 as PT-FT3 (use ``build_sa_relay`` for relay headroom), and
+add PT4. The strict path is FT1 -> PT-FT2 -> PT-FT3 -> PT4.
+
+**PT-FT3 serial terminal:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type PT-FT -n 305419896 -t 3 -b 2 --nw_join_target 2 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect mac status
+   dect status
+   net iface
+   net route
+   ping -d fe80::1:0:1 -c 4
+   ping -d fe80::1:0:1 -c 4 -l 1452
+
+Wait for parent 2 and the relay cluster before connecting PT4.
+
+**Flash terminal -- PT4:**
+
+.. code-block:: console
+
+   export NCS_ROOT="$(west topdir)"
+   cd "$NCS_ROOT/nrf/samples/dect/dect_shell"
+   read -r -p "PT4 debug probe serial number: " PT4_PROBE
+   west flash -d build_sa_leaf --dev-id "$PT4_PROBE"
+
+**PT4 serial terminal:**
+
+.. code-block:: console
+
+   dect disconnect
+   dect deactivate
+   dect sett --dev_type PT -n 305419896 -t 4 -b 2 --nw_join_target 3 --mesh on
+   dect sett --sec_mode mode_1
+   dect connect
+   dect mac status
+   dect status
+   net iface
+   net route
+   ping -d fe80::1:0:1 -c 4
+   ping -d fe80::1:0:1 -c 4 -l 1452
+
+Check parent IDs 1, 2 and 3 and route costs 1, 2 and 3 on devices 2, 3 and 4.
+Each device must have its own link-local, ULA and GUA addresses, with sink ID 1
+and its own Long RD ID in the IID. All CDD contexts must describe FT1's profile.
+Normal operation must not increment the RD ID conflict counters.
+
+**FT1 serial terminal -- locally originated downlink:**
+
+.. code-block:: console
+
+   dect mac status
+   dect status
+   net route
+   ping -d fe80::1:0:4 -c 4
+   ping -d fe80::1:0:4 -c 4 -l 1452
+
+**Upstream IPv6 router:** it must provide a routable /64 and default-router
+advertisement on the W5500 LAN. The sink embeds its ID in bits 64--95 to create
+the DECT /96. For example, ``2001:db8:1234:5678::/64`` and sink ID 1 yield
+``2001:db8:1234:5678:0:1::/96``; this documentation prefix is not Internet-routable.
+The sink's Ethernet ND proxy publishes direct children when they associate. It
+publishes a multihop peer after that peer's first packet toward a global
+destination outside the /96, for example the ping below. Inbound-first traffic to
+a multihop peer that has not sent such a packet needs a return route for the
+actual /96 through the sink's Ethernet link-local address. The following Linux
+router commands install that optional route and require ``route`` from ``net-tools``:
+
+.. code-block:: console
+
+   read -r -p "Router LAN interface connected to the W5500: " UPLINK_IF
+   read -r -p "Actual DECT prefix, including /96: " DECT_PREFIX
+   read -r -p "Sink Ethernet link-local address, without interface suffix: " SINK_ETH_LL
+   sudo route -A inet6 add "$DECT_PREFIX" gw "$SINK_ETH_LL" dev "$UPLINK_IF"
+   route -A inet6 -n
+
+The route must be updated after Ethernet MAC/address or upstream prefix changes.
+Persist it using the upstream router's network configuration. No upstream
+configuration is changed automatically by this sample. Hosts on the same /64
+may also need the /96 route; a router-only route primarily covers off-LAN replies.
+
+**PT-FT3 serial terminal -- Internet through the sink:**
+
+.. code-block:: console
+
+   dect status
+   ping -d 2001:4860:4860::8888 -c 4
+
+**PT4 serial terminal -- three-hop Ethernet/Internet path:**
+
+.. code-block:: console
+
+   dect mac status
+   dect status
+   net iface
+   net route
+   ping -d 2001:4860:4860::8888 -c 4
+
+PT traffic outside its mesh prefix uses backend routing. The sink forwards it
+through Ethernet; replies use type 100 once SSR registration is available, or
+ordinary type-011 downlink otherwise. A ping to the sink itself exercises
+locally originated type-101 replies, not SSR backend downlink.
+
+Builds and simulated packet tests do not establish W5500/RF timing, live Internet
+reachability, sustained-load stability or full Release 2 conformance. Verify
+the two-device case first, then multihop and parent-loss recovery on hardware.
+
+Default modem-MAC tutorial
+-------------------------
+
 **Step 1: Basic Two-Device Setup**
 
 Device 1 (FT - Network Creator)::
@@ -470,6 +810,15 @@ FT: Start RX for receiving raw data
 PT: Send raw data to FT device
 ==============================
 
+``dect tx`` and ``dect rx`` use ``AF_PACKET`` packet sockets on the DECT interface.
+When you build with CVG/CDD overlays (see :ref:`dect_shell_cvg_cdd`), ``dect tx`` wraps the
+payload in a CVG Data EP IE using a Nordic End Point from
+:kconfig:option:`CONFIG_DECT_L2_SHELL_CVG_RAW_EP` (default ``0xA00C``, range ``0xA00C``–``0xA00F``).
+Custom applications use the same mechanism with any opaque EP (including other vendors'
+company allocations); see :ref:`dect_l2_cvg_opaque_raw`.
+
+Without CVG, behavior is unchanged: opaque bytes are sent as unframed DLC SDUs.
+
 * Send data to a FT device:
 
   .. code-block:: console
@@ -685,6 +1034,46 @@ Building
 
 See :ref:`cmake_options` for instructions on how to provide CMake options, for example to use a configuration overlay.
 
+.. _dect_shell_cvg_cdd:
+
+CVG / CDD (IPv6 profile + header compression)
+=============================================
+
+Optional overlays enable host-side Convergence Layer (CVG) and Configuration Data Distribution
+(CDD) on DLC SDUs. See :ref:`dect_l2_cvg_cdd` for behavior (CDD carries GUA/ULA/DNS; PT applies
+6Lo contexts only; legacy raw IPv6 SDUs still accepted).
+Opaque data over CVG uses packet sockets and application-chosen EPs (shell: Nordic range only);
+see :ref:`dect_l2_cvg_opaque_raw`.
+
+Use the **same overlay set on both devices** in a pair (FT sink + PT, or two lab devices).
+
+**Portable Terminal (PT)** — append after default :file:`prj.conf`:
+
+.. code-block:: console
+
+   cd nrf/samples/dect/dect_shell
+   west build -p -b nrf9151dk/nrf9151/ns -- \
+     -DEXTRA_CONF_FILE="cvg_cdd_common.conf;cvg_cdd_pt.conf"
+
+**Fixed Terminal (FT) with Ethernet sink** — merge with the Ethernet sink conf files (example: Seeed W5500):
+
+.. code-block:: console
+
+   west build -p -b nrf9151dk/nrf9151/ns -- \
+     -DSHIELD=seeed_w5500 \
+     -DEXTRA_CONF_FILE="eth_common.conf;eth_w5500.conf;eth_w5500_seeed.conf;cvg_cdd_common.conf;cvg_cdd_ft_eth_sink.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE="eth-rx.overlay;w5500-seeed-static-mac.overlay"
+
+On the PT, after parent association, the stack sends a CDD request automatically; the FT responds
+with the IPv6 profile (delegated GUA, :kconfig:option:`CONFIG_NET_L2_DECT_ULA_PREFIX`, and IPv6 DNS
+from RA RDNSS when available). :file:`cvg_cdd_pt.conf` enables
+:kconfig:option:`CONFIG_NET_L2_DECT_CDD_CLIENT_APPLY_DNS`, disables
+:kconfig:option:`CONFIG_DNS_SERVER_IP_ADDRESSES` (no static ``DNS_SERVER*`` from :file:`prj.conf`),
+and sets :kconfig:option:`CONFIG_DNS_RECONFIGURE_CLEANUP` so CDD updates replace old resolver
+entries. DNS is available after the first CDD Response. Enable ``CONFIG_NET_L2_DECT_CDD_LOG_LEVEL_INF`` (included in
+:file:`cvg_cdd_common.conf`) to print the parsed profile on the PT. CVG/CDD drops and TX fallbacks
+log at **WRN** on ``net_l2_dect_cvg`` / ``net_l2_dect_cdd`` (peer long RD ID when known).
+
 .. _dect_shell_ft_sink_border_router:
 
 FT/Sink: Border Router
@@ -745,15 +1134,15 @@ LTE with `Serial Modem <ncs-serial-modem_>`_ running on external nRF9151 DK
 .. note::
    Change VDD (nPM VOUT1) from 1.8V to 3.3V using the `Board Configurator app`_ in both DKs.
 
-Modem shared memory (:ncs-file:`/samples/dect/dect_shell/eth-rx.overlay`)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Modem shared memory (:file:`eth-rx.overlay`)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Ethernet sink builds forward the DECT uplink (PT TX → FT RX) to ``eth0`` and need a larger shared-memory RX region in the modem than the default partition.
-The region sizes are defined in the :ncs-file:`/samples/dect/dect_shell/eth-rx.overlay` file.
+Modem-MAC Ethernet sink builds forward the DECT uplink (PT TX → FT RX) to ``eth0`` and need a larger shared-memory RX region in the modem than the default partition.
+The region sizes are defined in the :file:`eth-rx.overlay` file.
 
-Pass ``-DEXTRA_DTC_OVERLAY_FILE="eth-rx.overlay;<shield-mac.overlay>"`` on every Ethernet build (semicolon-separated list; :ncs-file:`eth-rx.overlay` first).
+Pass ``-DEXTRA_DTC_OVERLAY_FILE="eth-rx.overlay;<shield-mac.overlay>"`` on modem-MAC Ethernet builds (semicolon-separated list; ``eth-rx.overlay`` first). The application-core MAC trial above retains its default PHY shared-memory layout.
 Use ``EXTRA_DTC_OVERLAY_FILE`` instead of ``DTC_OVERLAY_FILE``.
-Setting ``DTC_OVERLAY_FILE`` replaces the auto-applied :ncs-file:`/samples/dect/dect_shell/boards/nrf9151dk_nrf9151_ns.overlay` file, on top of which both overlays layer.
+Setting ``DTC_OVERLAY_FILE`` replaces the auto-applied :file:`boards/nrf9151dk_nrf9151_ns.overlay` file, on top of which both overlays layer.
 
 Ethernet with W5500 shield (Arceli)
 -----------------------------------
@@ -938,6 +1327,12 @@ On an Ethernet sink that itself needs to run ``dect discover`` (as opposed to ju
 
 iperf3 support
 ==============
+
+These builds use DECT MAC in the modem (:file:`dect_mdm`) with
+:file:`iperf3-common.conf`. The :file:`iperf3-tx.overlay` and
+:file:`iperf3-rx.overlay` files enlarge modem IPC shared heaps and shrink
+application RAM; use them only here, not with application-core
+:file:`overlay-phy-mac-sample.conf` (see the PHY MAC mesh iperf section above).
 
 To build the DeSh sample with iperf3 support, for example:
 

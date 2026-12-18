@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
-/* larger TX buffer for reception */
+/* Larger app->modem IPC heap for iperf3 client (dect_mdm). Not for
+ * dect_phy_mac_sample — keep the default board SRAM split there.
+ */
 
 /delete-node/ &sram0_ns_modem;
 /delete-node/ &sram0_ns_app;
