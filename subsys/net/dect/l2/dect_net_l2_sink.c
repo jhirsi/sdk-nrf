@@ -45,6 +45,12 @@
 #include "dect_net_l2_internal.h"
 #include "dect_net_l2_ipv6.h"
 #include "dect_net_l2_sink.h"
+#if defined(CONFIG_NET_L2_DECT_CDD_SERVER)
+#include "dect_net_l2_cdd.h"
+#endif
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)
+#include <net/dect/dect_net_l2_rpc.h>
+#endif
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_l2_dect_br, CONFIG_NET_L2_DECT_BR_LOG_LEVEL);
@@ -641,7 +647,10 @@ static void dect_net_l2_net_mgmt_ipv6_event_handler(struct net_mgmt_event_callba
 
 bool dect_net_l2_sink_ipv6_prefix_get(struct dect_net_l2_sink_ipv6_prefix *prefix_out)
 {
-	if (!atomic_get(&sink_prefix_addr_set) || iface_for_prefix == NULL) {
+	if (!atomic_get(&sink_prefix_addr_set)) {
+		return false;
+	}
+	if (!IS_ENABLED(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK) && iface_for_prefix == NULL) {
 		return false;
 	}
 	prefix_out->len = sink_dect_prefix_len_bytes;
@@ -650,6 +659,91 @@ bool dect_net_l2_sink_ipv6_prefix_get(struct dect_net_l2_sink_ipv6_prefix *prefi
 
 	return true;
 }
+
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)
+#define REMOTE_SINK_MAX_DNS 4
+
+static struct k_spinlock remote_sink_dns_lock;
+static struct in6_addr remote_sink_dns[REMOTE_SINK_MAX_DNS];
+static size_t remote_sink_dns_count;
+
+size_t dect_net_l2_sink_remote_dns_get(struct in6_addr *out, size_t max)
+{
+	k_spinlock_key_t key;
+	size_t n;
+
+	if (out == NULL || max == 0U) {
+		return 0U;
+	}
+
+	key = k_spin_lock(&remote_sink_dns_lock);
+	n = MIN(remote_sink_dns_count, max);
+	if (n > 0U) {
+		memcpy(out, remote_sink_dns, n * sizeof(struct in6_addr));
+	}
+	k_spin_unlock(&remote_sink_dns_lock, key);
+	return n;
+}
+
+int dect_net_l2_sink_remote_update(bool up, const struct in6_addr *gua_prefix,
+				   const struct in6_addr *dns_addrs, size_t dns_count)
+{
+	struct dect_sink_status_evt sink_status_data = { 0 };
+	struct dect_net_ipv6_prefix_config cfg = { 0 };
+	k_spinlock_key_t key;
+	size_t store_dns = 0U;
+
+	if (up && gua_prefix == NULL) {
+		return -EINVAL;
+	}
+
+	if (iface_for_dect == NULL) {
+		iface_for_dect = net_if_get_first_by_type(&NET_L2_GET_NAME(DECT));
+	}
+	if (iface_for_dect == NULL) {
+		return -ENODEV;
+	}
+
+	if (up && dns_addrs != NULL && dns_count > 0U) {
+		store_dns = MIN(dns_count, (size_t)REMOTE_SINK_MAX_DNS);
+	}
+
+	key = k_spin_lock(&remote_sink_dns_lock);
+	if (store_dns > 0U) {
+		memcpy(remote_sink_dns, dns_addrs, store_dns * sizeof(struct in6_addr));
+	}
+	remote_sink_dns_count = store_dns;
+	k_spin_unlock(&remote_sink_dns_lock, key);
+
+	if (up) {
+		sink_apply_learned_delegated_prefix(gua_prefix);
+		cfg.prefix = sink_prefix_addr;
+		cfg.prefix_len = sink_dect_prefix_len_bytes;
+		sink_config_changed_defer(&cfg);
+		sink_status_data.sink_status = DECT_SINK_STATUS_CONNECTED;
+		sink_status_data.br_iface = NULL;
+		dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
+#if defined(CONFIG_NET_L2_DECT_CDD_SERVER)
+		dect_net_l2_cdd_server_profile_revision_notify(iface_for_dect);
+#endif
+		LOG_INF("SINK (remote): applied GUA prefix %s/%u (%zu DNS)",
+			net_sprint_ipv6_addr(&sink_prefix_addr),
+			(unsigned int)sink_dect_prefix_len_bytes * 8U, store_dns);
+	} else {
+		sink_clear_prefix();
+		sink_config_changed_defer(&cfg);
+		sink_status_data.sink_status = DECT_SINK_STATUS_DISCONNECTED;
+		sink_status_data.br_iface = NULL;
+		dect_mgmt_sink_status_evt(iface_for_dect, sink_status_data);
+#if defined(CONFIG_NET_L2_DECT_CDD_SERVER)
+		dect_net_l2_cdd_server_profile_revision_notify(iface_for_dect);
+#endif
+		LOG_INF("SINK (remote): uplink down, cleared GUA prefix and DNS");
+	}
+
+	return 0;
+}
+#endif /* CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK */
 
 static struct net_mgmt_event_callback net_if_cb;
 

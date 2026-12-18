@@ -23,6 +23,9 @@
 /** Max child associations in DECT_RPC_CMD_IF_STATUS (client and server must match). */
 #define DECT_RPC_MAX_STATUS_CHILDREN 16
 
+/** Max upstream DNS server IPv6 addresses in DECT_RPC_CMD_SINK_UPDATE. */
+#define DECT_RPC_MAX_SINK_DNS 4
+
 /** Max tunneled IPv6 payload (IF_SEND / IF_RECEIVE); both roles must use the same Kconfig. */
 #define DECT_RPC_MAX_IP_PKT CONFIG_DECT_NR_RPC_MAX_IP_PKT
 

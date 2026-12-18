@@ -66,6 +66,23 @@ void dect_net_l2_link_state_register(dect_net_l2_link_state_cb_t cb);
  */
 void dect_net_l2_rpc_client_set_connected(bool connected);
 
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK) || defined(__DOXYGEN__)
+/**
+ * @brief Apply remote sink uplink state pushed by an RPC client border router.
+ *
+ * Updates the DECT sink /96 prefix (from the delegated /64 + own long RD ID),
+ * stores upstream DNS servers for the CDD server profile, and notifies L2/CDD.
+ *
+ * @param up         true when the remote uplink has a usable global /64 prefix.
+ * @param gua_prefix Delegated /64 prefix (required when @p up is true).
+ * @param dns_addrs  Optional array of upstream IPv6 DNS server addresses.
+ * @param dns_count  Number of entries in @p dns_addrs.
+ * @return 0 on success, negative errno on error.
+ */
+int dect_net_l2_sink_remote_update(bool up, const struct in6_addr *gua_prefix,
+				   const struct in6_addr *dns_addrs, size_t dns_count);
+#endif /* CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK || __DOXYGEN__ */
+
 /** @} */
 
 #endif /* CONFIG_DECT_NR_RPC_SERVER || __DOXYGEN__ */

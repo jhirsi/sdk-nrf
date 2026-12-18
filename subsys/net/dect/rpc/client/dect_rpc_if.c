@@ -10,6 +10,7 @@
 
 #include "dect_rpc_ids.h"
 #include "dect_rpc_common.h"
+#include "dect_rpc_eth_br.h"
 #include <nrf_rpc.h>
 #include <nrf_rpc/nrf_rpc_serialize.h>
 #include <nrf_rpc_cbor.h>
@@ -23,6 +24,9 @@
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/net_core.h>
+#if defined(CONFIG_NET_L2_ETHERNET)
+#include <zephyr/net/ethernet.h>
+#endif
 #include <zephyr/net/net_linkaddr.h>
 
 #include <zephyr/net/mld.h>
@@ -43,8 +47,13 @@ static void dect_rpc_addr_sync_work_fn(struct k_work *work);
 
 static enum net_verdict dect_rpc_l2_recv(struct net_if *iface, struct net_pkt *pkt)
 {
-	ARG_UNUSED(iface);
-	ARG_UNUSED(pkt);
+#if defined(CONFIG_NET_L2_ETHERNET)
+	net_pkt_set_ll_proto_type(pkt, NET_ETH_PTYPE_IPV6);
+#endif
+	if (net_pkt_lladdr_src(pkt)->len == 0U && iface != NULL) {
+		(void)net_linkaddr_copy(net_pkt_lladdr_src(pkt),
+					net_if_get_link_addr(iface));
+	}
 	return NET_CONTINUE;
 }
 
@@ -296,6 +305,20 @@ static bool dect_rpc_client_apply_get_addrs_rsp(struct net_if *iface, struct nrf
 		}
 	}
 
+	{
+		const struct in6_addr *gua_pfx96 = NULL;
+
+		for (uint32_t j = 0; j < prefix_count; j++) {
+			if (prefixes[j].len == 96U &&
+			    !net_ipv6_is_ll_addr((struct net_in6_addr *)&prefixes[j].addr) &&
+			    !net_ipv6_is_ula_addr((struct net_in6_addr *)&prefixes[j].addr)) {
+				gua_pfx96 = &prefixes[j].addr;
+				break;
+			}
+		}
+		dect_rpc_eth_br_dect_prefix_sync(iface, gua_pfx96, gua_pfx96 != NULL);
+	}
+
 	/* MTU: mirror server dect0 to client iface only. */
 	if (mtu > 0 && mtu <= 0xFFFF) {
 		net_if_set_mtu(iface, (uint16_t)mtu);
@@ -533,6 +556,7 @@ void dect_rpc_client_notify_rpc_init_done(void)
 	k_work_schedule(&dect_rpc_auto_sync_work,
 			K_SECONDS(CONFIG_DECT_NR_RPC_AUTO_SYNC_DELAY_SEC));
 #endif
+	dect_rpc_eth_br_rpc_ready();
 }
 
 /* Decoder for IF_RECEIVE: server sends raw IPv6 packet to client (event; server uses event
@@ -580,6 +604,7 @@ static void dect_rpc_cmd_if_receive(const struct nrf_rpc_group *group, struct nr
 	}
 
 	if (pkt) {
+		dect_rpc_eth_br_learn_descendant(iface, pkt);
 		LOG_DBG("RPC recv %zu bytes -> net stack", pkt_data_len);
 		if (net_recv_data(iface, pkt) < 0) {
 			LOG_ERR("RPC recv %zu bytes: net_recv_data failed (drop)", pkt_data_len);

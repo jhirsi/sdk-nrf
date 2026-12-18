@@ -237,7 +237,7 @@ config NET_L2_DECT_CDD_INCLUDE_ULA_PREFIX
 config NET_L2_DECT_CDD_INCLUDE_DNS
 	bool "Include IPv6 DNS servers in CDD"
 	default y
-	depends on NET_L2_DECT_CDD_SERVER && DNS_RESOLVER
+	depends on NET_L2_DECT_CDD_SERVER && (DNS_RESOLVER || DECT_NR_RPC_SERVER_REMOTE_SINK)
 
 config NET_L2_DECT_CDD_MAX_DNS_SERVERS
 	int "Maximum DNS addresses in one CDD Response"

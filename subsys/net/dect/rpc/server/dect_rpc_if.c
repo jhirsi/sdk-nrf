@@ -404,6 +404,17 @@ static void dect_rpc_cmd_if_send(const struct nrf_rpc_group *group, struct nrf_r
 	}
 
 	net_pkt_set_family(pkt, AF_INET6);
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)
+	{
+		struct in6_addr src;
+
+		/* IPv6 source address starts at offset 8 (after 8-byte fixed header). */
+		memcpy(&src, pkt_data + 8, sizeof(src));
+		if (net_if_ipv6_addr_lookup_by_iface(server_dect_if, &src) == NULL) {
+			net_pkt_set_forwarding(pkt, true);
+		}
+	}
+#endif
 	if (target_long_rd_id != 0U) {
 		target_long_rd_id = htonl(target_long_rd_id);
 		net_pkt_lladdr_dst(pkt)->len = sizeof(target_long_rd_id);
@@ -654,6 +665,75 @@ NRF_RPC_CBOR_CMD_DECODER(dect_rpc_group, dect_rpc_cmd_connect, DECT_RPC_CMD_CONN
 			 dect_rpc_cmd_connect, NULL);
 NRF_RPC_CBOR_CMD_DECODER(dect_rpc_group, dect_rpc_cmd_disconnect, DECT_RPC_CMD_DISCONNECT,
 			 dect_rpc_cmd_disconnect, NULL);
+
+static void dect_rpc_cmd_sink_update(const struct nrf_rpc_group *group,
+				     struct nrf_rpc_cbor_ctx *ctx, void *handler_data)
+{
+	bool up;
+	const uint8_t *p;
+	size_t sz;
+	struct in6_addr gua_prefix = { 0 };
+	struct in6_addr dns_addrs[DECT_RPC_MAX_SINK_DNS];
+	uint32_t dns_count;
+	size_t dns_store = 0U;
+	int32_t rsp_status = -EINVAL;
+
+	ARG_UNUSED(handler_data);
+
+	dect_rpc_server_note_client_activity();
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		goto out;
+	}
+	up = nrf_rpc_decode_bool(ctx);
+	p = nrf_rpc_decode_buffer_ptr_and_size(ctx, &sz);
+	if (!p || sz < sizeof(struct in6_addr)) {
+		goto out;
+	}
+	memcpy(&gua_prefix, p, sizeof(gua_prefix));
+
+	if (!nrf_rpc_decode_valid(ctx)) {
+		goto out;
+	}
+	dns_count = nrf_rpc_decode_uint(ctx);
+	if (dns_count > INT32_MAX) {
+		goto out;
+	}
+	for (uint32_t i = 0U; i < dns_count; i++) {
+		p = nrf_rpc_decode_buffer_ptr_and_size(ctx, &sz);
+		if (!p || sz < sizeof(struct in6_addr)) {
+			goto out;
+		}
+		if (dns_store < ARRAY_SIZE(dns_addrs)) {
+			memcpy(&dns_addrs[dns_store], p, sizeof(struct in6_addr));
+			dns_store++;
+		}
+	}
+
+	if (!nrf_rpc_decoding_done_and_check(group, ctx)) {
+		dect_rpc_report_cmd_decoding_error(DECT_RPC_CMD_SINK_UPDATE);
+		return;
+	}
+
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)
+	rsp_status = (int32_t)dect_net_l2_sink_remote_update(up, &gua_prefix, dns_addrs, dns_store);
+#else
+	ARG_UNUSED(up);
+	rsp_status = -ENOTSUP;
+#endif
+	dect_rpc_rsp_send_i32(group, rsp_status);
+	return;
+
+out:
+	if (!nrf_rpc_decoding_done_and_check(group, ctx)) {
+		dect_rpc_report_cmd_decoding_error(DECT_RPC_CMD_SINK_UPDATE);
+		return;
+	}
+	dect_rpc_rsp_send_i32(group, rsp_status);
+}
+
+NRF_RPC_CBOR_CMD_DECODER(dect_rpc_group, dect_rpc_cmd_sink_update, DECT_RPC_CMD_SINK_UPDATE,
+			 dect_rpc_cmd_sink_update, NULL);
 
 /* DECT_RPC_CMD_SHELL: request = argc (uint), argv[0]..argv[argc-1] (bstr).
  * Response = status (uint: 0 OK, 1 error/BUSY), output (bstr).

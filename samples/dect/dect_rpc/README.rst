@@ -187,6 +187,8 @@ You can find them in the sample directory.
 * :file:`server-phy-mac.conf` - Switches the RPC server to the experimental application-core PHY MAC (``drivers/dect/dect_phy_mac_sample``) in Random Access (RA) mode with CVG/CDD, HARQ, Mode 1 security support, and automatic connection.
 * :file:`server-phy-mac-ssr.conf` - Enables Selective Source Routing (SSR) on the application-core MAC server (off in Kconfig; appended by default in the build instructions).
 * :file:`server-phy-mac-scheduled-access.conf` - Enables Scheduled Access (SA) on top of :file:`server-phy-mac.conf`.
+* :file:`server-phy-mac-ft-sink.conf` - Configures the application-core MAC server as an FT root (long RD ID 1, CDD server) with remote Ethernet sink on the RPC client.
+* :file:`client-eth-sink.conf` and :file:`nrf9151-client-seeed-w5500.overlay` - Configures an nRF9151 DK + Seeed Studio W5500 shield as the RPC client Ethernet Border Router / Sink (remaps ``uart1`` to ``P0.22``–``P0.25`` on the exposed side header).
 * :file:`nrf9151-server-modem.overlay` - Required with :file:`server.conf` (modem SHMEM).
 * :file:`dns.conf` and :file:`ping.conf` - Optional client networking (see :ref:`dect_rpc_build_client`).
 * :file:`debug-net.conf` - Verbose net stack logging (client or server).
@@ -352,6 +354,55 @@ To build and flash the application-core MAC RPC server in SA mode (with SSR) on 
    Settings are persisted in flash.
    SA builds default to burst mode (``harq off``), which is not valid in RA builds.
    When switching the server between RA and SA images, erase flash with ``west flash -d <build_dir> --recover`` or ``nrfjprog --chiperase`` (or reset settings with ``dect sett --reset``).
+
+Ethernet Sink / Border Router (two nRF9151 DKs + Seeed W5500)
+=============================================================
+
+In addition to the PT/leaf role, the sample supports an **FT / Sink / Border Router** split across two nRF9151 DKs:
+
+* **RPC client (Ethernet BR)**: nRF9151 DK with the Seeed Studio W5500 shield (``-DSHIELD=seeed_w5500``), running ``eth0``, IPv6 forwarding, ``SINK_ROUTE96``, and ``eth0`` ND proxy.
+* **RPC server (DECT FT)**: nRF9151 DK running ``dect_phy_mac_sample`` as FT root (long RD ID ``1``) with CDD server and remote-sink support.
+
+Because the Seeed W5500 shield covers the Arduino headers and uses ``spi3`` on ``P0.10``–``P0.13``, :file:`nrf9151-client-seeed-w5500.overlay` remaps the client's RPC ``uart1`` to **P0.22–P0.25** on the exposed side header next to GND.
+Set VDDIO (VDD OUT) to **3.3 V on both nRF9151 DKs** so the Seeed W5500 shield and the 1 Mbps UART1 RPC lines share matching 3.3 V logic levels:
+
+.. table:: Wire an nRF9151 DK + Seeed W5500 client (Ethernet BR) to an nRF9151 DK server (DECT FT).
+
+   +----------------------------------------+---------------------------+
+   | RPC client (nRF9151 DK side header)    | RPC server (nRF9151 DK)   |
+   +========================================+===========================+
+   | P0.23 (TX)                             | P0.10 (RX)                |
+   +----------------------------------------+---------------------------+
+   | P0.22 (RX)                             | P0.11 (TX)                |
+   +----------------------------------------+---------------------------+
+   | P0.25 (RTS)                            | P0.12 (CTS)               |
+   +----------------------------------------+---------------------------+
+   | P0.24 (CTS)                            | P0.13 (RTS)               |
+   +----------------------------------------+---------------------------+
+   | GND                                    | GND                       |
+   +----------------------------------------+---------------------------+
+
+Build and flash the RPC client (Ethernet BR, nRF9151 DK + Seeed W5500):
+
+.. code-block:: console
+
+   west build -p -d build/client_eth_sink -b nrf9151dk/nrf9151/ns -- \
+     -DSHIELD=seeed_w5500 \
+     -DEXTRA_CONF_FILE="client-eth-sink.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE="nrf9151-client-seeed-w5500.overlay" && \
+     west flash -d build/client_eth_sink
+
+Build and flash the RPC server (DECT FT sink, SA + SSR, nRF9151 DK; omit :file:`server-phy-mac-scheduled-access.conf` for RA):
+
+.. code-block:: console
+
+   west build -p -d build/server_phy_mac_sa_ft_sink -b nrf9151dk/nrf9151/ns -- \
+     -DEXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf;server-phy-mac-scheduled-access.conf;server-phy-mac-ft-sink.conf" \
+     -DEXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay && \
+     west flash -d build/server_phy_mac_sa_ft_sink --recover
+
+Start the client first, then the server.
+Once ``eth0`` receives its ``/64`` global prefix (and RDNSS) from the LAN router, the client pushes ``DECT_RPC_CMD_SINK_UPDATE`` to the server, the server applies the ``/96`` sink prefix and updates its CDD profile, and the client installs the ``/96`` route on client ``dect0`` and proxies ND for DECT PTs on ``eth0``.
 
 Testing
 *******

@@ -783,12 +783,18 @@ int dect_net_l2_cdd_server_collect_profile(struct net_if *dect_iface,
 	}
 #endif
 
-#if defined(CONFIG_DNS_RESOLVER) && defined(CONFIG_NET_L2_DECT_CDD_INCLUDE_DNS)
+#if (defined(CONFIG_DNS_RESOLVER) || defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)) && \
+	defined(CONFIG_NET_L2_DECT_CDD_INCLUDE_DNS)
 	{
 		struct in6_addr dns_addrs[CONFIG_NET_L2_DECT_CDD_MAX_DNS_SERVERS];
 		size_t dns_n = 0;
 
-		(void)dect_net_l2_cdd_dns_collect(dns_addrs, &dns_n, ARRAY_SIZE(dns_addrs));
+		dns_n = dect_net_l2_sink_remote_dns_get(dns_addrs, ARRAY_SIZE(dns_addrs));
+#if defined(CONFIG_DNS_RESOLVER)
+		if (dns_n == 0U) {
+			(void)dect_net_l2_cdd_dns_collect(dns_addrs, &dns_n, ARRAY_SIZE(dns_addrs));
+		}
+#endif
 
 		for (size_t i = 0;
 		     i < dns_n && profile->dns_count < CONFIG_NET_L2_DECT_CDD_MAX_DNS_SERVERS;

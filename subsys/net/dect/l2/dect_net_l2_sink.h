@@ -45,6 +45,17 @@ static inline void dect_net_l2_sink_reapply_prefix_for_tx_rd(struct net_if *dect
 }
 #endif /* CONFIG_NET_L2_DECT_BR */
 
+#if defined(CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK)
+size_t dect_net_l2_sink_remote_dns_get(struct in6_addr *out, size_t max);
+#else
+static inline size_t dect_net_l2_sink_remote_dns_get(struct in6_addr *out, size_t max)
+{
+	(void)out;
+	(void)max;
+	return 0U;
+}
+#endif /* CONFIG_DECT_NR_RPC_SERVER_REMOTE_SINK */
+
 #if defined(CONFIG_NET_L2_DECT_BR_UNSOLICITED_NA) && \
 	defined(CONFIG_NET_L2_DECT_BR_IPV6_ETH_ND_PROXY_PT)
 /** RFC 4861 7.2.6 multicast unsolicited NA on Ethernet for PT GUA (ND proxy). */

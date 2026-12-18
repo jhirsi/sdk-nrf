@@ -162,9 +162,52 @@ config DECT_NR_RPC_CONN_MGR
 	  configured on the server via NET_L2_DECT_CONN_MGR_* only. The client
 	  binding does not auto-connect or auto-down the DECT NR+ tunnel iface.
 
+config DECT_NR_RPC_CLIENT_ETH_BR
+	bool "Ethernet Border Router / Sink on DECT NR+ RPC client"
+	depends on NET_L2_ETHERNET && NET_ROUTING && NET_IPV6
+	help
+	  Run the DECT NR+ Ethernet border router on the RPC client MCU while
+	  the RPC server runs the DECT NR+ FT radio/MAC. Monitors eth0 for the
+	  delegated /64 GUA prefix and DNS servers, pushes them to the server
+	  with DECT_RPC_CMD_SINK_UPDATE, installs the /96 connected route on
+	  client dect0, and proxies IPv6 Neighbor Discovery for DECT PTs on eth0.
+
+if DECT_NR_RPC_CLIENT_ETH_BR
+
+config DECT_NR_RPC_CLIENT_ETH_BR_ND_PROXY
+	bool "IPv6 ND proxy on eth0 for DECT PTs and descendants"
+	depends on NET_IPV6_ND && NET_IPV6_MLD
+	default y
+	help
+	  Learn DECT descendant GUAs from uplink traffic on client dect0, join
+	  their solicited-node multicast groups on eth0, send unsolicited NAs,
+	  and answer ICMPv6 Neighbor Solicitations on eth0 for the /96 DECT
+	  sink prefix.
+
+config DECT_NR_RPC_CLIENT_ETH_BR_DESCENDANT_COUNT
+	int "Maximum tracked DECT descendant GUAs for eth0 ND proxy"
+	depends on DECT_NR_RPC_CLIENT_ETH_BR_ND_PROXY
+	range 1 64
+	default 16
+	help
+	  Number of DECT PT/descendant IPv6 addresses tracked for solicited-node
+	  MLD joins and ND proxy responses on eth0.
+
+endif # DECT_NR_RPC_CLIENT_ETH_BR
+
 endif # DECT_NR_RPC_NET_IF && DECT_NR_RPC_CLIENT
 
 if DECT_NR_RPC_SERVER
+
+config DECT_NR_RPC_SERVER_REMOTE_SINK
+	bool "Remote Ethernet sink on DECT NR+ RPC client"
+	depends on DECT_NR_RPC_NET_IF
+	select NET_L2_DECT_BR
+	help
+	  Accept delegated /64 GUA prefix and upstream DNS updates from the RPC
+	  client (DECT_RPC_CMD_SINK_UPDATE) without a local Ethernet interface
+	  on the server, and mark forwarded downlink packets from IF_SEND for
+	  MAC backend/SSR downlink routing.
 
 config DECT_NR_RPC_SERVER_CLIENT_IDLE_TIMEOUT_SEC
 	int "Idle time before RPC client session is cleared (seconds)"

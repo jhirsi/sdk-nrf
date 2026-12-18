@@ -43,6 +43,8 @@ enum dect_rpc_cmd_server {
 	DECT_RPC_CMD_CONNECT,
 	/** Run conn_mgr_if_disconnect() on the server DECT iface. */
 	DECT_RPC_CMD_DISCONNECT,
+	/** Push remote Ethernet sink /64 prefix and DNS servers to server. */
+	DECT_RPC_CMD_SINK_UPDATE,
 };
 
 /** @} */

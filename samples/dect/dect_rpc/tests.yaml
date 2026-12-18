@@ -37,6 +37,23 @@ tests:
     extra_args:
       - EXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf;server-phy-mac-scheduled-access.conf"
       - EXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay
+  sample.dect.dect_rpc.server.phy_mac_sa_ft_sink:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_args:
+      - EXTRA_CONF_FILE="server.conf;server-phy-mac.conf;server-phy-mac-ssr.conf;server-phy-mac-scheduled-access.conf;server-phy-mac-ft-sink.conf"
+      - EXTRA_DTC_OVERLAY_FILE=nrf9151-server-modem.overlay
+  sample.dect.dect_rpc.client.eth_sink:
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_args:
+      - SHIELD=seeed_w5500
+      - EXTRA_CONF_FILE=client-eth-sink.conf
+      - EXTRA_DTC_OVERLAY_FILE=nrf9151-client-seeed-w5500.overlay
   sample.dect.dect_rpc.client:
     platform_allow:
       - nrf54l15dk/nrf54l15/cpuapp

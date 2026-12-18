@@ -256,6 +256,18 @@ static void print_dect_status_shell(const struct shell *shell, const struct dect
 		}
 	}
 
+#if defined(CONFIG_DECT_NR_RPC_CLIENT_ETH_BR)
+	{
+		struct net_if *br_if = net_if_get_first_by_type(&NET_L2_GET_NAME(ETHERNET));
+		char ifname[CONFIG_NET_INTERFACE_NAME_LEN + 1] = { 0 };
+
+		if (br_if != NULL &&
+		    net_if_get_name(br_if, ifname, sizeof(ifname) - 1) >= 0) {
+			shell_print(shell, "  Border router network interface: %s (client)",
+				    ifname);
+		}
+	}
+#endif
 	if (st->br_global_ipv6_addr_prefix_set) {
 		in6_addr_to_str((const uint8_t *)&st->br_global_ipv6_addr_prefix, addr_str,
 				sizeof(addr_str));
