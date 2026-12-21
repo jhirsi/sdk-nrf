@@ -1522,7 +1522,7 @@ static void iface_init(struct net_if *iface)
 		return;
 	}
 	address_apply();
-	net_if_set_name(iface, "dect0");
+	net_if_set_name(iface, CONFIG_DECT_DEVICE_NAME);
 	net_if_carrier_off(iface);
 	net_if_dormant_on(iface);
 	dect_net_l2_init(iface, &driver.settings);
@@ -1556,7 +1556,7 @@ static const struct dect_nr_hal_api api = {
 	.cluster_info_req = cluster_info,
 };
 
-NET_DEVICE_INIT(dect_phy_mac_sample, "dect0", NULL, NULL, NULL, NULL,
+NET_DEVICE_INIT(dect_phy_mac_sample, CONFIG_DECT_DEVICE_NAME, NULL, NULL, NULL, NULL,
 		CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &api, DECT_L2, NET_L2_GET_CTX_TYPE(DECT_L2),
 		DECT_MTU);
 

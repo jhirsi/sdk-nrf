@@ -18,8 +18,11 @@ int dect_phy_mac_mesh_start(const uint16_t *channels, uint8_t count);
 int dect_phy_mac_mesh_start_auto(const uint16_t *channels, uint8_t count);
 int dect_phy_mac_mesh_settings_set(bool enabled);
 void dect_phy_mac_mesh_stop(void);
-/* An explicit beacon stop abandons recovery; never restart the cluster afterward. */
-void dect_phy_mac_mesh_cluster_stopped(void);
+/* Notifies Mesh that the cluster beacon stopped. An explicit user stop abandons recovery and
+ * prevents automatic restart; a failure stop (such as a failed parent mode update) clears
+ * ownership and schedules a retry.
+ */
+void dect_phy_mac_mesh_cluster_stopped(bool explicit_stop);
 int dect_phy_mac_mesh_reset(void);
 bool dect_phy_mac_mesh_active(void);
 bool dect_phy_mac_mesh_stopping(void);

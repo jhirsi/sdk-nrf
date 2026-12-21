@@ -60,6 +60,14 @@ void dect_phy_mac_security_beacon_nonce_age_set(uint32_t age_ms);
 /* True when the nonce is the HPC that the last Association Request to the FT used (clause 5.8.4) */
 bool dect_phy_mac_security_association_nonce_valid(uint32_t ft_id, uint32_t nonce);
 void dect_phy_mac_security_status_print(dect_phy_mac_print_fn print, const void *context);
+#if defined(CONFIG_ZTEST)
+struct dect_phy_mac_security_hpc_store {
+	int (*load)(void *buf, size_t len);
+	int (*save)(const void *buf, size_t len);
+};
+
+void dect_phy_mac_security_hpc_store_set(const struct dect_phy_mac_security_hpc_store *store);
+#endif
 #else
 static inline bool dect_phy_mac_security_enabled(void)
 {

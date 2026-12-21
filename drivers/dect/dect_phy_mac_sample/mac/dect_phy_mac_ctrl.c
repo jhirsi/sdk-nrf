@@ -612,7 +612,8 @@ static void dect_phy_mac_ctrl_beacon_stop_work_handler(struct k_work *work_item)
 	mac_data.beacon_start_pending = false;
 	dect_phy_mac_cluster_beacon_tx_stop();
 	mac_data.beacon_tx_on_going = false;
-	dect_phy_mac_mesh_cluster_stopped();
+	dect_phy_mac_mesh_cluster_stopped(
+		data->cause == DECT_PHY_MAC_CTRL_BEACON_STOP_CAUSE_USER_INITIATED);
 	dect_phy_mac_client_cluster_state_changed();
 	dect_phy_mac_ctrl_ul_tx_stop();
 	if (!dect_phy_mac_mesh_active() &&

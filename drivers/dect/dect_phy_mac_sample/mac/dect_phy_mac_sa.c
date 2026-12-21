@@ -467,10 +467,19 @@ static uint8_t share_run(const struct dect_phy_mac_sa_map *map, uint16_t period_
 	return best;
 }
 
-/* The pattern with the most slots in a cycle, of at least min_slots. Returns false if none. */
+/* Minimum contiguous slot width for a multi-PDU burst pattern (15 UL + 3 DL = 18 slots). */
+#define SA_BURST_WIDE_RUN_MIN 18U
+
+/* The pattern with the most slots in a cycle, of at least min_slots. Returns false if none.
+ * In burst mode, prefer wide multi-PDU patterns (>= 18 slots) ahead of narrower patterns so a
+ * frequent narrow pattern (for example 10 slots every 4 frames) does not slice through free
+ * full-width frames and cut uplink PDU capacity in half.
+ */
 static bool share_best(const struct dect_phy_mac_sa_map *map, uint32_t min_slots,
 		       struct dect_phy_mac_sa_pattern *best_out)
 {
+	bool burst = dect_phy_mac_sa_burst_enabled();
+	bool best_wide = false;
 	uint32_t best_slots = 0;
 
 	for (uint16_t period = 1; period <= MIN(map->frames, UINT8_MAX); period++) {
@@ -481,8 +490,11 @@ static bool share_best(const struct dect_phy_mac_sa_map *map, uint32_t min_slots
 			uint8_t start;
 			uint8_t run = share_run(map, period, phase, &start);
 			uint32_t slots = (uint32_t)run * (map->frames / period);
+			bool wide = burst && run >= SA_BURST_WIDE_RUN_MIN;
 
-			if (run >= 2 && slots >= min_slots && slots > best_slots) {
+			if (run >= 2 && slots >= min_slots &&
+			    ((wide && !best_wide) || (wide == best_wide && slots > best_slots))) {
+				best_wide = wide;
 				best_slots = slots;
 				*best_out = (struct dect_phy_mac_sa_pattern){
 					.period_frames = period, .first_frame = phase,

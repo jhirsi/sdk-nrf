@@ -4715,7 +4715,8 @@ static int client_parent_data_tx(uint32_t id, const uint8_t *data, uint16_t leng
 #endif
 		if (capacity <= 0) {
 			ret = capacity;
-		} else if (refill || length + DECT_PHY_MAC_DLC_SINGLE_SDU_OVERHEAD > capacity ||
+		} else if (refill || client_sa_burst_active(association) ||
+			   length + DECT_PHY_MAC_DLC_SINGLE_SDU_OVERHEAD > capacity ||
 			   length > sizeof(params.tx_data_str) ||
 			   association->dlc_pending || client_fc_hold_remaining(association) ||
 			   dect_phy_mac_dlc_tx_queue_sdu_count(&association->dlc_queue)) {
@@ -4780,7 +4781,15 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 			  params->target_long_rd_id);
 		return -EBUSY;
 	}
-	if (association_data && dect_phy_mac_client_waiting_parent_beacon(association_data)) {
+	/* The data of the DLC goes in bursts in the places, without HARQ. Parent RA
+	 * unavailability (waiting_parent_beacon) applies only to the RA resource, not to
+	 * scheduled access burst places.
+	 */
+	bool burst = client_sa_burst_active(association_data) &&
+		     params == association_data->dlc_pending;
+
+	if (!burst && association_data &&
+	    dect_phy_mac_client_waiting_parent_beacon(association_data)) {
 		return -EAGAIN;
 	}
 	if (association_data &&
@@ -4794,9 +4803,6 @@ static int dect_phy_mac_client_rach_tx_send(struct dect_phy_mac_nbr_info_list_it
 		params->dlc_offset = 0;
 	}
 
-	/* The data of the DLC goes in bursts in the places, without HARQ */
-	bool burst = client_sa_burst_active(association_data) &&
-		     params == association_data->dlc_pending;
 	bool time_planned = false;
 #ifdef CONFIG_DECT_PHY_MAC_SAMPLE_SCHEDULED_ACCESS
 	uint64_t prev_burst_next = 0;

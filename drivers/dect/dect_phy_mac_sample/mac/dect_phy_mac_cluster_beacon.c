@@ -1571,30 +1571,67 @@ static int dect_phy_mac_cluster_beacon_radio_plan(uint64_t *start, uint16_t chan
 
 		const uint64_t frame_ticks = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
 
-		for (uint64_t offset = 0; offset <= period - frame_ticks; offset += frame_ticks) {
-			window.start = first_start + offset;
-			if (dect_phy_mac_radio_reserve_next(&window, window.start,
-				DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
-				&beacon_data.reservation)) {
-				continue;
-			}
-			if (!dect_phy_mac_client_parent_service_check(
-				    window.start + window.duration)) {
-				uint32_t overlap =
-					cluster_fixed_parent_overlap(window.start + lms_advance);
+		/* Search the first cycle; if a transient one-shot startup op blocks the
+		 * zero-overlap phase, also check the next cycle before settling for overlap.
+		 */
+		for (uint8_t cycle = 0; cycle < 2 && best_overlap; cycle++) {
+			uint64_t base = first_start + (uint64_t)cycle * period;
 
-				if (overlap < best_overlap) {
-					best_overlap = overlap;
-					best_start = window.start;
+			for (uint64_t offset = 0; offset <= period - frame_ticks;
+			     offset += frame_ticks) {
+				window.start = base + offset;
+				if (dect_phy_mac_radio_reserve_next(&window, window.start,
+					DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
+					&beacon_data.reservation)) {
+					continue;
 				}
-			}
-			(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
-			beacon_data.reservation = 0;
-			if (!best_overlap) {
-				break;
+				if (!dect_phy_mac_client_parent_service_check(
+					    window.start + window.duration)) {
+					uint32_t overlap = cluster_fixed_parent_overlap(
+						window.start + lms_advance);
+
+					if (!overlap) {
+						/* Keep the already-admitted zero-overlap
+						 * reservation so a cancel/re-reserve race cannot
+						 * step the beacon onto a parent SA place.
+						 */
+						beacon_data.reservation_window = window;
+						*start = window.start + lms_advance;
+						return 0;
+					}
+					if (overlap < best_overlap) {
+						best_overlap = overlap;
+						best_start = window.start;
+					}
+				}
+				(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+				beacon_data.reservation = 0;
 			}
 		}
-		window.start = best_overlap == UINT32_MAX ? first_start : best_start;
+		if (best_overlap != UINT32_MAX) {
+			/* Re-acquire the minimal-overlap phase, trying the next cycle at the same
+			 * phase before falling back to linear frame stepping.
+			 */
+			for (uint8_t retry = 0; retry < 2; retry++) {
+				window.start = best_start + (uint64_t)retry * period;
+				if (dect_phy_mac_radio_reserve_next(&window, window.start,
+					DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS,
+					&beacon_data.reservation)) {
+					continue;
+				}
+				if (!dect_phy_mac_client_parent_service_check(
+					    window.start + window.duration)) {
+					beacon_data.reservation_window = window;
+					*start = window.start + lms_advance;
+					return 0;
+				}
+				(void)dect_phy_mac_radio_cancel(beacon_data.reservation);
+				beacon_data.reservation = 0;
+			}
+			window.start = best_start;
+		} else {
+			window.start = first_start;
+		}
 		latest = window.start + period;
 	}
 #endif
@@ -3397,6 +3434,21 @@ static void cluster_sa_busy_subslots(struct dect_phy_mac_sa_map *map, uint16_t f
 	}
 }
 
+static uint16_t cluster_sa_lms_subslots_get(void)
+{
+	const struct dect_phy_settings *settings =
+		dect_common_settings_ref_get();
+	uint32_t rach_end = settings->rach.start_subslot +
+		settings->rach.length_slots *
+			DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT;
+	uint32_t scan_subslots = MAX(
+		(uint32_t)beacon_data.scheduled_slots *
+			DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT,
+		rach_end);
+
+	return MIN((uint32_t)DECT_RADIO_FRAME_SUBSLOT_COUNT, scan_subslots);
+}
+
 /* The frame of the beacon and the random access resource of the cluster, with its response
  * window, in the map of a cycle of the beacon period. The beacon data has the settings of the
  * cluster before it runs.
@@ -3437,11 +3489,10 @@ static int cluster_sa_map_fixed(struct dect_phy_mac_sa_map *map)
 		}
 		cluster_sa_busy_subslots(map, frame, ra_start, ra_resp_end);
 	}
-	/* The LMS of the beacon is in the frame two before the beacon, from its start to the end
-	 * of the RA resource, and a slot of the frame before it is the guard of the modem.
-	 */
+	/* LMS starts two frames before the beacon; guard the preceding slot. */
 	if (map->frames > 3) {
-		cluster_sa_busy_subslots(map, map->frames - 2, 0, MAX(ra_end, 4U));
+		cluster_sa_busy_subslots(map, map->frames - 2, 0,
+					 cluster_sa_lms_subslots_get());
 		(void)dect_phy_mac_sa_map_reserve(map, map->frames - 3, 0,
 						  DECT_PHY_MAC_SA_FRAME_SLOTS - 1, 1);
 	}
@@ -3457,16 +3508,18 @@ static void cluster_sa_map_busy_nw_beacon(struct dect_phy_mac_sa_map *map, uint6
 {
 	const struct dect_phy_mac_radio_window *nw = &beacon_data.nw_window;
 	const uint64_t cycle = (uint64_t)map->frames * DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	const uint64_t guard = MAX(cluster_radio_margin(),
+				   DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS);
 
-	if (!beacon_data.nw_reservation || !nw->period ||
-	    nw->start < nw->before + DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS) {
+	if (!beacon_data.nw_reservation || !nw->period || nw->start < nw->before + guard) {
 		return;
 	}
 
-	/* A slot of guard on each side, for the transitions of the modem of the places */
-	uint64_t start = nw->start - nw->before - DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
-	uint64_t length = nw->duration + nw->before + nw->after +
-			  2 * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+	/* Guard on each side covers the modem transition margin charged by
+	 * dect_radio_resource_ctrl for SA operations against this foreign reservation.
+	 */
+	uint64_t start = nw->start - nw->before - guard;
+	uint64_t length = nw->duration + nw->before + nw->after + 2 * guard;
 	uint64_t offset = (start + cycle - beacon_time % cycle) % cycle;
 
 	cluster_sa_busy_subslots(map, 0, offset / DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS,
@@ -3481,17 +3534,19 @@ static void cluster_sa_map_busy_tracking(struct dect_phy_mac_sa_map *map, uint64
 {
 	struct dect_phy_mac_radio_window window;
 	const uint64_t frame = DECT_RADIO_FRAME_DURATION_IN_MODEM_TICKS;
+	const uint64_t guard = MAX(cluster_radio_margin(),
+				   DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS);
 
 	if (!dect_phy_mac_nbr_bg_scan_tracking_window_get(&window) || !window.period ||
-	    window.period != map->frames * frame ||
-	    window.start < window.before + DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS) {
+	    window.period != map->frames * frame || window.start < window.before + guard) {
 		return;
 	}
 
-	/* A slot of guard on each side, for the transitions of the modem of the places */
-	uint64_t start = window.start - window.before - DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
-	uint64_t length = window.duration + window.before + window.after +
-			  2 * DECT_RADIO_SLOT_DURATION_IN_MODEM_TICKS;
+	/* Guard on each side covers the modem transition margin charged by
+	 * dect_radio_resource_ctrl for SA operations against the parent tracking reservation.
+	 */
+	uint64_t start = window.start - window.before - guard;
+	uint64_t length = window.duration + window.before + window.after + 2 * guard;
 	uint64_t offset = (start + window.period - beacon_time % window.period) % window.period;
 	uint16_t first = offset / DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS;
 	uint16_t last = DIV_ROUND_UP(offset + length, DECT_RADIO_SUBSLOT_DURATION_IN_MODEM_TICKS);
@@ -3692,6 +3747,7 @@ static bool cluster_sa_slot_busy(uint32_t slot_in_cycle, uint32_t cycle_slots, u
 	const struct dect_phy_settings *settings = dect_common_settings_ref_get();
 	uint32_t frame = slot_in_cycle / DECT_PHY_MAC_SA_FRAME_SLOTS;
 	uint32_t slot = slot_in_cycle % DECT_PHY_MAC_SA_FRAME_SLOTS;
+	uint32_t cycle_frames = cycle_slots / DECT_PHY_MAC_SA_FRAME_SLOTS;
 	uint16_t resp_offset = beacon_data.ra_dect_delay ?
 		DECT_PHY_MAC_SA_FRAME_SUBSLOTS / 2 :
 		DECT_PHY_MAC_CLUSTER_BEACON_RA_RESP_WIN_START_SUBSLOTS;
@@ -3701,8 +3757,18 @@ static bool cluster_sa_slot_busy(uint32_t slot_in_cycle, uint32_t cycle_slots, u
 	uint16_t ra_resp_end = ra_end + resp_offset + settings->rach.response_window_length + 1;
 	uint32_t ra_first = ra_start / 2;
 	uint32_t ra_length = (ra_resp_end + 1) / 2 - ra_first;
+	uint32_t lms_slots =
+		DIV_ROUND_UP(cluster_sa_lms_subslots_get(),
+			     DECT_RADIO_FRAME_SUBSLOT_COUNT_IN_SLOT);
 
 	if (frame == 0) {
+		return true;
+	}
+	if (cycle_frames > 3 && frame == cycle_frames - 3 &&
+	    slot == DECT_PHY_MAC_SA_FRAME_SLOTS - 1) {
+		return true;
+	}
+	if (cycle_frames > 2 && frame == cycle_frames - 2 && slot < lms_slots) {
 		return true;
 	}
 	for (uint16_t n = 0; n < validity; n += MAX(settings->rach.repetition, 1)) {

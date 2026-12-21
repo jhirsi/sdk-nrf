@@ -99,6 +99,17 @@ static enum dect_nw_beacon_period nw_period_default(void)
 	return DECT_NW_BEACON_PERIOD_4000MS;
 }
 
+static enum dect_settings_performance_profile default_profile(void)
+{
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_DEFAULT_PROFILE_POWER)) {
+		return DECT_SETTINGS_PROFILE_POWER;
+	}
+	if (IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_DEFAULT_PROFILE_THROUGHPUT)) {
+		return DECT_SETTINGS_PROFILE_THROUGHPUT;
+	}
+	return DECT_SETTINGS_PROFILE_BALANCED;
+}
+
 static void defaults(struct dect_settings *s)
 {
 	*s = (struct dect_settings){
@@ -109,7 +120,7 @@ static void defaults(struct dect_settings *s)
 		.identities.network_id = CONFIG_DECT_DEFAULT_NW_ID,
 		/* Values match the dect_mdm driver defaults (dect_mdm_settings.c). */
 		.tx = {.max_power_dbm = 19, .max_mcs = 4},
-		.band_nbr = 1,
+		.band_nbr = CONFIG_DECT_DEFAULT_BAND,
 		.rssi_scan = {
 			.scan_suitable_percent = 75,
 			.time_per_channel_ms = 200,
@@ -134,7 +145,7 @@ static void defaults(struct dect_settings *s)
 			.repetition = DECT_SETTINGS_RACH_DEFAULT_REPETITION,
 			.fill_percentage = DECT_SETTINGS_RACH_DEFAULT_FILL_PERCENTAGE,
 		},
-		.performance_profile = DECT_SETTINGS_PROFILE_BALANCED,
+		.performance_profile = default_profile(),
 		.nw_beacon = {
 			.channel = DECT_NW_BEACON_CHANNEL_NOT_USED,
 			.beacon_period = nw_period_default(),
@@ -145,7 +156,9 @@ static void defaults(struct dect_settings *s)
 			.min_sensitivity_dbm = -100,
 		},
 		.sec_conf = {
-			.mode = DECT_SECURITY_MODE_NONE,
+			.mode = IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_DEFAULT_SECURITY_MODE_1)
+					? DECT_SECURITY_MODE_1
+					: DECT_SECURITY_MODE_NONE,
 			.integrity_key = {
 				0x4a, 0x75, 0x73, 0x74, 0x41, 0x64, 0x65, 0x66,
 				0x61, 0x75, 0x6c, 0x74, 0x21, 0x21, 0x21, 0x21,
@@ -249,24 +262,37 @@ static void profile_sa_relay_rach_apply(struct dect_settings *s)
 }
 #endif
 
+static void profile_default_rach_apply(struct dect_settings *s)
+{
+	s->rach.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT;
+	s->rach.length_slots = DECT_SETTINGS_RACH_DEFAULT_LENGTH_SLOTS;
+	s->rach.max_transmission_length_slots = DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS;
+	s->rach.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG;
+	s->rach.cw_max_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MAX_SIG;
+}
+
 static void profile_apply(struct dect_settings *s)
 {
 	switch (s->performance_profile) {
 	case DECT_SETTINGS_PROFILE_POWER:
+		profile_default_rach_apply(s);
 		s->cluster.rach_conf_resp_win_length =
 			DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH;
 		s->tx.max_mcs = 2;
 		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_4000MS;
 		s->rach.fill_percentage = 25;
 		s->rach.repetition = 8;
+		s->dlc.harq_disabled = false;
 		break;
 	case DECT_SETTINGS_PROFILE_BALANCED:
+		profile_default_rach_apply(s);
 		s->cluster.rach_conf_resp_win_length =
 			DECT_SETTINGS_RACH_DEFAULT_RESPONSE_WINDOW_LENGTH;
 		s->tx.max_mcs = 4;
 		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_2000MS;
 		s->rach.fill_percentage = 50;
 		s->rach.repetition = 4;
+		s->dlc.harq_disabled = false;
 		break;
 	case DECT_SETTINGS_PROFILE_THROUGHPUT:
 		s->cluster.rach_conf_resp_win_length =
@@ -275,9 +301,11 @@ static void profile_apply(struct dect_settings *s)
 		s->cluster.beacon_period = DECT_CLUSTER_BEACON_PERIOD_500MS;
 		s->rach.fill_percentage = 100;
 		s->rach.repetition = 1;
+		s->dlc.harq_disabled = IS_ENABLED(CONFIG_DECT_PHY_MAC_SAMPLE_SA_BURST_DEFAULT);
 		/* The values of a PT. The FT and the relay below set their own. */
 		s->rach.start_subslot = DECT_SETTINGS_RACH_DEFAULT_START_SUBSLOT;
 		s->rach.cw_min_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MIN_SIG;
+		s->rach.cw_max_sig = DECT_SETTINGS_RACH_DEFAULT_CW_MAX_SIG;
 		s->rach.length_slots = dect_phy_mac_rach_max_length_slots(s->rach.start_subslot);
 		s->rach.max_transmission_length_slots = MIN(
 			DECT_PHY_MAC_MAX_SLOT_PACKET_LENGTH_SLOTS, s->rach.length_slots);

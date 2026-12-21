@@ -1878,13 +1878,19 @@ void dect_phy_mac_mesh_stop(void)
 		   "Mesh automatic parent management stopped; established links retained");
 }
 
-void dect_phy_mac_mesh_cluster_stopped(void)
+void dect_phy_mac_mesh_cluster_stopped(bool explicit_stop)
 {
 	k_mutex_lock(&mesh_control, K_FOREVER);
-	mesh.auto_cluster_stopped = true;
 	mesh.auto_cluster_owned = false;
-	if (mesh.recovery != MESH_RECOVERY_IDLE) {
-		mesh_recovery_end(k_uptime_get(), "explicit beacon stop");
+	if (explicit_stop) {
+		mesh.auto_cluster_stopped = true;
+		if (mesh.recovery != MESH_RECOVERY_IDLE) {
+			mesh_recovery_end(k_uptime_get(), "explicit beacon stop");
+		}
+	} else if (mesh.automatic && !mesh.auto_cluster_stopped && !mesh.stopping) {
+		mesh.cluster_retry_after = k_uptime_get() + MESH_RETRY_MS;
+		k_work_reschedule_for_queue(&dect_phy_ctrl_work_q, &mesh_work,
+					    K_MSEC(MESH_RETRY_MS));
 	}
 	k_mutex_unlock(&mesh_control);
 }
