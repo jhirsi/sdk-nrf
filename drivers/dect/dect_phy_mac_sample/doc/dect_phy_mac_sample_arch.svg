@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="560" viewBox="0 0 1360 560" role="img" aria-label="DECT NR+ architecture with dect_phy_mac_sample">
+  <rect x="0" y="0" width="1360" height="560" fill="#ffffff"/>
+  <style>
+    text { font-family: "Trebuchet MS", Verdana, Arial, sans-serif; font-size: 14px; text-anchor: middle; dominant-baseline: central; }
+    .bold { font-weight: 700; }
+  </style>
+  <rect x="12" y="12" width="184" height="54" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="39.0" fill="#ffffff" class="bold">Application</text>
+  <rect x="204" y="12" width="184" height="54" rx="4" ry="4" fill="#bbdefb" stroke="#1e88e5" stroke-width="1.5"/>
+  <text x="296.0" y="39.0" fill="#0d1b2a">hello_dect</text>
+  <rect x="396" y="12" width="184" height="54" rx="4" ry="4" fill="#bbdefb" stroke="#1e88e5" stroke-width="1.5"/>
+  <text x="488.0" y="39.0" fill="#0d1b2a">dect_shell</text>
+  <rect x="588" y="12" width="184" height="54" rx="4" ry="4" fill="#bbdefb" stroke="#1e88e5" stroke-width="1.5"/>
+  <text x="680.0" y="39.0" fill="#0d1b2a">dect_rpc</text>
+  <rect x="780" y="12" width="280" height="54" rx="4" ry="4" fill="#bbdefb" stroke="#1e88e5" stroke-width="1.5"/>
+  <text x="920.0" y="39.0" fill="#0d1b2a">dect_tether_ipv6</text>
+  <rect x="1068" y="12" width="280" height="54" rx="4" ry="4" fill="#b2ebf2" stroke="#00838f" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1208.0" y="30.0" fill="#0d1b2a">Custom app</text>
+  <text x="1208.0" y="48.0" fill="#0d1b2a">non-IPv6 CVG EP</text>
+  <rect x="12" y="74" width="184" height="46" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="97.0" fill="#ffffff" class="bold">DECT NR+ net libs</text>
+  <rect x="204" y="74" width="280" height="46" rx="4" ry="4" fill="#c5cae9" stroke="#3949ab" stroke-width="1.5"/>
+  <text x="344.0" y="97.0" fill="#0d1b2a">l2_shell</text>
+  <rect x="492" y="74" width="280" height="46" rx="4" ry="4" fill="#c5cae9" stroke="#3949ab" stroke-width="1.5"/>
+  <text x="632.0" y="97.0" fill="#0d1b2a">ping</text>
+  <rect x="780" y="74" width="280" height="46" rx="4" ry="4" fill="#c5cae9" stroke="#3949ab" stroke-width="1.5"/>
+  <text x="920.0" y="97.0" fill="#0d1b2a">tether_ipv6</text>
+  <rect x="12" y="128" width="184" height="46" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="151.0" fill="#ffffff" class="bold">Sockets</text>
+  <rect x="204" y="128" width="856" height="46" rx="4" ry="4" fill="#e1bee7" stroke="#8e24aa" stroke-width="1.5"/>
+  <text x="632.0" y="151.0" fill="#0d1b2a">BSD sockets: AF_INET6 · UDP / TCP</text>
+  <rect x="1068" y="128" width="280" height="46" rx="4" ry="4" fill="#b2ebf2" stroke="#00838f" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1208.0" y="151.0" fill="#0d1b2a">AF_PACKET · SOCK_RAW</text>
+  <rect x="12" y="182" width="184" height="54" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="209.0" fill="#ffffff" class="bold">Network stack</text>
+  <rect x="204" y="182" width="280" height="54" rx="4" ry="4" fill="#d1c4e9" stroke="#5e35b1" stroke-width="1.5"/>
+  <text x="344.0" y="209.0" fill="#0d1b2a">conn_mgr</text>
+  <rect x="492" y="182" width="280" height="54" rx="4" ry="4" fill="#d1c4e9" stroke="#5e35b1" stroke-width="1.5"/>
+  <text x="632.0" y="209.0" fill="#0d1b2a">net_mgmt</text>
+  <rect x="780" y="182" width="280" height="54" rx="4" ry="4" fill="#d1c4e9" stroke="#5e35b1" stroke-width="1.5"/>
+  <text x="920.0" y="200.0" fill="#0d1b2a">IPv6 · ICMPv6 / ND</text>
+  <text x="920.0" y="218.0" fill="#0d1b2a">UDP · TCP</text>
+  <rect x="1068" y="182" width="280" height="54" rx="4" ry="4" fill="#b2ebf2" stroke="#00838f" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1208.0" y="200.0" fill="#0d1b2a">No IP processing</text>
+  <text x="1208.0" y="218.0" fill="#0d1b2a">app builds CVG EP</text>
+  <rect x="12" y="244" width="184" height="72" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="280.0" fill="#ffffff" class="bold">DECT NR+ L2</text>
+  <rect x="204" y="244" width="280" height="72" rx="4" ry="4" fill="#c8e6c9" stroke="#43a047" stroke-width="1.5"/>
+  <text x="344.0" y="280.0" fill="#0d1b2a">conn_mgr binding</text>
+  <rect x="492" y="244" width="280" height="72" rx="4" ry="4" fill="#c8e6c9" stroke="#43a047" stroke-width="1.5"/>
+  <text x="632.0" y="280.0" fill="#0d1b2a">Mgmt req / events</text>
+  <rect x="780" y="244" width="280" height="72" rx="4" ry="4" fill="#c8e6c9" stroke="#43a047" stroke-width="1.5"/>
+  <text x="920.0" y="262.0" fill="#0d1b2a">L2 core · CVG</text>
+  <text x="920.0" y="280.0" fill="#0d1b2a">EP 0x8002 / 0x8003 HC · CDD</text>
+  <text x="920.0" y="298.0" fill="#0d1b2a">IPv6 addr · sink</text>
+  <rect x="1068" y="244" width="280" height="72" rx="4" ry="4" fill="#b2ebf2" stroke="#00838f" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1208.0" y="271.0" fill="#0d1b2a">AF_PACKET pass-through</text>
+  <text x="1208.0" y="289.0" fill="#0d1b2a">dst from sockaddr_ll</text>
+  <rect x="12" y="324" width="184" height="46" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="347.0" fill="#ffffff" class="bold">DECT NR+ HAL</text>
+  <rect x="204" y="324" width="1144" height="46" rx="4" ry="4" fill="#fff59d" stroke="#f9a825" stroke-width="1.5"/>
+  <text x="776.0" y="347.0" fill="#0d1b2a">struct dect_nr_hal_api</text>
+  <rect x="12" y="378" width="184" height="54" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="405.0" fill="#ffffff" class="bold">Drivers</text>
+  <rect x="204" y="378" width="376" height="54" rx="4" ry="4" fill="#ffe0b2" stroke="#fb8c00" stroke-width="1.5"/>
+  <text x="392.0" y="396.0" fill="#0d1b2a">dect_mdm (default)</text>
+  <text x="392.0" y="414.0" fill="#0d1b2a">MAC on modem</text>
+  <rect x="588" y="378" width="472" height="54" rx="4" ry="4" fill="#ffcc80" stroke="#e65100" stroke-width="2.5"/>
+  <text x="824.0" y="396.0" fill="#0d1b2a" class="bold">dect_phy_mac_sample</text>
+  <text x="824.0" y="414.0" fill="#0d1b2a" class="bold">app-core MAC</text>
+  <rect x="1068" y="378" width="280" height="54" rx="4" ry="4" fill="#fff3e0" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1208.0" y="396.0" fill="#0d1b2a">Other MAC</text>
+  <text x="1208.0" y="414.0" fill="#0d1b2a">implementations</text>
+  <rect x="12" y="440" width="184" height="54" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="467.0" fill="#ffffff" class="bold">libmodem</text>
+  <rect x="204" y="440" width="376" height="54" rx="4" ry="4" fill="#ffcdd2" stroke="#e53935" stroke-width="1.5"/>
+  <text x="392.0" y="458.0" fill="#0d1b2a">nrf_modem_dect</text>
+  <text x="392.0" y="476.0" fill="#0d1b2a">MAC API</text>
+  <rect x="588" y="440" width="760" height="54" rx="4" ry="4" fill="#ffcdd2" stroke="#e53935" stroke-width="1.5"/>
+  <text x="968.0" y="458.0" fill="#0d1b2a">nrf_modem_dect_phy</text>
+  <text x="968.0" y="476.0" fill="#0d1b2a">PHY API</text>
+  <rect x="12" y="502" width="184" height="46" rx="4" ry="4" fill="#37474f" stroke="#263238" stroke-width="1.5"/>
+  <text x="104.0" y="525.0" fill="#ffffff" class="bold">Modem FW</text>
+  <rect x="204" y="502" width="1144" height="46" rx="4" ry="4" fill="#cfd8dc" stroke="#546e7a" stroke-width="1.5"/>
+  <text x="776.0" y="525.0" fill="#0d1b2a">DECT NR+ modem firmware</text>
+</svg>

@@ -1,0 +1,39 @@
+block-beta
+  columns 14
+  L1["Application"]:2 a1["hello_dect"]:2 a2["dect_shell"]:2 a3["dect_rpc"]:2 a4["dect_tether_ipv6"]:3 a5["Custom app<br/>non-IPv6 CVG EP"]:3
+  L2["DECT NR+ net libs"]:2 b1["l2_shell"]:3 b2["ping"]:3 b3["tether_ipv6"]:3 space:3
+  L3["Sockets"]:2 c1["BSD sockets: AF_INET6 · UDP / TCP"]:9 c2["AF_PACKET · SOCK_RAW"]:3
+  L4["Network stack"]:2 n1["conn_mgr"]:3 n2["net_mgmt"]:3 n3["IPv6 · ICMPv6 / ND<br/>UDP · TCP"]:3 n4["No IP processing<br/>app builds CVG EP"]:3
+  L5["DECT NR+ L2"]:2 d1["conn_mgr binding"]:3 d2["Mgmt req / events"]:3 d3["L2 core · CVG<br/>EP 0x8002 / 0x8003 HC · CDD<br/>IPv6 addr · sink"]:3 d4["AF_PACKET pass-through<br/>dst from sockaddr_ll"]:3
+  L6["DECT NR+ HAL"]:2 e1["struct dect_nr_hal_api"]:12
+  L7["Drivers"]:2 f1["dect_mdm (default)<br/>MAC on modem"]:4 f2["dect_phy_mac_sample<br/>app-core MAC"]:5 f3["Other MAC<br/>implementations"]:3
+  L8["libmodem"]:2 g1["nrf_modem_dect<br/>MAC API"]:4 g2["nrf_modem_dect_phy<br/>PHY API"]:8
+  L9["Modem FW"]:2 h1["DECT NR+ modem firmware"]:12
+
+  classDef lbl fill:#37474f,stroke:#263238,color:#ffffff
+  classDef app fill:#bbdefb,stroke:#1e88e5,color:#0d1b2a
+  classDef lib fill:#c5cae9,stroke:#3949ab,color:#0d1b2a
+  classDef sock fill:#e1bee7,stroke:#8e24aa,color:#0d1b2a
+  classDef znet fill:#d1c4e9,stroke:#5e35b1,color:#0d1b2a
+  classDef l2 fill:#c8e6c9,stroke:#43a047,color:#0d1b2a
+  classDef raw fill:#b2ebf2,stroke:#00838f,stroke-dasharray:6 4,color:#0d1b2a
+  classDef hal fill:#fff59d,stroke:#f9a825,color:#0d1b2a
+  classDef drv fill:#ffe0b2,stroke:#fb8c00,color:#0d1b2a
+  classDef drvhi fill:#ffcc80,stroke:#e65100,stroke-width:2.5px,color:#0d1b2a
+  classDef drvx fill:#fff3e0,stroke:#fb8c00,stroke-dasharray:6 4,color:#0d1b2a
+  classDef mdm fill:#ffcdd2,stroke:#e53935,color:#0d1b2a
+  classDef fw fill:#cfd8dc,stroke:#546e7a,color:#0d1b2a
+
+  class L1,L2,L3,L4,L5,L6,L7,L8,L9 lbl
+  class a1,a2,a3,a4 app
+  class b1,b2,b3 lib
+  class c1 sock
+  class n1,n2,n3 znet
+  class d1,d2,d3 l2
+  class a5,c2,n4,d4 raw
+  class e1 hal
+  class f1 drv
+  class f2 drvhi
+  class f3 drvx
+  class g1,g2 mdm
+  class h1 fw
