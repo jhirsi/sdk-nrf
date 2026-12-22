@@ -1,0 +1,19 @@
+tests:
+  drivers.dect.phy_mac_sample.timing:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    tags:
+      - dect
+      - harq
+  drivers.dect.phy_mac_sample.timing.quiet_logs:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_args:
+      - DECT_MAC_TIMING_QUIET_LOGS=1
+    tags:
+      - dect
+      - harq

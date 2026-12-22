@@ -1,0 +1,34 @@
+tests:
+  drivers.dect.phy_mac_sample.ft:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    tags:
+      - dect
+      - harq
+  drivers.dect.phy_mac_sample.ft.access_token:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_BEACON_ACCESS_TOKEN=y
+      - CONFIG_TEST_CSPRNG_GENERATOR=y
+    tags:
+      - dect
+      - harq
+  drivers.dect.phy_mac_sample.ft.release1_compat:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_args:
+      - FT_TEST_BEACON_ACCESS_TOKEN=1
+      - FT_TEST_ACCEPT_RELEASE1_WITHOUT_NONCE=1
+    extra_configs:
+      - CONFIG_ENTROPY_GENERATOR=y
+      - CONFIG_TEST_CSPRNG_GENERATOR=y
+    tags:
+      - dect
+      - harq

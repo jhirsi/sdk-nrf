@@ -1,0 +1,74 @@
+common:
+  platform_allow:
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim/native/64
+  tags:
+    - dect
+    - net
+  timeout: 120
+tests:
+  drivers.dect.phy_mac_sample.integration: {}
+  drivers.dect.phy_mac_sample.integration.shell:
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_SHELL_BACKEND_DUMMY=y
+      - CONFIG_SHELL_BACKEND_DUMMY_BUF_SIZE=8192
+      - CONFIG_SHELL_BACKEND_SERIAL=n
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+  drivers.dect.phy_mac_sample.integration.no_stats:
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_SHELL_BACKEND_DUMMY=y
+      - CONFIG_SHELL_BACKEND_DUMMY_BUF_SIZE=8192
+      - CONFIG_SHELL_BACKEND_SERIAL=n
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_STATS=n
+  drivers.dect.phy_mac_sample.integration.no_harq:
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_HARQ=n
+  drivers.dect.phy_mac_sample.integration.l2_shell:
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_SHELL_BACKEND_DUMMY=y
+      - CONFIG_SHELL_BACKEND_DUMMY_BUF_SIZE=8192
+      - CONFIG_SHELL_BACKEND_SERIAL=n
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+      - CONFIG_DECT_L2_SHELL_LIB=y
+      - CONFIG_NET_INTERFACE_NAME=y
+      - CONFIG_NET_IPV4=y
+  drivers.dect.phy_mac_sample.integration.ssr:
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_ROUTE_SSR=y
+  drivers.dect.phy_mac_sample.integration.ssr_no_harq:
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_ROUTE_SSR=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_HARQ=n
+  drivers.dect.phy_mac_sample.integration.ssr_cvg:
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_ROUTE_SSR=y
+      - CONFIG_NET_L2_DECT_CVG=y
+      - CONFIG_NET_L2_DECT_CVG_HC=y
+      - CONFIG_NET_L2_DECT_CDD=y
+      - CONFIG_NET_L2_DECT_CDD_SERVER=y
+      - CONFIG_NET_L2_DECT_CDD_CLIENT_ADDRESSING_FROM_PROFILE=y
+      - CONFIG_NET_MAX_6LO_CONTEXTS=4
+      - CONFIG_NET_L2_DECT_MTU=1500
+  drivers.dect.phy_mac_sample.integration.cvg:
+    extra_configs:
+      - CONFIG_NET_L2_DECT_CVG=y
+      - CONFIG_NET_L2_DECT_CVG_HC=y
+      - CONFIG_NET_L2_DECT_CDD=y
+      - CONFIG_NET_L2_DECT_CDD_SERVER=y
+      - CONFIG_NET_MAX_6LO_CONTEXTS=4
+  drivers.dect.phy_mac_sample.integration.cvg_parent_direct:
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_PARENT_DATA_ROUTING_HEADER=n
+      - CONFIG_NET_L2_DECT_CVG=y
+      - CONFIG_NET_L2_DECT_CVG_HC=y
+      - CONFIG_NET_L2_DECT_CDD=y
+      - CONFIG_NET_L2_DECT_CDD_SERVER=y
+      - CONFIG_NET_MAX_6LO_CONTEXTS=4

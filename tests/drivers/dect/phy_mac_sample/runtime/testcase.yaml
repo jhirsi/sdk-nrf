@@ -1,0 +1,31 @@
+tests:
+  drivers.dect.phy_mac_sample.runtime:
+    build_only: true
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    tags:
+      - dect
+  drivers.dect.phy_mac_sample.runtime.noharq:
+    build_only: true
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_configs:
+      - CONFIG_DECT_PHY_MAC_SAMPLE_HARQ=n
+    tags:
+      - dect
+  drivers.dect.phy_mac_sample.runtime.shell:
+    build_only: true
+    platform_allow:
+      - nrf9151dk/nrf9151/ns
+    integration_platforms:
+      - nrf9151dk/nrf9151/ns
+    extra_configs:
+      - CONFIG_SHELL=y
+      - CONFIG_GETOPT_LONG=y
+      - CONFIG_DECT_PHY_MAC_SAMPLE_SHELL=y
+    tags:
+      - dect

@@ -1,0 +1,32 @@
+#
+# Copyright (c) 2026 Nordic Semiconductor ASA
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+#
+
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(dect_mac_link)
+
+set(DECT_MAC_SOURCE_DIR ${ZEPHYR_NRF_MODULE_DIR}/drivers/dect/dect_phy_mac_sample)
+target_include_directories(app PRIVATE
+  ${DECT_MAC_SOURCE_DIR}/common
+  ${DECT_MAC_SOURCE_DIR}/phy
+  ${DECT_MAC_SOURCE_DIR}/mac
+  ${ZEPHYR_NRFXLIB_MODULE_DIR}/nrf_modem/include
+)
+target_compile_definitions(app PRIVATE
+  CONFIG_DECT_PHY_MAC_SAMPLE_HARQ=1
+  CONFIG_DECT_PHY_MAC_SAMPLE_MAX_PARENTS=1
+  CONFIG_DECT_PHY_MAC_SAMPLE_LINK_CTRL=1
+  CONFIG_DECT_PHY_MAC_SAMPLE_PWR_CTRL_EXPECTED_RSSI_DBM=-60
+  CONFIG_DECT_PHY_MAC_SAMPLE_PWR_CTRL_MIN_TX_DBM=-40
+  CONFIG_DECT_PHY_MAC_SAMPLE_PWR_CTRL_HYSTERESIS_DB=3
+  CONFIG_DECT_PHY_MAC_SAMPLE_HARQ_RETX_POWER_BOOST_DB=3
+  CONFIG_DECT_PHY_MAC_SAMPLE_LINK_MAX_AGE_MS=5000
+  CONFIG_DECT_PHY_MAC_SAMPLE_LINK_UPDATE_INTERVAL_MS=100
+)
+target_sources(app PRIVATE
+  src/main.c
+  ${DECT_MAC_SOURCE_DIR}/common/dect_common_utils.c
+)

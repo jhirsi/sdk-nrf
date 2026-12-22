@@ -1,0 +1,19 @@
+tests:
+  drivers.dect.phy_mac_sample.client:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    tags:
+      - dect
+      - harq
+  drivers.dect.phy_mac_sample.client.verbose_logs:
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_args:
+      - DECT_MAC_CLIENT_VERBOSE_LOGS=1
+    tags:
+      - dect
+      - harq
