@@ -1,0 +1,325 @@
+dect_phy_mac_sample 0.1.1 (dect_shell) release regression test results
+======================================================================
+
+Date:    2026-12-22 - 2026-12-23
+Commit:  3fdd9316046 (branch desh_dev)
+Target:  nrf9151dk/nrf9151/ns (5 boards)
+Scope:   Stationary bench tests only (no mobility or roaming tests)
+Script:  nrf/drivers/dect/dect_phy_mac_sample/tools/dect_chain_run.sh (Runs 1-3, bringup + all-pairs ping)
+         nrf/drivers/dect/dect_phy_mac_sample/tools/sa_3relay_soak_12h.py (Run 4, 12h 3-relay SA + zperf soak)
+
+Bench topology (5 devices, 3-hop chain with 2 leaves)
+-----------------------------------------------------
+
+  FT (Seeed W5500)  1052044911  COM42 (VCOM0)
+    -> relay1       1051258242  COM5  (VCOM0)
+      -> relay2     1051241881  COM8  (VCOM0)
+        -> leaf     1052023158  COM47 (VCOM0)
+        -> leaf2    1051234425  COM55 (VCOM0)
+
+Common test parameters:
+  Band: 2, Security: mode_1, Profile: throughput, SSR: enabled, 20 directed ping pairs
+
+Flashing differs from 0.1.0: the images are programmed with
+chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE instead of ERASE_ALL, so stored settings
+are kept. dect_chain_test.py rewrites the device type, band, profile and security mode in
+every run, and the RA run sets --harq on to clear the HARQ off setting of the SA images.
+
+Overall summary
+---------------
+
+  Run                   Images tested                                       Bring-up  All-pairs ping        3-hop ft<->leaf avg  Reboots / Heap fails
+  --------------------  --------------------------------------------------  --------  --------------------  -------------------  --------------------
+  1. SA 0.1.1           sa_ft_sink, sa_relay x2, sa_leaf x2                 PASS      PASS (60/60, 0.0%)    167.8 - 258.6 ms     0 / 0
+  2. SA 0.1.1 FT pcap   sa_ft_sink_capt, sa_relay x2, sa_leaf x2            PASS      PASS (40/40, 0.0%)    203.3 - 270.0 ms     0 / 0
+  3. RA 0.1.1           ra_ft_sink, ra_relay x2, ra_leaf x2                 PASS      PASS (40/40, 0.0%)    2020.2 - 2801.0 ms   0 / 0
+
+All 7 prebuilt 0.1.1 hex images verified (stationary bench): OVERALL PASS.
+
+  4. SA 12h soak        sa_ft_sink_zperf, sa_relay x3, sa_leaf_zperf        PASS      PASS (3912/3912)      290.8 - 295.2 ms*    0 / 0
+                        (4-hop chain, Mode 1, band 2, stationary; 12/12 rounds PASS; 134,982 UDP datagrams, 1 lost, 0.0007%)
+                        *4-hop ft<->leaf avg across 12 rounds. See "Run 4" below.
+
+Unit tests (Twister, same commit): 34 of 40 configurations passed, 6 built (not run),
+0 failed; 3306 of 3306 test cases passed. The 8 dect_tether_ipv6 sample configurations
+also built successfully. See "Unit tests" and "Tethering sample builds" at the end.
+
+----------------------------------------------------------------------
+Run 1: SA 0.1.1 (sa_ft_sink + sa_relay x2 + sa_leaf x2)
+----------------------------------------------------------------------
+
+Flash commands (from WSL using nrfutil.exe):
+
+  REL_WIN=$(wslpath -w "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/releases/dect_shell/0.1.1")
+  nrfutil.exe device program --serial-number 1052044911 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_ft_sink.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051258242 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_relay.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051241881 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_relay.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1052023158 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_leaf.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051234425 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_leaf.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+
+Test command:
+
+  RELAYS=2 FT=COM42 RELAY1=COM5 RELAY2=COM8 LEAF=COM47 LEAF2=COM55 BAND=2 \
+    "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/tools/dect_chain_run.sh" \
+    rel011_sa_ping --sec mode_1 --harq off --profile throughput --ping-count 3 ping
+
+Results (dect_chain_results/rel011_sa_ping/20261222_144432):
+  VERDICT bringup [throughput]: PASS - all 5 devices are up and associated
+  VERDICT ping [throughput]: PASS - all pairs answered within 0.0% loss
+  OVERALL: PASS
+
+  Pair             Sent  Recv  Loss %   Avg ms   Max ms
+  ft->relay1          3     3     0.0    109.3   109.65
+  ft->relay2          3     3     0.0    138.6   139.19
+  ft->leaf            3     3     0.0    167.8   168.21
+  ft->leaf2           3     3     0.0    251.6   251.89
+  relay1->ft          3     3     0.0     60.4    60.82
+  relay1->relay2      3     3     0.0     51.3    53.68
+  relay1->leaf        3     3     0.0    182.5   182.92
+  relay1->leaf2       3     3     0.0    114.2   115.88
+  relay2->ft          3     3     0.0    103.0    103.3
+  relay2->relay1      3     3     0.0     65.5    72.05
+  relay2->leaf        3     3     0.0    158.5   159.76
+  relay2->leaf2       3     3     0.0    111.1   111.33
+  leaf->ft            3     3     0.0    258.6   258.82
+  leaf->relay1        3     3     0.0    181.7   181.92
+  leaf->relay2        3     3     0.0    171.7   171.84
+  leaf->leaf2         3     3     0.0    150.2   150.36
+  leaf2->ft           3     3     0.0    198.1   224.67
+  leaf2->relay1       3     3     0.0    203.4   203.74
+  leaf2->relay2       3     3     0.0    148.1   148.47
+  leaf2->leaf         3     3     0.0    274.1   274.44
+
+  Peak MAC heap (bytes), 0 alloc failures, 0 boots:
+    ft=6364, relay1=7164, relay2=7496, leaf=5196, leaf2=5196
+
+----------------------------------------------------------------------
+Run 2: SA 0.1.1 FT pcap (sa_ft_sink_capt + sa_relay x2 + sa_leaf x2)
+----------------------------------------------------------------------
+
+Flash and peer reset commands:
+
+  REL_WIN=$(wslpath -w "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/releases/dect_shell/0.1.1")
+  nrfutil.exe device program --serial-number 1052044911 --firmware "${REL_WIN}\dect_shell_nrf9151dk_sa_ft_sink_capt.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  for sn in 1051258242 1051241881 1052023158 1051234425; do
+    nrfutil.exe device reset --reset-kind RESET_PIN --serial-number "$sn"
+  done
+
+Test command:
+
+  RELAYS=2 FT=COM42 RELAY1=COM5 RELAY2=COM8 LEAF=COM47 LEAF2=COM55 BAND=2 \
+    "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/tools/dect_chain_run.sh" \
+    rel011_sa_capt_ping --sec mode_1 --harq off --profile throughput --ping-count 2 ping
+
+Results (dect_chain_results/rel011_sa_capt_ping/20261222_145339):
+  VERDICT bringup [throughput]: PASS - all 5 devices are up and associated
+  VERDICT ping [throughput]: PASS - all pairs answered within 0.0% loss
+  OVERALL: PASS
+
+  Pair             Sent  Recv  Loss %   Avg ms   Max ms
+  ft->relay1          2     2     0.0     70.4    70.53
+  ft->relay2          2     2     0.0    195.8   196.01
+  ft->leaf            2     2     0.0    203.3   203.46
+  ft->leaf2           2     2     0.0    204.5   204.59
+  relay1->ft          2     2     0.0     73.2    73.21
+  relay1->relay2      2     2     0.0     80.8    80.96
+  relay1->leaf        2     2     0.0    185.8   185.94
+  relay1->leaf2       2     2     0.0    194.6   195.28
+  relay2->ft          2     2     0.0    171.4   171.69
+  relay2->relay1      2     2     0.0     60.7    60.85
+  relay2->leaf        2     2     0.0     92.3    92.44
+  relay2->leaf2       2     2     0.0    133.4   133.48
+  leaf->ft            2     2     0.0    230.9   231.05
+  leaf->relay1        2     2     0.0    160.5   160.55
+  leaf->relay2        2     2     0.0     91.7    91.74
+  leaf->leaf2         2     2     0.0    181.6   235.81
+  leaf2->ft           2     2     0.0    270.0   270.23
+  leaf2->relay1       2     2     0.0    156.2   156.34
+  leaf2->relay2       2     2     0.0     87.4    87.59
+  leaf2->leaf         2     2     0.0    135.9   136.08
+
+  Peak MAC heap (bytes), 0 alloc failures, 0 boots:
+    ft=6364, relay1=7740, relay2=7488, leaf=5196, leaf2=5196
+
+----------------------------------------------------------------------
+Run 3: RA 0.1.1 (ra_ft_sink + ra_relay x2 + ra_leaf x2)
+----------------------------------------------------------------------
+
+Flash commands (from WSL using nrfutil.exe):
+
+  REL_WIN=$(wslpath -w "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/releases/dect_shell/0.1.1")
+  nrfutil.exe device program --serial-number 1052044911 --firmware "${REL_WIN}\dect_shell_nrf9151dk_ra_ft_sink.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051258242 --firmware "${REL_WIN}\dect_shell_nrf9151dk_ra_relay.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051241881 --firmware "${REL_WIN}\dect_shell_nrf9151dk_ra_relay.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1052023158 --firmware "${REL_WIN}\dect_shell_nrf9151dk_ra_leaf.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+  nrfutil.exe device program --serial-number 1051234425 --firmware "${REL_WIN}\dect_shell_nrf9151dk_ra_leaf.hex" --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_PIN --core Application
+
+Test command:
+
+  RELAYS=2 FT=COM42 RELAY1=COM5 RELAY2=COM8 LEAF=COM47 LEAF2=COM55 BAND=2 \
+    "$NCS_ROOT/nrf/drivers/dect/dect_phy_mac_sample/tools/dect_chain_run.sh" \
+    rel011_ra_ping --sec mode_1 --harq on --profile throughput --ping-count 2 ping
+
+Results (dect_chain_results/rel011_ra_ping/20261222_150424):
+  VERDICT bringup [throughput]: PASS - all 5 devices are up and associated
+  VERDICT ping [throughput]: PASS - all pairs answered within 0.0% loss
+  OVERALL: PASS
+
+  Pair             Sent  Recv  Loss %   Avg ms   Max ms
+  ft->relay1          2     2     0.0    998.0   998.17
+  ft->relay2          2     2     0.0   1519.0  1519.17
+  ft->leaf            2     2     0.0   2653.7  2653.81
+  ft->leaf2           2     2     0.0   2801.0  3300.81
+  relay1->ft          2     2     0.0     98.0    98.14
+  relay1->relay2      2     2     0.0    694.9   695.04
+  relay1->leaf        2     2     0.0   1597.0   1597.2
+  relay1->leaf2       2     2     0.0   1511.6  1512.18
+  relay2->ft          2     2     0.0   1069.9  1074.83
+  relay2->relay1      2     2     0.0     48.9    49.04
+  relay2->leaf        2     2     0.0    828.8   829.62
+  relay2->leaf2       2     2     0.0    363.0   567.93
+  leaf->ft            2     2     0.0   2020.2  2020.32
+  leaf->relay1        2     2     0.0   1150.8  1150.94
+  leaf->relay2        2     2     0.0    102.8   112.73
+  leaf->leaf2         2     2     0.0   1024.7  1024.81
+  leaf2->ft           2     2     0.0   2081.0  2081.21
+  leaf2->relay1       2     2     0.0   1209.9  1210.02
+  leaf2->relay2       2     2     0.0     71.9    81.73
+  leaf2->leaf         2     2     0.0   1041.4   1041.6
+
+  Peak MAC heap (bytes), 0 alloc failures, 0 boots:
+    ft=6364, relay1=6576, relay2=6816, leaf=4776, leaf2=4312
+
+----------------------------------------------------------------------
+Run 4: 12h 3-relay SA + zperf soak (stationary bench, 4 hops)
+----------------------------------------------------------------------
+
+Note: Stationary bench test only. Prebuilt 0.1.1 hex images do not enable zperf; for this
+soak, FT and leaf were rebuilt from the same commit (3fdd9316046) with
+zperf.conf (+ zperf-ft-ram-trim.conf on FT, zperf-pt-ram-trim.conf on leaf), while the
+3 relays ran the prebuilt 0.1.1 dect_shell_nrf9151dk_sa_relay.hex image.
+
+Topology (5 devices, 4-hop chain):
+
+  FT (Seeed W5500)  1052044911  COM42 (VCOM0)  sa_ft_sink_zperf
+    -> relay1       1051258242  COM5  (VCOM0)  0.1.1 sa_relay.hex
+      -> relay2     1051241881  COM8  (VCOM0)  0.1.1 sa_relay.hex
+        -> relay3   1052023158  COM47 (VCOM0)  0.1.1 sa_relay.hex
+          -> leaf   1051234425  COM55 (VCOM0)  sa_leaf_zperf
+
+Test command (Windows PowerShell, from nrf/drivers/dect/dect_phy_mac_sample/tools):
+
+  python -u .\sa_3relay_soak_12h.py --hours 12 --ft COM42 --relay1 COM5 --relay2 COM8 --relay3 COM47 --leaf COM55 --band 2 --sec mode_1 --harq off --no-reset
+
+Results (dect_chain_results/sa_3relay_soak_12h/20261222_174731, ~17:47 - 05:18):
+  OVERALL: PASS
+  Repeated verdicts (12 rounds, 60/60 PASS):
+    bringup:        12 pass, 0 fail
+    ping:           12 pass, 0 fail
+    uplink sweep:   12 pass, 0 fail (every rate passed, highest 100K)
+    downlink sweep: 12 pass, 0 fail (every rate passed, highest 50K)
+    long run:       12 pass, 0 fail (no restarts)
+
+  Traffic (zperf UDP, 4 hops):
+    dir       offered   runs  avg kbit/s     min     max     sent   lost  loss % reordered  failed
+    uplink    50K         12        50.8    50.0    51.0      960      0    0.00         0       0
+    uplink    75K        204        76.0    76.0    77.0    90704      0    0.00         0       0
+    uplink    100K        12       102.0   102.0   102.0     1908      0    0.00         0       0
+    downlink  25K         12        25.0    25.0    25.0      492      0    0.00         0       0
+    downlink  35K        180        35.0    35.0    35.0    39958      1    0.00         0       0
+    downlink  50K         12        50.8    50.0    51.0      960      0    0.00         0       0
+    Total: 134,982 datagrams sent, 1 lost (0.0007%), 0 reordered, 0 failed runs.
+
+  Pings (all 20 directed pairs across 12 rounds):
+    3912 / 3912 answered (0.0% loss)
+    4-hop ft->leaf: 146/146, avg 295.2 ms, max 431.18 ms
+    4-hop leaf->ft: 396/396, avg 290.8 ms, max 412.20 ms
+
+  Device health (0 boots, 0 heap alloc failures, 0 relay drops, 0 missed beacons, 0 flow holds):
+    Peak MAC heap (bytes): ft=7992, relay1=11416, relay2=10592, relay3=9512, leaf=5500
+    Relay forwarded frames: relay1=141218, relay2=142081, relay3=141895
+    Errors: ft=0, relay1=13 (12x DECT_SCHEDULER_OP_TO_MODEM_ERROR on round bring-up + 1x ERR_OP_START_TIME_LATE), relay2=0, relay3=0, leaf=0
+
+----------------------------------------------------------------------
+Unit tests
+----------------------------------------------------------------------
+
+Command (from $NCS_ROOT/nrf):
+
+  $ZEPHYR_BASE/scripts/twister -T tests/drivers/dect -T tests/samples/dect \
+    -T tests/subsys/net/dect -T tests/subsys/net/lib/dect \
+    -p native_sim -p native_sim/native/64 -p mps2/an521/cpu0 -p nrf9151dk/nrf9151/ns \
+    -O /tmp/tw_dect_all -j 16 --inline-logs
+
+Result: 34 of 40 configurations passed, 6 built (not run), 0 failed, 0 errored;
+3306 of 3306 test cases passed.
+
+  Platform              Test suite                                                 Result   Cases
+  --------------------  ---------------------------------------------------------  -------  -----
+  native_sim/native/64  drivers.dect.phy_mac_sample.ft                             passed     280
+  native_sim/native/64  drivers.dect.phy_mac_sample.ft.access_token                passed     280
+  native_sim/native/64  drivers.dect.phy_mac_sample.ft.release1_compat             passed     282
+  mps2/an521/cpu0       drivers.dect.phy_mac_sample.ft.security                    passed     299
+  mps2/an521/cpu0       drivers.dect.phy_mac_sample.security                       passed      37
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.security                       built       37
+  native_sim/native/64  drivers.dect.phy_mac_sample.client                         passed     469
+  native_sim/native/64  drivers.dect.phy_mac_sample.client.verbose_logs            passed     469
+  mps2/an521/cpu0       drivers.dect.phy_mac_sample.client.security                passed     475
+  native_sim/native/64  drivers.dect.phy_mac_sample.liveness                       passed      10
+  native_sim/native/64  drivers.dect.phy_mac_sample.link                           passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.timing                         passed     175
+  native_sim/native/64  drivers.dect.phy_mac_sample.timing.quiet_logs              passed     175
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration                    passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.shell              passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.no_stats           passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.no_harq            passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.l2_shell           passed      20
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.ssr                passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.ssr_no_harq        passed      19
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.ssr_cvg            passed      18
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.cvg                passed      18
+  native_sim/native/64  drivers.dect.phy_mac_sample.integration.cvg_parent_direct  passed      18
+  native_sim/native/64  drivers.dect.phy_mac_sample.stats                          passed      14
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.runtime                        built        1
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.runtime.noharq                 built        1
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.runtime.shell                  built        1
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.runtime.security_bench         built        1
+  nrf9151dk/nrf9151/ns  drivers.dect.phy_mac_sample.runtime.security_bench.noharq  built        1
+  native_sim/native/64  drivers.dect.radio_resource_ctrl                           passed      19
+  native_sim/native     unity.dect_integration_test                                passed       1
+  native_sim/native     unity.dect_integration_test.eth_sink                       passed       1
+  native_sim/native     unity.dect_integration_test.cvg_cdd                        passed       1
+  native_sim/native     unity.dect_integration_test.eth_sink.cvg_cdd               passed       1
+  native_sim/native/64  samples.dect.dect_shell.net_events                         passed       2
+  native_sim/native     net.dect.rpc.server                                        passed      32
+  native_sim/native     net.dect.rpc.server.no_shell                               passed      31
+  native_sim/native     net.dect.rpc.client                                        passed      39
+  native_sim/native     net.dect.rpc.client.auto_sync                              passed       1
+  native_sim/native     net.dect.tether_ipv6.integration                           passed      17
+
+"built" means build-only on the target (not run in Twister). "Cases" is the number of test
+cases in the suite as reported by Twister, including cases that were not executed, so the
+column total (3359) is higher than the executed count (3306).
+
+----------------------------------------------------------------------
+Tethering sample builds
+----------------------------------------------------------------------
+
+The tether_ipv6 library integration test is listed above (native_sim, 17 test cases passed).
+The dect_tether_ipv6 sample's 8 build-only configurations were also built on the same tree:
+
+  $ZEPHYR_BASE/scripts/twister -T samples/dect/dect_tether_ipv6 \
+    -p nrf9151dk/nrf9151/ns -O /tmp/tw_tether_1315 -j 16 --inline-logs
+
+Result: 8 built (not run), 0 failed, 0 errored. No tethering hardware test was run.
+
+  Platform              Test suite                                                       Result
+  --------------------  ---------------------------------------------------------------  ------
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_arceli_w5500                     built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_arceli_w5500_random_mac          built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_arceli_w5500_mdns                built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_arceli_w5500_dect_rx_pool        built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_seeed_w5500                      built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_seeed_w5500_mdns                 built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_seeed_w5500_dect_rx_pool         built
+  nrf9151dk/nrf9151/ns  sample.dect.dect_tether_ipv6.pt_seeed_w5500_phy_mac_mesh_harq    built
